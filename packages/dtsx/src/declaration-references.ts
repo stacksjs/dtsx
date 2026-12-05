@@ -202,10 +202,15 @@ export function collectDeclarationValueReferences(declaration: Declaration, refe
     if (text(i) === 'export') {
       let next = i + 1
       if (text(next) === 'default') {
-        if (!['function', 'class', 'abstract'].includes(text(next + 1))) {
+        if (!['function', 'class', 'abstract', 'interface'].includes(text(next + 1))) {
           expression(next + 1, tokens.length)
           if (word(next + 1) && typeReferences?.candidates.has(text(next + 1)) && (text(next + 2) === ';' || next + 2 === tokens.length)) typeReferences.references.add(text(next + 1))
         }
+        continue
+      }
+      if (text(next) === '=') {
+        expression(next + 1, tokens.length)
+        if (word(next + 1) && typeReferences?.candidates.has(text(next + 1)) && (text(next + 2) === ';' || next + 2 === tokens.length)) typeReferences.references.add(text(next + 1))
         continue
       }
       const typeOnly = text(next) === 'type'

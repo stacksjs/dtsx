@@ -325,12 +325,20 @@ pub fn collectReferences(allocator: std.mem.Allocator, declaration: Declaration,
             } else if (std.mem.eql(u8, word, "export")) {
                 var next = i + 1;
                 if (isWord(source, items, next, "default")) {
-                    if (!oneOf(text(source, items, next + 1), &.{ "function", "class", "abstract" })) {
+                    if (!oneOf(text(source, items, next + 1), &.{ "function", "class", "abstract", "interface" })) {
                         try expressionReferences(source, items, next + 1, items.len, pairs, scopes.items, references, positions);
                         if (type_references) |types| {
                             if (types.candidates.contains(text(source, items, next + 1)) and (next + 2 == items.len or isPunct(source, items, next + 2, ';')))
                                 try types.references.put(text(source, items, next + 1), {});
                         }
+                    }
+                    continue;
+                }
+                if (isPunct(source, items, next, '=')) {
+                    try expressionReferences(source, items, next + 1, items.len, pairs, scopes.items, references, positions);
+                    if (type_references) |types| {
+                        if (types.candidates.contains(text(source, items, next + 1)) and (next + 2 == items.len or isPunct(source, items, next + 2, ';')))
+                            try types.references.put(text(source, items, next + 1), {});
                     }
                     continue;
                 }

@@ -65,6 +65,8 @@ const cases: Array<[string, string, boolean, string]> = [
   ["class method object return indentation", "export class K {\n  make() { return { a: 1, b: { c: 'x' } } }\n  get info() { return { ok: true } }\n}", false, "export declare class K {\n  make(): {\n    a: number;\n    b: {\n      c: string\n    }\n  };\n  get info(): {\n    ok: boolean\n  };\n}"],
   ["nested template literal and parenthesized comma operator", "export const s = `a${`b, c`}`\nexport const q = `a${`b ? c : d`}`\nexport const c = (1, 2, 'end')", false, "export declare const s: string;\nexport declare const q: string;\nexport declare const c: 'end';"],
   ["export default interface and export as namespace", "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib", false, "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib;"],
+  ["export equals retains private binding", "const lib = { version: '1.0' }\nexport = lib", false, "/** @defaultValue `{ version: '1.0' }` */\ndeclare const lib: {\n  /** @defaultValue '1.0' */\n  version: string\n};\nexport = lib;"],
+  ["export equals retains ambient binding", "declare const lib: { version: string }\ndeclare const unused: number\nexport = lib", false, "declare const lib: { version: string };\nexport = lib;"],
 ]
 
 describeIf('native and TypeScript engine parity', () => {
