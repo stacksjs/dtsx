@@ -2370,10 +2370,45 @@ pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassS
                     try result.appendSlice(inferred);
                     if (optional and equal == null) try result.appendSlice(") | undefined");
                 } else if (ch.startsWith(name, "{") or ch.startsWith(name, "[")) {
-                    // Preserve callable ownership even when the parameter's
-                    // projected type is unknown to this inference path.
+                    // Resolve top-level bindings in annotated object destructuring parameters,
+                    // falling back to `unknown` for nested/rest bindings to preserve callable ownership.
+                    var resolved_bindings = std.StringHashMap(void).init(alloc);
+                    defer resolved_bindings.deinit();
+                    if (ch.startsWith(name, "{") and ch.endsWith(name, "}") and colon != null) {
+                        const annotation = trim(part[colon.? + 1 .. equal orelse part.len]);
+                        if (annotation.len > 0) {
+                            const inner = trim(name[1 .. name.len - 1]);
+                            const elems = try parseArrayElements(alloc, inner);
+                            for (elems) |raw_elem| {
+                                const elem = trim(raw_elem);
+                                if (elem.len == 0 or ch.startsWith(elem, "...")) continue;
+                                var eq_pos: ?usize = null;
+                                var col_pos: ?usize = null;
+                                var edepth: isize = 0;
+                                for (elem, 0..) |ec, ei| {
+                                    if (ec == '(' or ec == '[' or ec == '{') edepth += 1 else if (ec == ')' or ec == ']' or ec == '}') edepth -= 1 else if (edepth == 0) {
+                                        if (ec == ':' and col_pos == null and eq_pos == null) col_pos = ei else if (ec == '=' and eq_pos == null) {
+                                            eq_pos = ei;
+                                            break;
+                                        }
+                                    }
+                                }
+                                const lhs = trim(elem[0 .. eq_pos orelse elem.len]);
+                                const prop_name = if (col_pos) |cp| trim(lhs[0..cp]) else lhs;
+                                const local_name = if (col_pos) |cp| trim(lhs[cp + 1 ..]) else lhs;
+                                if (!isIdentifierName(prop_name) or !isIdentifierName(local_name)) continue;
+                                const member_type = try destructuredObjectMemberType(alloc, annotation, prop_name, eq_pos != null) orelse continue;
+                                if (result.items.len > 0) try result.appendSlice(", ");
+                                try result.appendSlice(local_name);
+                                try result.appendSlice(": ");
+                                try result.appendSlice(member_type);
+                                try resolved_bindings.put(local_name, {});
+                            }
+                        }
+                    }
                     const names = @import("binding_patterns.zig").bindingPatternNames(alloc, name) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidContext;
                     for (names) |binding_name| {
+                        if (resolved_bindings.contains(binding_name)) continue;
                         if (result.items.len > 0) try result.appendSlice(", ");
                         try result.appendSlice(binding_name);
                         try result.appendSlice(": unknown");
@@ -2413,6 +2448,44 @@ fn appendIndentedType(out: *std.array_list.Managed(u8), type_text: []const u8) I
         start = newline + 1;
     }
     try out.appendSlice(type_text[start..]);
+}
+
+fn destructuredObjectMemberType(alloc: std.mem.Allocator, raw_type: []const u8, name: []const u8, has_default: bool) InferError!?[]const u8 {
+    const annotation = trim(raw_type);
+    if (annotation.len == 0) return null;
+    if (annotation.len >= 2 and annotation[0] == '{' and annotation[annotation.len - 1] == '}' and findMatchingBracket(annotation, 0, '{', '}') == annotation.len - 1) {
+        const content = annotation[1 .. annotation.len - 1];
+        const tokens = try @import("module_specifiers.zig").tokenizeDeclarationSyntax(alloc, content);
+        var start: usize = 0;
+        var depth: isize = 0;
+        var index: usize = 0;
+        while (index <= tokens.len) : (index += 1) {
+            const token = if (index < tokens.len) tokens[index] else null;
+            const text = if (token) |item| content[item.start..item.end] else ";";
+            if (depth == 0 and (std.mem.eql(u8, text, ";") or std.mem.eql(u8, text, ","))) {
+                const member = trim(content[start..if (token) |item| item.start else content.len]);
+                if (std.mem.indexOfScalar(u8, member, ':')) |colon| {
+                    var key = trim(member[0..colon]);
+                    if (ch.startsWith(key, "readonly ") or ch.startsWith(key, "readonly\t")) key = trim(key[8..]);
+                    const is_opt = ch.endsWith(key, "?");
+                    if (is_opt) key = trim(key[0 .. key.len - 1]);
+                    if (std.mem.eql(u8, key, name)) {
+                        const ty = trim(member[colon + 1 ..]);
+                        if (ty.len == 0) return null;
+                        if (is_opt and !has_default) return try std.fmt.allocPrint(alloc, "({s}) | undefined", .{ty});
+                        return ty;
+                    }
+                }
+                start = if (token) |item| item.end else content.len;
+            }
+            if (oneOfSyntax(text, &.{ "(", "[", "{", "<" })) depth += 1 else if (oneOfSyntax(text, &.{ ")", "]", "}" }) or std.mem.eql(u8, text, ">") and token != null and (token.?.start == 0 or content[token.?.start - 1] != '=')) depth -= 1;
+        }
+        return null;
+    }
+    return if (has_default)
+        try std.fmt.allocPrint(alloc, "Exclude<({s})[\"{s}\"], undefined>", .{ annotation, name })
+    else
+        try std.fmt.allocPrint(alloc, "({s})[\"{s}\"]", .{ annotation, name });
 }
 
 fn objectMemberType(alloc: std.mem.Allocator, raw_type: []const u8, name: []const u8) InferError!?[]const u8 {

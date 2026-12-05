@@ -1027,10 +1027,39 @@ function collectParameterTypes(parameters: string, resolve?: (value: string) => 
       continue
     }
     if (!isIdentifierName(name)) {
-      // An unresolved parameter still belongs to this callable. Its local
-      // binding must not become a query against an emitted module variable.
+      // Resolve top-level bindings in annotated object destructuring parameters,
+      // falling back to `unknown` for nested/rest bindings to preserve callable ownership.
+      if (name.startsWith('{') && name.endsWith('}') && colon !== -1) {
+        const annotation = part.slice(colon + 1, equal !== -1 ? equal : undefined).trim()
+        if (annotation) {
+          for (const rawElem of parseArrayElements(name.slice(1, -1).trim())) {
+            const elem = rawElem.trim()
+            if (!elem || elem.startsWith('...')) continue
+            let eqPos = -1
+            let colPos = -1
+            let edepth = 0
+            for (let ei = 0; ei < elem.length; ei++) {
+              const ec = elem[ei]
+              if (ec === '(' || ec === '[' || ec === '{') edepth++
+              else if (ec === ')' || ec === ']' || ec === '}') edepth--
+              else if (edepth === 0) {
+                if (ec === ':' && colPos === -1 && eqPos === -1) colPos = ei
+                else if (ec === '=' && eqPos === -1) { eqPos = ei; break }
+              }
+            }
+            const lhs = (eqPos === -1 ? elem : elem.slice(0, eqPos)).trim()
+            const propName = colPos === -1 ? lhs : lhs.slice(0, colPos).trim()
+            const localName = colPos === -1 ? lhs : lhs.slice(colPos + 1).trim()
+            if (!isIdentifierName(propName) || !isIdentifierName(localName)) continue
+            const memberType = destructuredObjectMemberType(annotation, propName, eqPos !== -1)
+            if (memberType) types.set(localName, memberType)
+          }
+        }
+      }
       if (name.startsWith('{') || name.startsWith('[')) {
-        for (const binding of bindingPatternNames(name)) types.set(binding, 'unknown')
+        for (const binding of bindingPatternNames(name)) {
+          if (!types.has(binding)) types.set(binding, 'unknown')
+        }
       }
       continue
     }
@@ -1122,6 +1151,41 @@ export function indentNestedType(type: string): string {
 }
 
 /** Read a known object member without manufacturing a type for opaque shapes. */
+function destructuredObjectMemberType(rawType: string, name: string, hasDefault: boolean): string | undefined {
+  const annotation = rawType.trim()
+  if (!annotation) return undefined
+  if (annotation.startsWith('{') && annotation.endsWith('}') && findMatchingBracket(annotation, 0, '{', '}') === annotation.length - 1) {
+    const content = annotation.slice(1, -1)
+    const tokens = tokenizeDeclarationSyntax(content)
+    let start = 0
+    let depth = 0
+    for (let index = 0; index <= tokens.length; index++) {
+      const token = tokens[index]
+      const text = token ? content.slice(token.start, token.end) : ';'
+      if (depth === 0 && (text === ';' || text === ',')) {
+        const member = content.slice(start, token?.start).trim()
+        const colon = member.indexOf(':')
+        if (colon !== -1) {
+          let key = member.slice(0, colon).trim()
+          if (key.startsWith('readonly ') || key.startsWith('readonly\t')) key = key.slice(8).trim()
+          const isOpt = key.endsWith('?')
+          if (isOpt) key = key.slice(0, -1).trim()
+          if (key === name) {
+            const ty = member.slice(colon + 1).trim()
+            if (!ty) return undefined
+            return isOpt && !hasDefault ? `(${ty}) | undefined` : ty
+          }
+        }
+        start = token?.end ?? content.length
+      }
+      if (['(', '[', '{', '<'].includes(text)) depth++
+      else if ([')', ']', '}'].includes(text) || text === '>' && token && content[token.start - 1] !== '=') depth--
+    }
+    return undefined
+  }
+  return hasDefault ? `Exclude<(${annotation})["${name}"], undefined>` : `(${annotation})["${name}"]`
+}
+
 function objectMemberType(type: string, name: string): string | undefined {
   type = type.trim()
   if (!type.startsWith('{') || !type.endsWith('}')) return undefined
