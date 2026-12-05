@@ -483,39 +483,173 @@ export function inferInstantiationExpressionType(value: string): string | null {
   return `typeof ${target}${trimmed.slice(lt, span.end)}`
 }
 
+function isReservedUtilityIdent(name: string): boolean {
+  const dot = name.indexOf('.')
+  const root = dot === -1 ? name : name.slice(0, dot)
+  return INSTANTIATION_KEYWORDS.has(root) || root === 'undefined' || root === 'this' || root === 'super'
+}
+
+function formatArrayOfTypes(items: string[]): string {
+  if (items.length === 0) return 'never[]'
+  if (items.length === 1) {
+    const single = items[0]
+    if (single.includes(' | ') || single.includes(' & ') || single.includes(' => ')) return `(${single})[]`
+    return `${single}[]`
+  }
+  return `(${items.join(' | ')})[]`
+}
+
 export function inferObjectFreezeType(value: string, depth = 0, keyConstants?: KeyConstants): string | null {
   const trimmed = value.trim()
-  if (!trimmed.startsWith('Object.freeze(') || !trimmed.endsWith(')')) return null
-  if (findMatchingBracket(trimmed, 13, '(', ')') !== trimmed.length - 1) return null
-  const arg = trimmed.slice(14, -1).trim()
-  if (!arg) return null
-  const savedCollect = _collectCleanDefault
-  const savedResult = _cleanDefaultResult
-  _collectCleanDefault = false
-  try {
-    if (arg.endsWith('as const')) {
-      return inferNarrowType(arg, true, false, depth + 1, keyConstants)
+  if (trimmed.length < 4 || !trimmed.endsWith(')')) return null
+
+  if (trimmed.startsWith('Object.freeze(')) {
+    if (findMatchingBracket(trimmed, 13, '(', ')') !== trimmed.length - 1) return null
+    const arg = trimmed.slice(14, -1).trim()
+    if (!arg) return null
+    const savedCollect = _collectCleanDefault
+    const savedResult = _cleanDefaultResult
+    _collectCleanDefault = false
+    try {
+      if (arg.endsWith('as const')) {
+        return inferNarrowType(arg, true, false, depth + 1, keyConstants)
+      }
+      if (arg.startsWith('[') && arg.endsWith(']') && findMatchingBracket(arg, 0, '[', ']') === arg.length - 1) {
+        const arrType = inferArrayType(arg, false, depth + 1, keyConstants)
+        return arrType.startsWith('readonly ') ? arrType : `readonly ${arrType}`
+      }
+      if (arg.startsWith('{') && arg.endsWith('}') && findMatchingBracket(arg, 0, '{', '}') === arg.length - 1) {
+        const objType = withoutComments(inferObjectType(arg, false, depth + 1, keyConstants))
+        return `Readonly<${objType}>`
+      }
+      if (isEntityName(arg) && !isReservedUtilityIdent(arg)) {
+        return `Readonly<typeof ${arg}>`
+      }
+      return null
     }
-    if (arg.startsWith('[') && arg.endsWith(']') && findMatchingBracket(arg, 0, '[', ']') === arg.length - 1) {
-      const arrType = inferArrayType(arg, false, depth + 1, keyConstants)
-      return arrType.startsWith('readonly ') ? arrType : `readonly ${arrType}`
+    finally {
+      _collectCleanDefault = savedCollect
+      _cleanDefaultResult = savedResult
     }
-    if (arg.startsWith('{') && arg.endsWith('}') && findMatchingBracket(arg, 0, '{', '}') === arg.length - 1) {
-      const objType = withoutComments(inferObjectType(arg, false, depth + 1, keyConstants))
-      return `Readonly<${objType}>`
-    }
-    if (isEntityName(arg)) {
-      const dot = arg.indexOf('.')
-      const root = dot === -1 ? arg : arg.slice(0, dot)
-      if (INSTANTIATION_KEYWORDS.has(root) || root === 'undefined' || root === 'this' || root === 'super') return null
-      return `Readonly<typeof ${arg}>`
-    }
-    return null
   }
-  finally {
-    _collectCleanDefault = savedCollect
-    _cleanDefaultResult = savedResult
+
+  if (trimmed.startsWith('Object.assign(')) {
+    if (findMatchingBracket(trimmed, 13, '(', ')') !== trimmed.length - 1) return null
+    const inner = trimmed.slice(14, -1).trim()
+    if (!inner) return null
+    const savedCollect = _collectCleanDefault
+    const savedResult = _cleanDefaultResult
+    _collectCleanDefault = false
+    try {
+      const args = parseArrayElements(inner)
+      if (args.length === 0) return null
+      const parts: string[] = []
+      for (const rawArg of args) {
+        const arg = rawArg.trim()
+        if (!arg || arg.startsWith('...')) return null
+        if (arg.startsWith('{') && arg.endsWith('}') && findMatchingBracket(arg, 0, '{', '}') === arg.length - 1) {
+          if (!arg.slice(1, -1).trim() && args.length > 1) continue
+          const objType = withoutComments(inferObjectType(arg, false, depth + 1, keyConstants))
+          if (!parts.includes(objType)) parts.push(objType)
+        }
+        else if (isEntityName(arg) && !isReservedUtilityIdent(arg)) {
+          const refType = `typeof ${arg}`
+          if (!parts.includes(refType)) parts.push(refType)
+        }
+        else {
+          const inferred = withoutComments(inferNarrowType(arg, false, false, depth + 1, keyConstants))
+          if (inferred === 'unknown') return null
+          if (!parts.includes(inferred)) parts.push(inferred)
+        }
+      }
+      if (parts.length === 0) return 'Record<string, never>'
+      return parts.join(' & ')
+    }
+    finally {
+      _collectCleanDefault = savedCollect
+      _cleanDefaultResult = savedResult
+    }
   }
+
+  if (trimmed.startsWith('Array.of(')) {
+    if (findMatchingBracket(trimmed, 8, '(', ')') !== trimmed.length - 1) return null
+    const inner = trimmed.slice(9, -1).trim()
+    if (!inner) return 'never[]'
+    const savedCollect = _collectCleanDefault
+    const savedResult = _cleanDefaultResult
+    _collectCleanDefault = false
+    try {
+      const args = parseArrayElements(inner)
+      const types: string[] = []
+      for (const rawArg of args) {
+        const arg = rawArg.trim()
+        if (!arg || arg.startsWith('...')) return null
+        const t = withoutComments(inferNarrowType(arg, false, true, depth + 1, keyConstants))
+        if (t === 'unknown') return null
+        if (!types.includes(t)) types.push(t)
+      }
+      return formatArrayOfTypes(types)
+    }
+    finally {
+      _collectCleanDefault = savedCollect
+      _cleanDefaultResult = savedResult
+    }
+  }
+
+  if (trimmed.startsWith('Array.from')) {
+    const after = trimmed.slice('Array.from'.length)
+    if (after.length >= 4 && after[0] === '<') {
+      const gt = findMatchingBracket(after, 0, '<', '>')
+      if (gt !== -1) {
+        const call = after.slice(gt + 1).trim()
+        if (call.length >= 2 && call[0] === '(' && findMatchingBracket(call, 0, '(', ')') === call.length - 1) {
+          const typeArgs = parseArrayElements(after.slice(1, gt))
+          if (typeArgs.length === 1) {
+            const t = typeArgs[0].trim()
+            if (t) return formatArrayOfTypes([t])
+          }
+        }
+      }
+    }
+    if (after.length >= 2 && after[0] === '(' && findMatchingBracket(after, 0, '(', ')') === after.length - 1) {
+      const inner = after.slice(1, -1).trim()
+      if (!inner) return null
+      const args = parseArrayElements(inner)
+      if (args.length !== 1) return null
+      const arg = args[0].trim()
+      const savedCollect = _collectCleanDefault
+      const savedResult = _cleanDefaultResult
+      _collectCleanDefault = false
+      try {
+        if (arg.startsWith('[') && arg.endsWith(']') && findMatchingBracket(arg, 0, '[', ']') === arg.length - 1) {
+          return withoutComments(inferArrayType(arg, false, depth + 1, keyConstants))
+        }
+        if (arg.length >= 2 && ((arg[0] === '\'' && arg[arg.length - 1] === '\'') || (arg[0] === '"' && arg[arg.length - 1] === '"') || (arg[0] === '`' && arg[arg.length - 1] === '`'))) {
+          return 'string[]'
+        }
+        if (arg.startsWith('new Set(') || arg.startsWith('new Set<')) {
+          const setT = inferNewExpressionType(arg)
+          if (setT.startsWith('Set<') && setT.endsWith('>')) {
+            const elem = setT.slice(4, -1).trim()
+            if (elem) return formatArrayOfTypes([elem])
+          }
+        }
+        if (arg.startsWith('new Map(') || arg.startsWith('new Map<')) {
+          const mapT = inferNewExpressionType(arg)
+          if (mapT.startsWith('Map<') && mapT.endsWith('>')) {
+            const pair = mapT.slice(4, -1).trim()
+            if (pair) return `[${pair}][]`
+          }
+        }
+      }
+      finally {
+        _collectCleanDefault = savedCollect
+        _cleanDefaultResult = savedResult
+      }
+    }
+  }
+
+  return null
 }
 
 export function inferNonNullAssertionType(value: string, isConst = false, depth = 0, keyConstants?: KeyConstants): string | null {
@@ -1095,6 +1229,168 @@ function destructuredTupleMemberType(rawAnnotation: string, index: number, isRes
     }
   }
   return isRest ? null : `(${rawAnnotation.trim()})[${index}]`
+}
+
+function unwrapYieldStarType(rawType: string): string {
+  let t = rawType.trim()
+  if (t.startsWith('readonly ')) t = t.slice(9).trim()
+  if (t.endsWith('[]')) {
+    const inner = t.slice(0, -2).trim()
+    if (inner.length >= 2 && inner[0] === '(' && inner[inner.length - 1] === ')' && findMatchingBracket(inner, 0, '(', ')') === inner.length - 1) {
+      return inner.slice(1, -1).trim()
+    }
+    return inner
+  }
+  if ((t.startsWith('Set<') || t.startsWith('Iterable<') || t.startsWith('AsyncIterable<') || t.startsWith('Array<') || t.startsWith('ReadonlyArray<')) && t.endsWith('>')) {
+    const lt = t.indexOf('<')
+    if (findMatchingBracket(t, lt, '<', '>') === t.length - 1) return t.slice(lt + 1, -1).trim()
+  }
+  if ((t.startsWith('Generator<') || t.startsWith('AsyncGenerator<')) && t.endsWith('>')) {
+    const lt = t.indexOf('<')
+    if (findMatchingBracket(t, lt, '<', '>') === t.length - 1) {
+      const parts = parseArrayElements(t.slice(lt + 1, -1))
+      if (parts.length > 0) return parts[0].trim()
+    }
+  }
+  if (t === 'string') return 'string'
+  return 'unknown'
+}
+
+function wordAt(source: string, index: number, word: string): boolean {
+  return source.startsWith(word, index)
+    && (index === 0 || !isWordChar(source.charCodeAt(index - 1)))
+    && !isWordChar(source.charCodeAt(index + word.length))
+}
+
+/** Infer `Generator<Y, R, unknown>` / `AsyncGenerator<Y, R, unknown>` from top-level `yield` and `return` statements. */
+export function inferGeneratorBodyReturnType(
+  body: string,
+  isAsync: boolean = false,
+  parameters: string = '',
+  classExpression?: (value: string) => string | undefined,
+  assertedType?: (type: string, position: number) => string,
+): string {
+  const parameterTypes = collectParameterTypes(parameters, classExpression)
+  const yieldTypes: string[] = []
+  let hasBareYield = false
+  let i = 0
+
+  while (i < body.length) {
+    const char = body.charCodeAt(i)
+    if (char === 34 || char === 39 || char === 96) {
+      i = skipQuotedValue(body, i, char)
+      continue
+    }
+    if (char === 47 && body.charCodeAt(i + 1) === 47) {
+      while (i < body.length && body.charCodeAt(i) !== 10) i++
+      continue
+    }
+    if (char === 47 && body.charCodeAt(i + 1) === 42) {
+      const close = body.indexOf('*/', i + 2)
+      i = close === -1 ? body.length : close + 2
+      continue
+    }
+    if (wordAt(body, i, 'function') || wordAt(body, i, 'class')) {
+      const blockStart = findNextCodeBlock(body, i)
+      if (blockStart !== -1) {
+        i = skipBalancedCodeBlock(body, blockStart)
+        continue
+      }
+    }
+    if (char === 61 && body.charCodeAt(i + 1) === 62) {
+      const blockStart = skipCallableTrivia(body, i + 2)
+      if (body.charCodeAt(blockStart) === 123) {
+        i = skipBalancedCodeBlock(body, blockStart)
+        continue
+      }
+    }
+
+    if (body.startsWith('yield', i)
+      && (i === 0 || !isWordChar(body.charCodeAt(i - 1)))
+      && !isWordChar(body.charCodeAt(i + 5))) {
+      i += 5
+      let sawLineBreak = false
+      while (i < body.length && body.charCodeAt(i) <= 32) {
+        const ws = body.charCodeAt(i)
+        if (ws === 10 || ws === 13) sawLineBreak = true
+        i++
+      }
+      if (sawLineBreak || i >= body.length || body.charCodeAt(i) === 59 || body.charCodeAt(i) === 125 || body.charCodeAt(i) === 41 || body.charCodeAt(i) === 93 || body.charCodeAt(i) === 44) {
+        hasBareYield = true
+        continue
+      }
+      let isStar = false
+      if (body.charCodeAt(i) === 42 /* * */) {
+        isStar = true
+        i++
+        while (i < body.length && body.charCodeAt(i) <= 32) i++
+      }
+
+      const expressionStart = i
+      let parenDepth = 0
+      let bracketDepth = 0
+      let braceDepth = 0
+      while (i < body.length) {
+        const ec = body.charCodeAt(i)
+        if (ec === 34 || ec === 39 || ec === 96) {
+          i = skipQuotedValue(body, i, ec)
+          continue
+        }
+        if (ec === 47 && body.charCodeAt(i + 1) === 47) {
+          if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
+          while (i < body.length && body.charCodeAt(i) !== 10 && body.charCodeAt(i) !== 13) i++
+          continue
+        }
+        if (ec === 47 && body.charCodeAt(i + 1) === 42) {
+          const close = body.indexOf('*/', i + 2)
+          i = close === -1 ? body.length : close + 2
+          continue
+        }
+        if (ec === 40) parenDepth++
+        else if (ec === 41) {
+          if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
+          parenDepth--
+        }
+        else if (ec === 91) bracketDepth++
+        else if (ec === 93) {
+          if (bracketDepth === 0 && parenDepth === 0 && braceDepth === 0) break
+          bracketDepth--
+        }
+        else if (ec === 123) braceDepth++
+        else if (ec === 125) {
+          if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) break
+          braceDepth--
+        }
+        else if (ec === 59 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
+        else if ((ec === 10 || ec === 13) && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          let next = i + 1
+          while (next < body.length && body.charCodeAt(next) <= 32) next++
+          if (next >= body.length || wordAt(body, next, 'yield') || wordAt(body, next, 'return') || body.charCodeAt(next) === 125) break
+        }
+        i++
+      }
+
+      const expression = body.slice(expressionStart, i).trim()
+      if (!expression) {
+        hasBareYield = true
+        continue
+      }
+      let inferred = withoutComments(inferBodyExpressionType(expression, parameterTypes, classExpression, assertedType, expressionStart))
+      if (isStar) inferred = unwrapYieldStarType(inferred)
+      if (isAsync) inferred = unwrapPromiseType(inferred)
+      if (!yieldTypes.includes(inferred)) yieldTypes.push(inferred)
+      continue
+    }
+
+    i++
+  }
+
+  if (hasBareYield && !yieldTypes.includes('undefined')) yieldTypes.push('undefined')
+  const yieldType = yieldTypes.length === 0 || yieldTypes.includes('unknown')
+    ? 'unknown'
+    : joinReturnTypes(yieldTypes)
+  const returnType = inferFunctionBodyReturnType(body, false, parameters, classExpression, assertedType)
+  return `${isAsync ? 'AsyncGenerator' : 'Generator'}<${yieldType}, ${returnType}, unknown>`
 }
 
 function collectParameterTypes(parameters: string, resolve?: (value: string) => string | undefined): Map<string, string> {

@@ -1620,7 +1620,12 @@ pub fn extractFunction(s: *Scanner, decl_start: usize, is_exported: bool, is_asy
         // Isolated mode prefers annotations, but an unannotated function still
         // returns what its body returns (matching the TypeScript emitter);
         // declaring it `void` unread published functions as returning nothing.
-        if (!has_explicit_return_type and !is_generator) {
+        if (!has_explicit_return_type and is_generator) {
+            return_type = type_inf.inferGeneratorBodyReturnTypeGeneric(s.allocator, s.source[body_start..s.pos], raw_params, is_async, 0, s, generics) catch |err| blk: {
+                s.pending_error = err;
+                break :blk return_type;
+            };
+        } else if (!has_explicit_return_type) {
             const inferred = type_inf.inferFunctionBodyReturnTypeGeneric(s.allocator, s.source[body_start..s.pos], raw_params, 0, s, generics) catch |err| blk: {
                 s.pending_error = err;
                 break :blk return_type;
@@ -2924,7 +2929,10 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                 }
             }
             // Isolated mode reads an unannotated method's body too, as it does a function's.
-            if (!has_explicit_return_type and !is_generator) {
+            if (!has_explicit_return_type and is_generator) {
+                const inferred = try type_inf.inferGeneratorBodyReturnTypeGeneric(s.allocator, s.source[body_start..s.pos], raw_params, is_async, 0, s, generics);
+                ret_type = try type_inf.indentNestedType(s.allocator, inferred);
+            } else if (!has_explicit_return_type) {
                 const deferred = if (s.isolated_declarations) null else try @import("semantic_context.zig").deferReturn(s, s.source[body_start..s.pos], raw_params, generics, is_async);
                 if (deferred) |marker| {
                     ret_type = marker;

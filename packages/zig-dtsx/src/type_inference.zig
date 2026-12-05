@@ -1827,6 +1827,167 @@ fn wordAt(content: []const u8, index: usize, word: []const u8) bool {
         (index + word.len == content.len or !ch.isIdentChar(content[index + word.len]));
 }
 
+fn unwrapYieldStarType(alloc: std.mem.Allocator, raw_type: []const u8) InferError![]const u8 {
+    var t = trim(raw_type);
+    if (ch.startsWith(t, "readonly ")) t = trim(t[9..]);
+    if (ch.endsWith(t, "[]")) {
+        const inner = trim(t[0 .. t.len - 2]);
+        if (inner.len >= 2 and inner[0] == '(' and inner[inner.len - 1] == ')' and findMatchingBracket(inner, 0, '(', ')') == inner.len - 1) {
+            return trim(inner[1 .. inner.len - 1]);
+        }
+        return inner;
+    }
+    if ((ch.startsWith(t, "Set<") or ch.startsWith(t, "Iterable<") or ch.startsWith(t, "AsyncIterable<") or ch.startsWith(t, "Array<") or ch.startsWith(t, "ReadonlyArray<")) and t[t.len - 1] == '>') {
+        const lt = std.mem.indexOfScalar(u8, t, '<').?;
+        if (findMatchingBracket(t, lt, '<', '>') == t.len - 1) return trim(t[lt + 1 .. t.len - 1]);
+    }
+    if ((ch.startsWith(t, "Generator<") or ch.startsWith(t, "AsyncGenerator<")) and t[t.len - 1] == '>') {
+        const lt = std.mem.indexOfScalar(u8, t, '<').?;
+        if (findMatchingBracket(t, lt, '<', '>') == t.len - 1) {
+            const parts = try parseArrayElements(alloc, t[lt + 1 .. t.len - 1]);
+            if (parts.len > 0) return trim(parts[0]);
+        }
+    }
+    if (std.mem.eql(u8, t, "string")) return "string";
+    return "unknown";
+}
+
+/// Infer `Generator<Y, R, unknown>` / `AsyncGenerator<Y, R, unknown>` from top-level
+/// `yield`, `yield*`, and `return` statements in a generator body.
+pub fn inferGeneratorBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []const u8, raw_parameters: []const u8, is_async: bool, depth: usize, class_scope: ?*ClassScope, generics: []const u8) InferError![]const u8 {
+    const parameters = try bodyParameters(alloc, raw_parameters, class_scope);
+    const content = if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') body[1 .. body.len - 1] else body;
+    var return_scope = return_scopes.Scope.init(alloc, class_scope, content, generics);
+    defer return_scope.deinit();
+    var yield_types = std.array_list.Managed([]const u8).init(alloc);
+    var has_bare_yield = false;
+    var i: usize = 0;
+    while (i < content.len) {
+        if (content[i] == '"' or content[i] == '\'' or content[i] == '`') {
+            const quote = content[i];
+            i += 1;
+            while (i < content.len) : (i += 1) {
+                if (content[i] == quote and !ch.isEscaped(content, i)) {
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i = ch.indexOfChar(content, '\n', i + 2) orelse content.len;
+            continue;
+        }
+        if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '*') {
+            i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
+            continue;
+        }
+        if (wordAt(content, i, "function") or wordAt(content, i, "class")) {
+            if (nextReturnScopeBlock(content, i)) |open| {
+                if (findMatchingBracket(content, open, '{', '}')) |close| {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if (ch.startsWith(content[i..], "=>")) {
+            const open = skipReturnTrivia(content, i + 2);
+            if (open < content.len and content[open] == '{') {
+                if (findMatchingBracket(content, open, '{', '}')) |close| {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if (!ch.startsWith(content[i..], "yield") or (i > 0 and ch.isIdentChar(content[i - 1])) or (i + 5 < content.len and ch.isIdentChar(content[i + 5]))) {
+            i += 1;
+            continue;
+        }
+
+        i += 5;
+        var saw_line_break = false;
+        while (i < content.len and ch.isWhitespace(content[i])) : (i += 1) {
+            if (content[i] == '\n' or content[i] == '\r') saw_line_break = true;
+        }
+        if (saw_line_break or i >= content.len or content[i] == ';' or content[i] == '}' or content[i] == ')' or content[i] == ']' or content[i] == ',') {
+            has_bare_yield = true;
+            continue;
+        }
+        var is_star = false;
+        if (content[i] == '*') {
+            is_star = true;
+            i += 1;
+            while (i < content.len and ch.isWhitespace(content[i])) : (i += 1) {}
+        }
+
+        const expression_start = i;
+        var paren_depth: i32 = 0;
+        var bracket_depth: i32 = 0;
+        var brace_depth: i32 = 0;
+        while (i < content.len) {
+            const c = content[i];
+            if (c == '"' or c == '\'' or c == '`') {
+                i = skipQuotedValue(content, i, c);
+                continue;
+            }
+            if (c == '/' and i + 1 < content.len and content[i + 1] == '/') {
+                if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
+                i = ch.lineCommentEnd(content, i + 2);
+                continue;
+            }
+            if (c == '/' and i + 1 < content.len and content[i + 1] == '*') {
+                i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
+                continue;
+            }
+            if (c == '(') paren_depth += 1 else if (c == ')') {
+                if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
+                paren_depth -= 1;
+            } else if (c == '[') bracket_depth += 1 else if (c == ']') {
+                if (bracket_depth == 0 and paren_depth == 0 and brace_depth == 0) break;
+                bracket_depth -= 1;
+            } else if (c == '{') brace_depth += 1 else if (c == '}') {
+                if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0) break;
+                brace_depth -= 1;
+            } else if (c == ';' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                break;
+            } else if ((c == '\n' or c == '\r') and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                var next = i + 1;
+                while (next < content.len and ch.isWhitespace(content[next])) next += 1;
+                if (next >= content.len or wordAt(content, next, "yield") or wordAt(content, next, "return") or content[next] == '}') break;
+            }
+            i += 1;
+        }
+        const expression = trim(content[expression_start..i]);
+        if (expression.len == 0) {
+            has_bare_yield = true;
+            continue;
+        }
+        var inferred = try withoutComments(alloc, try inferBodyExpressionTypeScoped(alloc, expression, parameters, depth + 1, class_scope, &return_scope));
+        if (is_star) inferred = try unwrapYieldStarType(alloc, inferred);
+        if (is_async) inferred = unwrapPromiseType(inferred);
+        if (!containsType(yield_types.items, inferred)) try yield_types.append(inferred);
+    }
+    if (has_bare_yield and !containsType(yield_types.items, "undefined")) try yield_types.append("undefined");
+    const yield_type = if (yield_types.items.len == 0 or containsType(yield_types.items, "unknown"))
+        "unknown"
+    else if (yield_types.items.len == 1)
+        yield_types.items[0]
+    else blk: {
+        var joined = std.array_list.Managed(u8).init(alloc);
+        for (yield_types.items, 0..) |member, idx| {
+            if (idx > 0) try joined.appendSlice(" | ");
+            const callable = findMainArrowIndex(member) != null and !(member.len >= 2 and member[0] == '(' and member[member.len - 1] == ')');
+            if (callable) try joined.append('(');
+            try joined.appendSlice(member);
+            if (callable) try joined.append(')');
+        }
+        break :blk try joined.toOwnedSlice();
+    };
+    const return_type = try inferFunctionBodyReturnTypeGeneric(alloc, body, raw_parameters, depth, class_scope, generics);
+    const wrapper: []const u8 = if (is_async) "AsyncGenerator" else "Generator";
+    return try std.fmt.allocPrint(alloc, "{s}<{s}, {s}, unknown>", .{ wrapper, yield_type, return_type });
+}
+
 pub fn inferFunctionBodyReturnType(alloc: std.mem.Allocator, body: []const u8, parameters: []const u8, depth: usize) InferError![]const u8 {
     return inferFunctionBodyReturnTypeScoped(alloc, body, parameters, depth, null);
 }
@@ -3904,38 +4065,173 @@ pub fn inferInstantiationExpressionType(alloc: std.mem.Allocator, value: []const
     return try std.fmt.allocPrint(alloc, "typeof {s}{s}", .{ target, trimmed[lt..span.end] });
 }
 
+fn isReservedUtilityIdent(name: []const u8) bool {
+    const root = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null", "undefined", "this", "super" }) |kw| {
+        if (std.mem.eql(u8, root, kw)) return true;
+    }
+    return false;
+}
+
+fn formatArrayOfTypes(alloc: std.mem.Allocator, items: []const []const u8) InferError![]const u8 {
+    if (items.len == 0) return "never[]";
+    if (items.len == 1) {
+        const single = items[0];
+        if (std.mem.indexOf(u8, single, " | ") != null or std.mem.indexOf(u8, single, " & ") != null or std.mem.indexOf(u8, single, " => ") != null) {
+            return try std.fmt.allocPrint(alloc, "({s})[]", .{single});
+        }
+        return try std.fmt.allocPrint(alloc, "{s}[]", .{single});
+    }
+    var out = std.array_list.Managed(u8).init(alloc);
+    try out.append('(');
+    for (items, 0..) |item, idx| {
+        if (idx > 0) try out.appendSlice(" | ");
+        try out.appendSlice(item);
+    }
+    try out.appendSlice(")[]");
+    return try out.toOwnedSlice();
+}
+
 pub fn inferObjectFreezeType(alloc: std.mem.Allocator, value: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError!?[]const u8 {
     const trimmed = trim(value);
-    if (!ch.startsWith(trimmed, "Object.freeze(") or trimmed[trimmed.len - 1] != ')') return null;
-    if (findMatchingBracket(trimmed, 13, '(', ')') != trimmed.len - 1) return null;
-    const arg = trim(trimmed[14 .. trimmed.len - 1]);
-    if (arg.len == 0) return null;
-    const saved_collect = _collect_clean_default;
-    const saved_result = _clean_default_result;
-    _collect_clean_default = false;
-    defer {
-        _collect_clean_default = saved_collect;
-        _clean_default_result = saved_result;
-    }
-    if (ch.endsWith(arg, "as const")) {
-        return try inferNarrowTypeWithKeyConstants(alloc, arg, true, false, depth + 1, key_constants);
-    }
-    if (arg.len >= 2 and arg[0] == '[' and arg[arg.len - 1] == ']' and findMatchingBracket(arg, 0, '[', ']') == arg.len - 1) {
-        const arr_type = try inferArrayTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants);
-        if (ch.startsWith(arr_type, "readonly ")) return arr_type;
-        return try std.fmt.allocPrint(alloc, "readonly {s}", .{arr_type});
-    }
-    if (arg.len >= 2 and arg[0] == '{' and arg[arg.len - 1] == '}' and findMatchingBracket(arg, 0, '{', '}') == arg.len - 1) {
-        const obj_type = try withoutComments(alloc, try inferObjectTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants));
-        return try std.fmt.allocPrint(alloc, "Readonly<{s}>", .{obj_type});
-    }
-    if (isEntityName(arg)) {
-        const root = arg[0 .. std.mem.indexOfScalar(u8, arg, '.') orelse arg.len];
-        for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null", "undefined", "this", "super" }) |kw| {
-            if (std.mem.eql(u8, root, kw)) return null;
+    if (trimmed.len < 4 or trimmed[trimmed.len - 1] != ')') return null;
+
+    if (ch.startsWith(trimmed, "Object.freeze(")) {
+        if (findMatchingBracket(trimmed, 13, '(', ')') != trimmed.len - 1) return null;
+        const arg = trim(trimmed[14 .. trimmed.len - 1]);
+        if (arg.len == 0) return null;
+        const saved_collect = _collect_clean_default;
+        const saved_result = _clean_default_result;
+        _collect_clean_default = false;
+        defer {
+            _collect_clean_default = saved_collect;
+            _clean_default_result = saved_result;
         }
-        return try std.fmt.allocPrint(alloc, "Readonly<typeof {s}>", .{arg});
+        if (ch.endsWith(arg, "as const")) {
+            return try inferNarrowTypeWithKeyConstants(alloc, arg, true, false, depth + 1, key_constants);
+        }
+        if (arg.len >= 2 and arg[0] == '[' and arg[arg.len - 1] == ']' and findMatchingBracket(arg, 0, '[', ']') == arg.len - 1) {
+            const arr_type = try inferArrayTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants);
+            if (ch.startsWith(arr_type, "readonly ")) return arr_type;
+            return try std.fmt.allocPrint(alloc, "readonly {s}", .{arr_type});
+        }
+        if (arg.len >= 2 and arg[0] == '{' and arg[arg.len - 1] == '}' and findMatchingBracket(arg, 0, '{', '}') == arg.len - 1) {
+            const obj_type = try withoutComments(alloc, try inferObjectTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants));
+            return try std.fmt.allocPrint(alloc, "Readonly<{s}>", .{obj_type});
+        }
+        if (isEntityName(arg) and !isReservedUtilityIdent(arg)) {
+            return try std.fmt.allocPrint(alloc, "Readonly<typeof {s}>", .{arg});
+        }
+        return null;
     }
+
+    if (ch.startsWith(trimmed, "Object.assign(")) {
+        if (findMatchingBracket(trimmed, 13, '(', ')') != trimmed.len - 1) return null;
+        const inner = trim(trimmed[14 .. trimmed.len - 1]);
+        if (inner.len == 0) return null;
+        const saved_collect = _collect_clean_default;
+        const saved_result = _clean_default_result;
+        _collect_clean_default = false;
+        defer {
+            _collect_clean_default = saved_collect;
+            _clean_default_result = saved_result;
+        }
+        const args = try parseArrayElements(alloc, inner);
+        if (args.len == 0) return null;
+        var parts = std.array_list.Managed([]const u8).init(alloc);
+        for (args) |raw_arg| {
+            const arg = trim(raw_arg);
+            if (arg.len == 0 or ch.startsWith(arg, "...")) return null;
+            if (arg.len >= 2 and arg[0] == '{' and arg[arg.len - 1] == '}' and findMatchingBracket(arg, 0, '{', '}') == arg.len - 1) {
+                if (trim(arg[1 .. arg.len - 1]).len == 0 and args.len > 1) continue;
+                const obj_type = try withoutComments(alloc, try inferObjectTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants));
+                if (!containsType(parts.items, obj_type)) try parts.append(obj_type);
+            } else if (isEntityName(arg) and !isReservedUtilityIdent(arg)) {
+                const ref_type = try std.fmt.allocPrint(alloc, "typeof {s}", .{arg});
+                if (!containsType(parts.items, ref_type)) try parts.append(ref_type);
+            } else {
+                const inferred = try withoutComments(alloc, try inferNarrowTypeWithKeyConstants(alloc, arg, false, false, depth + 1, key_constants));
+                if (std.mem.eql(u8, inferred, "unknown")) return null;
+                if (!containsType(parts.items, inferred)) try parts.append(inferred);
+            }
+        }
+        if (parts.items.len == 0) return "Record<string, never>";
+        return try std.mem.join(alloc, " & ", parts.items);
+    }
+
+    if (ch.startsWith(trimmed, "Array.of(")) {
+        if (findMatchingBracket(trimmed, 8, '(', ')') != trimmed.len - 1) return null;
+        const inner = trim(trimmed[9 .. trimmed.len - 1]);
+        if (inner.len == 0) return "never[]";
+        const saved_collect = _collect_clean_default;
+        const saved_result = _clean_default_result;
+        _collect_clean_default = false;
+        defer {
+            _collect_clean_default = saved_collect;
+            _clean_default_result = saved_result;
+        }
+        const args = try parseArrayElements(alloc, inner);
+        var types = std.array_list.Managed([]const u8).init(alloc);
+        for (args) |raw_arg| {
+            const arg = trim(raw_arg);
+            if (arg.len == 0 or ch.startsWith(arg, "...")) return null;
+            const t = try withoutComments(alloc, try inferNarrowTypeWithKeyConstants(alloc, arg, false, true, depth + 1, key_constants));
+            if (std.mem.eql(u8, t, "unknown")) return null;
+            if (!containsType(types.items, t)) try types.append(t);
+        }
+        return try formatArrayOfTypes(alloc, types.items);
+    }
+
+    if (ch.startsWith(trimmed, "Array.from")) {
+        const after = trimmed["Array.from".len..];
+        if (after.len >= 4 and after[0] == '<') {
+            if (findMatchingBracket(after, 0, '<', '>')) |gt| {
+                const call = trim(after[gt + 1 ..]);
+                if (call.len >= 2 and call[0] == '(' and findMatchingBracket(call, 0, '(', ')') == call.len - 1) {
+                    const type_args = try parseArrayElements(alloc, after[1..gt]);
+                    if (type_args.len == 1) {
+                        const t = trim(type_args[0]);
+                        if (t.len > 0) return try formatArrayOfTypes(alloc, &.{t});
+                    }
+                }
+            }
+        }
+        if (after.len >= 2 and after[0] == '(' and findMatchingBracket(after, 0, '(', ')') == after.len - 1) {
+            const inner = trim(after[1 .. after.len - 1]);
+            if (inner.len == 0) return null;
+            const args = try parseArrayElements(alloc, inner);
+            if (args.len != 1) return null;
+            const arg = trim(args[0]);
+            const saved_collect = _collect_clean_default;
+            const saved_result = _clean_default_result;
+            _collect_clean_default = false;
+            defer {
+                _collect_clean_default = saved_collect;
+                _clean_default_result = saved_result;
+            }
+            if (arg.len >= 2 and arg[0] == '[' and arg[arg.len - 1] == ']' and findMatchingBracket(arg, 0, '[', ']') == arg.len - 1) {
+                return try withoutComments(alloc, try inferArrayTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants));
+            }
+            if ((arg.len >= 2 and ((arg[0] == '\'' and arg[arg.len - 1] == '\'') or (arg[0] == '"' and arg[arg.len - 1] == '"') or (arg[0] == '`' and arg[arg.len - 1] == '`')))) {
+                return "string[]";
+            }
+            if (ch.startsWith(arg, "new Set(") or ch.startsWith(arg, "new Set<")) {
+                const set_t = try inferNewExpressionType(alloc, arg, null);
+                if (ch.startsWith(set_t, "Set<") and set_t[set_t.len - 1] == '>') {
+                    const elem = trim(set_t[4 .. set_t.len - 1]);
+                    if (elem.len > 0) return try formatArrayOfTypes(alloc, &.{elem});
+                }
+            }
+            if (ch.startsWith(arg, "new Map(") or ch.startsWith(arg, "new Map<")) {
+                const map_t = try inferNewExpressionType(alloc, arg, null);
+                if (ch.startsWith(map_t, "Map<") and map_t[map_t.len - 1] == '>') {
+                    const pair = trim(map_t[4 .. map_t.len - 1]);
+                    if (pair.len > 0) return try std.fmt.allocPrint(alloc, "[{s}][]", .{pair});
+                }
+            }
+        }
+    }
+
     return null;
 }
 

@@ -16,7 +16,7 @@ import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyn
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
 import { extractAllImportedItems } from '../processor/imports'
-import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
+import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
 
@@ -2368,7 +2368,16 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       // returns what its body returns. It used to be declared `void` unread,
       // so `function make() { return { ... } }` published as returning nothing
       // and every type derived from it (`ReturnType<typeof make>`) was empty.
-      if (!hasExplicitReturnType && !isGenerator) {
+      if (!hasExplicitReturnType && isGenerator) {
+        const body = source.slice(bodyStart, pos - 1)
+        const scope = createReturnTypeScope(body, _filename ?? 'stdin.ts', () => {
+          let name: string
+          do { name = `__dtsx_return_${classHelperCounter++}` } while (source.includes(name))
+          return name
+        }, declaration => retainNonExportedType(declaration.name, { ...declaration, start: pos, end: pos }), generics)
+        returnType = scope.finish(inferGeneratorBodyReturnType(body, isAsync, rawParams, scopedClassExpression, scope.resolve))
+      }
+      else if (!hasExplicitReturnType) {
         const body = source.slice(bodyStart, pos - 1)
         const scope = createReturnTypeScope(body, _filename ?? 'stdin.ts', () => {
           let name: string
@@ -3295,7 +3304,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           return
         // As for functions: an unannotated method returns what its body does,
         // in isolated mode too, rather than being declared `void` unread.
-        if (!hasExplicitReturnType && !isGenerator) {
+        if (!hasExplicitReturnType && isGenerator) {
+          inferredBody = source.slice(bodyStart, pos - 1)
+          retType = inferGeneratorBodyReturnType(inferredBody, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
+        }
+        else if (!hasExplicitReturnType) {
           inferredBody = source.slice(bodyStart, pos - 1)
           retType = inferFunctionBodyReturnType(inferredBody, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
         }
@@ -3319,7 +3332,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       const memberIndex = members.length
       members.push(`${modPrefix}${memberName}${optMark}${generics}${dtsParams}: ${inferredBody ? indentNestedType(retType) : retType};`)
       if (inferredBody) classFrames.at(-1)?.pending.push(() => {
-        const type = inferFunctionBodyReturnType(inferredBody!, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
+        const type = isGenerator
+          ? inferGeneratorBodyReturnType(inferredBody!, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
+          : inferFunctionBodyReturnType(inferredBody!, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
         members[memberIndex] = `${modPrefix}${memberName}${optMark}${generics}${dtsParams}: ${indentNestedType(type)};`
       })
     }
