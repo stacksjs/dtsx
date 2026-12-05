@@ -465,50 +465,97 @@ pub fn extractParamList(s: *Scanner) []const u8 {
     return s.source[start..s.pos];
 }
 
+const return_type_special_table: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ("'\"`/()[]<>{};\n\r \t") |byte| table[byte] = true;
+    break :blk table;
+};
+
 /// Extract return type annotation `: ReturnType` after params
 pub fn extractReturnType(s: *Scanner) []const u8 {
     s.skipWhitespaceAndComments();
     if (s.pos < s.len and s.source[s.pos] == ch.CH_COLON) {
         s.pos += 1; // skip :
         s.skipWhitespaceAndComments();
+        const src = s.source;
+        const len = s.len;
         const start = s.pos;
+        var pos = start;
         var depth: isize = 0;
         var last_type_token_end = start;
-        while (s.pos < s.len) {
-            const c = s.source[s.pos];
-            if (c == ch.CH_SQUOTE or c == ch.CH_DQUOTE or c == ch.CH_BACKTICK or c == ch.CH_SLASH) {
-                if (s.skipNonCode()) {
-                    // Literal types are significant; comments between tokens are trivia.
-                    if (c != ch.CH_SLASH) last_type_token_end = s.pos;
-                    continue;
-                }
+        while (pos < len) {
+            if (!return_type_special_table[src[pos]]) {
+                pos += 1;
+                while (pos < len and !return_type_special_table[src[pos]]) pos += 1;
+                last_type_token_end = pos;
+                continue;
             }
-            if (c == ch.CH_LPAREN or c == ch.CH_LBRACKET or c == ch.CH_LANGLE) {
-                depth += 1;
-            } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACKET or (c == ch.CH_RANGLE and !s.isArrowGT())) {
-                depth -= 1;
-            } else if (c == ch.CH_LBRACE) {
-                if (depth > 0) {
+            const c = src[pos];
+            switch (c) {
+                ' ', '\t' => {
+                    pos += 1;
+                    continue;
+                },
+                '\'', '"', '`', '/' => {
+                    s.pos = pos;
+                    if (s.skipNonCode()) {
+                        pos = s.pos;
+                        // Literal types are significant; comments between tokens are trivia.
+                        if (c != ch.CH_SLASH) last_type_token_end = pos;
+                        continue;
+                    }
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                '(', '[', '<' => {
                     depth += 1;
-                } else {
-                    if (expectsReturnTypeOperand(ch.sliceTrimmed(s.source, start, last_type_token_end))) {
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                ')', ']' => {
+                    depth -= 1;
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                '>' => {
+                    if (!(pos > 0 and src[pos - 1] == ch.CH_EQUAL)) depth -= 1;
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                '{' => {
+                    if (depth > 0) {
+                        depth += 1;
+                    } else if (expectsReturnTypeOperand(ch.sliceTrimmed(src, start, last_type_token_end))) {
                         depth += 1;
                     } else {
                         break; // function body
                     }
-                }
-            } else if (c == ch.CH_RBRACE) {
-                if (depth == 0) break;
-                depth -= 1;
-            } else if (depth == 0 and c == ch.CH_SEMI) {
-                break;
-            } else if (depth == 0 and (c == ch.CH_LF or c == ch.CH_CR)) {
-                if (s.checkASIMember() and !expectsReturnTypeOperand(ch.sliceTrimmed(s.source, start, last_type_token_end))) break;
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                '}' => {
+                    if (depth == 0) break;
+                    depth -= 1;
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                ';' => {
+                    if (depth == 0) break;
+                    last_type_token_end = pos + 1;
+                    pos += 1;
+                },
+                '\n', '\r' => {
+                    if (depth == 0) {
+                        s.pos = pos;
+                        if (s.checkASIMember() and !expectsReturnTypeOperand(ch.sliceTrimmed(src, start, last_type_token_end))) break;
+                    }
+                    pos += 1;
+                },
+                else => unreachable,
             }
-            if (!ch.isWhitespace(c)) last_type_token_end = s.pos + 1;
-            s.pos += 1;
         }
-        return ch.sliceTrimmed(s.source, start, s.pos);
+        s.pos = pos;
+        return ch.sliceTrimmed(src, start, pos);
     }
     return "";
 }
@@ -864,6 +911,12 @@ fn hasTopLevelDefault(param: []const u8) bool {
     return false;
 }
 
+const param_passthrough_table: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ("'\"`/()<>[]{}:,=@") |byte| table[byte] = true;
+    break :blk table;
+};
+
 pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     if (raw_params.len < 2) return "()";
     const inner = std.mem.trim(u8, raw_params[1 .. raw_params.len - 1], " \t\r\n");
@@ -881,65 +934,73 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
         var commas: usize = 0;
         var can_passthrough = true;
         var fp_i: usize = 0;
-        while (fp_i < inner.len) : (fp_i += 1) {
-            const c = inner[fp_i];
-            if (c == '\'' or c == '"' or c == '`') {
-                fp_i = quotedValueEnd(inner, fp_i, c);
-                if (fp_i == 0) break;
-                fp_i -= 1;
-                continue;
-            }
-            if (c == '/' and fp_i + 1 < inner.len and (inner[fp_i + 1] == '*' or inner[fp_i + 1] == '/')) {
-                can_passthrough = false;
-                break;
-            }
-            if (c == ch.CH_LPAREN or c == ch.CH_LANGLE) {
-                depth += 1;
-            } else if (c == ch.CH_RPAREN or (c == ch.CH_RANGLE and !(fp_i > 0 and inner[fp_i - 1] == ch.CH_EQUAL))) {
-                // The `>` of an arrow (`=>`) closes nothing; counting it left a
-                // default after an arrow type at depth -1, so the passthrough
-                // emitted `cb: () => void = () => {}` into a declaration.
-                depth -= 1;
-            } else if (c == ch.CH_LBRACE or c == ch.CH_LBRACKET) {
-                if (depth == 0 and !seen_colon) {
-                    can_passthrough = false;
-                    break;
+        while (fp_i < inner.len) {
+            if (at_param_start) {
+                while (fp_i < inner.len and (inner[fp_i] == ' ' or inner[fp_i] == '\t' or inner[fp_i] == '\r')) fp_i += 1;
+                if (fp_i >= inner.len) break;
+                const sc = inner[fp_i];
+                if (sc == 'p' or sc == 'r' or sc == 'o') {
+                    for (types.PARAM_MODIFIERS) |mod| {
+                        const word_end = fp_i + mod.len;
+                        if (ch.startsWith(inner[fp_i..], mod) and word_end < inner.len and !ch.isIdentChar(inner[word_end])) {
+                            const rest = std.mem.trimStart(u8, inner[word_end..], " \t\r");
+                            if (rest.len > 0 and rest[0] != ':' and rest[0] != '?' and rest[0] != '=' and rest[0] != ',') {
+                                can_passthrough = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!can_passthrough) break;
                 }
-                depth += 1;
-            } else if (c == ch.CH_RBRACE or c == ch.CH_RBRACKET) {
-                depth -= 1;
-            } else if (depth == 0) {
-                if (c == ch.CH_COLON) {
+                at_param_start = false;
+            }
+            while (fp_i < inner.len and !param_passthrough_table[inner[fp_i]]) fp_i += 1;
+            if (fp_i >= inner.len) break;
+            const c = inner[fp_i];
+            switch (c) {
+                '\'', '"', '`' => {
+                    fp_i = quotedValueEnd(inner, fp_i, c);
+                    continue;
+                },
+                '/' => {
+                    if (fp_i + 1 < inner.len and (inner[fp_i + 1] == '*' or inner[fp_i + 1] == '/')) {
+                        can_passthrough = false;
+                        break;
+                    }
+                },
+                '(', '<' => depth += 1,
+                ')' => depth -= 1,
+                '>' => if (fp_i == 0 or inner[fp_i - 1] != ch.CH_EQUAL) {
+                    depth -= 1;
+                },
+                '{', '[' => {
+                    if (depth == 0 and !seen_colon) {
+                        can_passthrough = false;
+                        break;
+                    }
+                    depth += 1;
+                },
+                '}', ']' => depth -= 1,
+                ':' => if (depth == 0) {
                     colons += 1;
                     seen_colon = true;
-                    at_param_start = false;
-                } else if (c == ch.CH_COMMA) {
+                },
+                ',' => if (depth == 0) {
                     commas += 1;
                     seen_colon = false;
                     at_param_start = true;
-                } else if (c == ch.CH_EQUAL and (fp_i + 1 >= inner.len or (inner[fp_i + 1] != ch.CH_RANGLE and inner[fp_i + 1] != ch.CH_EQUAL))) {
+                },
+                '=' => if (depth == 0 and (fp_i + 1 >= inner.len or (inner[fp_i + 1] != ch.CH_RANGLE and inner[fp_i + 1] != ch.CH_EQUAL))) {
                     can_passthrough = false;
                     break;
-                } else if (c == ch.CH_AT) {
+                },
+                '@' => if (depth == 0) {
                     can_passthrough = false;
                     break;
-                } else if (at_param_start and c != ' ' and c != '\t' and c != '\r') {
-                    if (c == 'p' or c == 'r' or c == 'o') {
-                        for (types.PARAM_MODIFIERS) |mod| {
-                            const word_end = fp_i + mod.len;
-                            if (ch.startsWith(inner[fp_i..], mod) and word_end < inner.len and !ch.isIdentChar(inner[word_end])) {
-                                const rest = std.mem.trimStart(u8, inner[word_end..], " \t\r");
-                                if (rest.len > 0 and rest[0] != ':' and rest[0] != '?' and rest[0] != '=' and rest[0] != ',') {
-                                    can_passthrough = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!can_passthrough) break;
-                    }
-                    at_param_start = false;
-                }
+                },
+                else => unreachable,
             }
+            fp_i += 1;
         }
         if (can_passthrough and colons >= commas + 1) return raw_params;
     }
@@ -2003,33 +2064,80 @@ pub fn extractTypeAlias(s: *Scanner, decl_start: usize, is_exported: bool) Decla
     if (s.pos < s.len and s.source[s.pos] == ch.CH_EQUAL) s.pos += 1;
     s.skipWhitespaceAndComments();
 
+    const src = s.source;
+    const len = s.len;
     const type_start = s.pos;
+    var pos = type_start;
     var depth: isize = 0;
     var last_code_end = type_start;
-    while (s.pos < s.len) {
-        const before = s.pos;
-        if (s.skipNonCode()) {
-            // Literal types end an operand; comments do not replace the last
-            // significant token when deciding whether a newline ends a type.
-            if (s.source[before] == '\'' or s.source[before] == '"' or s.source[before] == '`') {
-                last_code_end = s.pos;
-            } else if (depth == 0 and (std.mem.indexOfScalar(u8, s.source[before..s.pos], '\n') != null or std.mem.indexOfScalar(u8, s.source[before..s.pos], '\r') != null) and typeAliasLineBoundary(s, last_code_end)) break;
+    while (pos < len) {
+        if (!return_type_special_table[src[pos]]) {
+            pos += 1;
+            while (pos < len and !return_type_special_table[src[pos]]) pos += 1;
+            last_code_end = pos;
             continue;
         }
-        const c = s.source[s.pos];
-        if (depth == 0 and c == ch.CH_RBRACE) break;
-        if (c == ch.CH_LPAREN or c == ch.CH_LBRACE or c == ch.CH_LBRACKET or c == ch.CH_LANGLE) {
-            depth += 1;
-        } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACE or c == ch.CH_RBRACKET or (c == ch.CH_RANGLE and !s.isArrowGT())) {
-            depth -= 1;
-        } else if (depth == 0 and c == ch.CH_SEMI) {
-            break;
+        const c = src[pos];
+        switch (c) {
+            ' ', '\t' => {
+                pos += 1;
+                continue;
+            },
+            '\'', '"', '`', '/' => {
+                const before = pos;
+                s.pos = pos;
+                if (s.skipNonCode()) {
+                    pos = s.pos;
+                    // Literal types end an operand; comments do not replace the last
+                    // significant token when deciding whether a newline ends a type.
+                    if (c != ch.CH_SLASH) {
+                        last_code_end = pos;
+                    } else if (depth == 0 and (std.mem.indexOfScalar(u8, src[before..pos], '\n') != null or std.mem.indexOfScalar(u8, src[before..pos], '\r') != null) and typeAliasLineBoundary(s, last_code_end)) {
+                        break;
+                    }
+                    continue;
+                }
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            '(', '{', '[', '<' => {
+                depth += 1;
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            ')', ']' => {
+                depth -= 1;
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            '}' => {
+                if (depth == 0) break;
+                depth -= 1;
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            '>' => {
+                if (!(pos > 0 and src[pos - 1] == ch.CH_EQUAL)) depth -= 1;
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            ';' => {
+                if (depth == 0) break;
+                last_code_end = pos + 1;
+                pos += 1;
+            },
+            '\n', '\r' => {
+                if (depth == 0) {
+                    s.pos = pos;
+                    if (typeAliasLineBoundary(s, last_code_end)) break;
+                }
+                pos += 1;
+            },
+            else => unreachable,
         }
-        if (depth == 0 and (c == '\n' or c == '\r') and typeAliasLineBoundary(s, last_code_end)) break;
-        if (!ch.isWhitespace(c)) last_code_end = s.pos + 1;
-        s.pos += 1;
     }
-    const type_body = s.sliceTrimmed(type_start, s.pos);
+    s.pos = pos;
+    const type_body = s.sliceTrimmed(type_start, pos);
     if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
 
     // Direct alloc — fixed-shape "[export ]type name<G> = body".
@@ -3818,87 +3926,103 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
         break :blk false;
     };
 
-    // Split raw text by newlines and process line by line
-    const est_lines = @max(raw.len / 30, 4);
-    var filtered = std.array_list.Managed([]const u8).init(s.allocator);
-    filtered.ensureTotalCapacity(est_lines) catch {};
-    var indent_cache = std.array_list.Managed(usize).init(s.allocator);
-    indent_cache.ensureTotalCapacity(est_lines) catch {};
+    // Split raw text by newlines with SIMD indexOfChar and stack-buffer <=32 lines.
+    var stack_lines: [32][]const u8 = undefined;
+    var stack_indents: [32]usize = undefined;
+    var stack_len: usize = 0;
+    var heap_lines: ?std.array_list.Managed([]const u8) = null;
+    var heap_indents: ?std.array_list.Managed(usize) = null;
+    defer if (heap_lines) |*hl| hl.deinit();
+    defer if (heap_indents) |*hi| hi.deinit();
     var in_block_comment = false;
     var min_indent: usize = std.math.maxInt(usize);
 
     var line_start: usize = 0;
-    var li: usize = 0;
-    while (li <= raw.len) : (li += 1) {
-        if (li == raw.len or raw[li] == '\n') {
-            const line = raw[line_start..li];
-            line_start = li + 1;
+    while (line_start <= raw.len) {
+        const nl = ch.indexOfChar(raw, '\n', line_start);
+        const line_end = nl orelse raw.len;
+        const line = raw[line_start..line_end];
+        line_start = if (nl) |n| n + 1 else raw.len + 1;
 
-            if (has_comments) {
-                if (in_block_comment) {
-                    if (ch.contains(line, "*/"))
-                        in_block_comment = false;
+        var cleaned_line: []const u8 = undefined;
+        var iw: usize = 0;
+        var ct: []const u8 = undefined;
+
+        if (has_comments) {
+            if (in_block_comment) {
+                if (ch.contains(line, "*/"))
+                    in_block_comment = false;
+                continue;
+            }
+
+            const trimmed = ch.sliceTrimmed(line, 0, line.len);
+            if (trimmed.len == 0) continue;
+
+            // Skip standalone comment lines
+            if (trimmed[0] == '/') {
+                if (trimmed.len > 1 and trimmed[1] == '/') continue;
+                if (trimmed.len > 1 and trimmed[1] == '*') {
+                    if (!ch.contains(trimmed, "*/"))
+                        in_block_comment = true;
                     continue;
                 }
-
-                const trimmed = ch.sliceTrimmed(line, 0, line.len);
-                if (trimmed.len == 0) continue;
-
-                // Skip standalone comment lines
-                if (trimmed[0] == '/') {
-                    if (trimmed.len > 1 and trimmed[1] == '/') continue; // //
-                    if (trimmed.len > 1 and trimmed[1] == '*') { // /* or /**
-                        if (!ch.contains(trimmed, "*/"))
-                            in_block_comment = true;
-                        continue;
-                    }
-                }
-                if (trimmed[0] == '*') continue; // continuation of block comment
-
-                // Strip trailing inline comments and whitespace
-                var cleaned_line = stripTrailingInlineComment(line);
-                // Strip trailing semicolons (DTS convention for interfaces)
-                if (cleaned_line.len > 0 and cleaned_line[cleaned_line.len - 1] == ';')
-                    cleaned_line = cleaned_line[0 .. cleaned_line.len - 1];
-                const ct = ch.sliceTrimmed(cleaned_line, 0, cleaned_line.len);
-                if (ct.len == 0) continue;
-
-                filtered.append(cleaned_line) catch {};
-
-                // Compute indent
-                var iw: usize = 0;
-                while (iw < cleaned_line.len and (cleaned_line[iw] == ' ' or cleaned_line[iw] == '\t')) iw += 1;
-                // Single-byte literal check — `std.mem.eql` is overkill for a 1-char comparison.
-                if (!(ct.len == 1 and (ct[0] == '{' or ct[0] == '}'))) {
-                    if (iw < min_indent) min_indent = iw;
-                }
-                indent_cache.append(iw) catch {};
-            } else {
-                // No comments — just trim trailing whitespace
-                var end = line.len;
-                while (end > 0 and (line[end - 1] == ' ' or line[end - 1] == '\t' or line[end - 1] == '\r')) end -= 1;
-                if (end == 0) continue;
-                var cleaned_line = line[0..end];
-                // Strip trailing semicolons
-                if (cleaned_line.len > 0 and cleaned_line[cleaned_line.len - 1] == ';')
-                    cleaned_line = cleaned_line[0 .. cleaned_line.len - 1];
-                const ct = ch.sliceTrimmed(cleaned_line, 0, cleaned_line.len);
-                if (ct.len == 0) continue;
-
-                filtered.append(cleaned_line) catch {};
-
-                var iw: usize = 0;
-                while (iw < cleaned_line.len and (cleaned_line[iw] == ' ' or cleaned_line[iw] == '\t')) iw += 1;
-                // Single-byte literal check — `std.mem.eql` is overkill for a 1-char comparison.
-                if (!(ct.len == 1 and (ct[0] == '{' or ct[0] == '}'))) {
-                    if (iw < min_indent) min_indent = iw;
-                }
-                indent_cache.append(iw) catch {};
             }
+            if (trimmed[0] == '*') continue;
+
+            // Strip trailing inline comments and whitespace
+            cleaned_line = stripTrailingInlineComment(line);
+            if (cleaned_line.len > 0 and cleaned_line[cleaned_line.len - 1] == ';')
+                cleaned_line = cleaned_line[0 .. cleaned_line.len - 1];
+            while (iw < cleaned_line.len and (cleaned_line[iw] == ' ' or cleaned_line[iw] == '\t')) iw += 1;
+            var ct_end = cleaned_line.len;
+            while (ct_end > iw and ch.isWhitespace(cleaned_line[ct_end - 1])) ct_end -= 1;
+            ct = cleaned_line[iw..ct_end];
+            if (ct.len == 0) continue;
+        } else {
+            // No comments — trim trailing whitespace and leading indent in one pass
+            var end = line.len;
+            while (end > 0 and (line[end - 1] == ' ' or line[end - 1] == '\t' or line[end - 1] == '\r')) end -= 1;
+            if (end == 0) continue;
+            cleaned_line = line[0..end];
+            if (cleaned_line[cleaned_line.len - 1] == ';')
+                cleaned_line = cleaned_line[0 .. cleaned_line.len - 1];
+            while (iw < cleaned_line.len and (cleaned_line[iw] == ' ' or cleaned_line[iw] == '\t')) iw += 1;
+            var ct_end = cleaned_line.len;
+            while (ct_end > iw and ch.isWhitespace(cleaned_line[ct_end - 1])) ct_end -= 1;
+            ct = cleaned_line[iw..ct_end];
+            if (ct.len == 0) continue;
+        }
+
+        if (!(ct.len == 1 and (ct[0] == '{' or ct[0] == '}'))) {
+            if (iw < min_indent) min_indent = iw;
+        }
+
+        if (heap_lines) |*hl| {
+            hl.append(cleaned_line) catch {};
+            heap_indents.?.append(iw) catch {};
+        } else if (stack_len < stack_lines.len) {
+            stack_lines[stack_len] = cleaned_line;
+            stack_indents[stack_len] = iw;
+            stack_len += 1;
+        } else {
+            const est_lines = @max(raw.len / 24, 64);
+            var hl = std.array_list.Managed([]const u8).init(s.allocator);
+            hl.ensureTotalCapacity(est_lines) catch {};
+            hl.appendSlice(&stack_lines) catch {};
+            hl.append(cleaned_line) catch {};
+            var hi = std.array_list.Managed(usize).init(s.allocator);
+            hi.ensureTotalCapacity(est_lines) catch {};
+            hi.appendSlice(&stack_indents) catch {};
+            hi.append(iw) catch {};
+            heap_lines = hl;
+            heap_indents = hi;
         }
     }
 
-    if (filtered.items.len == 0) return "{}";
+    const filtered_items: []const []const u8 = if (heap_lines) |*hl| hl.items else stack_lines[0..stack_len];
+    const indent_items: []const usize = if (heap_indents) |*hi| hi.items else stack_indents[0..stack_len];
+
+    if (filtered_items.len == 0) return "{}";
 
     // Direct alloc: output ≤ raw.len (we're only removing/shifting content)
     const buf = s.allocator.alloc(u8, raw.len) catch return raw;
@@ -3906,7 +4030,7 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
 
     // If minIndent <= 2, return filtered lines as-is
     if (min_indent == std.math.maxInt(usize) or min_indent <= 2) {
-        for (filtered.items, 0..) |line, i| {
+        for (filtered_items, 0..) |line, i| {
             if (i > 0) {
                 buf[pos] = '\n';
                 pos += 1;
@@ -3919,7 +4043,7 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
 
     // Re-indent: offset = minIndent - 2
     const offs = min_indent - 2;
-    for (filtered.items, 0..) |line, i| {
+    for (filtered_items, 0..) |line, i| {
         if (i > 0) {
             buf[pos] = '\n';
             pos += 1;
@@ -3932,7 +4056,7 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
             continue;
         }
 
-        const current_indent = indent_cache.items[i];
+        const current_indent = indent_items[i];
         if (current_indent > min_indent) {
             @memcpy(buf[pos..][0..line.len], line);
             pos += line.len;
