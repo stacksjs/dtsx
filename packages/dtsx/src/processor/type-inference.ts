@@ -378,6 +378,9 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   const instType = inferInstantiationExpressionType(trimmed)
   if (instType !== null) return instType
 
+  const tagType = inferTaggedTemplateType(trimmed)
+  if (tagType !== null) return tagType
+
   // Conditional expressions (`cond ? a : b`) become the union of their branch types.
   const questionIdx = findTopLevelToken(trimmed, '?', 0)
   if (questionIdx !== -1 && questionIdx + 1 < trimmed.length && trimmed[questionIdx + 1] !== '?' && trimmed[questionIdx + 1] !== '.') {
@@ -478,6 +481,35 @@ export function inferInstantiationExpressionType(value: string): string | null {
   const span = createInitializerTypeReader(trimmed)(lt, 0)
   if (!span || !span.completeOperand || span.parameters || span.end !== trimmed.length) return null
   return `typeof ${target}${trimmed.slice(lt, span.end)}`
+}
+
+export function inferTaggedTemplateType(value: string): string | null {
+  const trimmed = value.trim()
+  if (trimmed.length < 3 || !trimmed.endsWith('`')) return null
+  const c0 = trimmed.charCodeAt(0)
+  if (!((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95 || c0 === 36)) return null
+  let i = 0
+  while (i < trimmed.length) {
+    const c = trimmed.charCodeAt(i)
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c === 46) i++
+    else break
+  }
+  const target = trimmed.slice(0, i)
+  if (!isEntityName(target)) return null
+  const dot = target.indexOf('.')
+  const root = dot === -1 ? target : target.slice(0, dot)
+  if (INSTANTIATION_KEYWORDS.has(root)) return null
+  let typeArgs = ''
+  if (i < trimmed.length && trimmed.charCodeAt(i) === 60) {
+    const span = createInitializerTypeReader(trimmed)(i, 0)
+    if (!span || !span.completeOperand || span.parameters) return null
+    typeArgs = trimmed.slice(i, span.end)
+    i = span.end
+  }
+  if (i >= trimmed.length || trimmed.charCodeAt(i) !== 96) return null
+  if (skipQuotedValue(trimmed, i, 96) !== trimmed.length) return null
+  if (target === 'String.raw' || target.endsWith('.raw')) return 'string'
+  return `ReturnType<typeof ${target}${typeArgs}>`
 }
 
 function unionOfTypes(left: string, right: string): string {

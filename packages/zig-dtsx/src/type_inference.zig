@@ -2711,6 +2711,7 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
 
     if (try inferCallType(alloc, trimmed)) |call_type| return call_type;
     if (try inferInstantiationExpressionType(alloc, trimmed)) |inst_type| return inst_type;
+    if (try inferTaggedTemplateType(alloc, trimmed)) |tag_type| return tag_type;
     // Element and member reads stay unknown, as in the TypeScript emitter: the
     // object may be an undeclared global (`$props['metadata']`), and a
     // declaration cannot query it.
@@ -3608,6 +3609,33 @@ pub fn inferInstantiationExpressionType(alloc: std.mem.Allocator, value: []const
     const span = (try reader.read(lt, 0, null)) orelse return null;
     if (!span.complete_operand or span.parameters or span.end != trimmed.len) return null;
     return try std.fmt.allocPrint(alloc, "typeof {s}{s}", .{ target, trimmed[lt..span.end] });
+}
+
+pub fn inferTaggedTemplateType(alloc: std.mem.Allocator, value: []const u8) InferError!?[]const u8 {
+    const trimmed = trim(value);
+    if (trimmed.len < 3 or trimmed[trimmed.len - 1] != '`') return null;
+    if (!ch.isIdentStart(trimmed[0])) return null;
+    var i: usize = 0;
+    while (i < trimmed.len and (ch.isIdentChar(trimmed[i]) or trimmed[i] == '.')) : (i += 1) {}
+    const target = trimmed[0..i];
+    if (!isEntityName(target)) return null;
+    const root = target[0 .. std.mem.indexOfScalar(u8, target, '.') orelse target.len];
+    for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null" }) |kw| {
+        if (std.mem.eql(u8, root, kw)) return null;
+    }
+    var type_args: []const u8 = "";
+    if (i < trimmed.len and trimmed[i] == '<') {
+        var reader = try @import("initializer_type_spans.zig").Reader.initOwned(alloc, trimmed);
+        defer reader.deinit();
+        const span = (try reader.read(i, 0, null)) orelse return null;
+        if (!span.complete_operand or span.parameters) return null;
+        type_args = trimmed[i..span.end];
+        i = span.end;
+    }
+    if (i >= trimmed.len or trimmed[i] != '`') return null;
+    if (skipQuotedValue(trimmed, i, '`') != trimmed.len) return null;
+    if (std.mem.eql(u8, target, "String.raw") or ch.endsWith(target, ".raw")) return "string";
+    return try std.fmt.allocPrint(alloc, "ReturnType<typeof {s}{s}>", .{ target, type_args });
 }
 
 pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope: ?ConstructorScope) InferError![]const u8 {
