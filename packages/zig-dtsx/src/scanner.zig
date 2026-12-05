@@ -56,6 +56,7 @@ pub const Scanner = struct {
     isolated_declarations: bool,
     external_module: bool = false,
     has_unknown_top_level_stmt: bool = false,
+    has_non_exported_ambient_var: bool = false,
     pending_error: ?anyerror = null,
     binding_name_counter: usize = 0,
     inference_sources: []const module_syntax.InferenceSource = &.{},
@@ -1148,6 +1149,21 @@ pub const Scanner = struct {
         // Main scan loop — delegate to scan_loop module
         try @import("scan_loop.zig").scanMainLoop(self);
         if (self.pending_error) |err| return err;
+        // Any non-exported `declare const/let/var` seen before the file's first
+        // import/export belongs to private closure once we know this is a module.
+        if (self.external_module and self.has_non_exported_ambient_var) {
+            var kept: usize = 0;
+            for (self.declarations.items) |d| {
+                if (!d.is_exported and d.kind == .variable_decl) {
+                    self.putNonExportedType(d.name, d);
+                } else {
+                    self.declarations.items[kept] = d;
+                    kept += 1;
+                }
+            }
+            self.declarations.shrinkRetainingCapacity(kept);
+            if (self.pending_error) |err| return err;
+        }
         try @import("semantic_context.zig").resolveConstructorFields(self);
 
         // Discard overload implementations before computing the emitted dependency graph.

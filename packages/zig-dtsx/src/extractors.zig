@@ -3848,6 +3848,7 @@ pub fn handleDeclare(s: *Scanner, stmt_start: usize, is_exported: bool) void {
                 const decls = extractVariable(s, stmt_start, "const", is_exported);
                 for (decls) |d| {
                     if (is_exported or !s.external_module) {
+                        if (!is_exported) s.has_non_exported_ambient_var = true;
                         s.declarations.append(d) catch {};
                     } else s.putNonExportedType(d.name, d);
                 }
@@ -3868,6 +3869,7 @@ pub fn handleDeclare(s: *Scanner, stmt_start: usize, is_exported: bool) void {
         const decls = extractVariable(s, stmt_start, kind, is_exported);
         for (decls) |d| {
             if (is_exported or !s.external_module) {
+                if (!is_exported) s.has_non_exported_ambient_var = true;
                 s.declarations.append(d) catch {};
             } else s.putNonExportedType(d.name, d);
         }
