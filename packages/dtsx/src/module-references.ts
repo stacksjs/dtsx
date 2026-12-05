@@ -279,6 +279,7 @@ export function scanModuleReferences(source: string): ModuleReference[] {
       }
       const typeOnly = text(next) === 'type' && text(next + 1) !== 'from' && text(next + 1) !== '=' && text(next + 1) !== ','
       if (typeOnly) next++
+      if (!typeOnly && text(next) === 'defer' && text(next + 1) === '*') next++
       if (word(next)) {
         next++
         if (text(next) === '=') {

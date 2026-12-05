@@ -345,6 +345,11 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   if (trimmed.startsWith('typeof ') && isUnaryOperand(trimmed.slice(7))) return 'string'
   if (trimmed.startsWith('void ') && isUnaryOperand(trimmed.slice(5))) return 'undefined'
   if (trimmed.startsWith('delete ') && isUnaryOperand(trimmed.slice(7))) return 'boolean'
+  if (trimmed[0] === '!' && trimmed.length > 1 && isUnaryOperand(trimmed.slice(1))) return 'boolean'
+  if ((trimmed[0] === '+' || trimmed[0] === '~') && trimmed.length > 1 && isUnaryOperand(trimmed.slice(1))) return 'number'
+  if (trimmed[0] === '-' && trimmed.length > 1 && !(trimmed[1] >= '0' && trimmed[1] <= '9') && isUnaryOperand(trimmed.slice(1))) return 'number'
+  if (isRegexLiteral(trimmed)) return 'RegExp'
+  if (trimmed === 'NaN' || trimmed === 'Infinity') return 'number'
 
   // BigInt literals (digits followed by 'n')
   if (isBigIntLiteral(trimmed)) {
@@ -1212,8 +1217,33 @@ function inferPrefixAssertion(value: string): string | undefined {
   return value.slice(1, span.end - 1).trim()
 }
 
+function isRegexLiteral(value: string): boolean {
+  if (value.length < 2 || value[0] !== '/') return false
+  let inCharacterClass = false
+  for (let i = 1; i < value.length; i++) {
+    const char = value[i]
+    if (char === '\\') {
+      i++
+      continue
+    }
+    if (char === '[') inCharacterClass = true
+    else if (char === ']') inCharacterClass = false
+    else if (char === '/' && !inCharacterClass) {
+      for (let j = i + 1; j < value.length; j++) {
+        if (!/[\w$]/.test(value[j])) return false
+      }
+      return true
+    }
+  }
+  return false
+}
+
 function isUnaryOperand(value: string): boolean {
   value = withoutEdgeComments(value)
+  while (value.length > 0 && (value[0] === '!' || value[0] === '+' || value[0] === '-' || value[0] === '~')) {
+    value = withoutEdgeComments(value.slice(1))
+  }
+  if (!value) return false
   let depth = 0
   let readType: ReturnType<typeof createInitializerTypeReader> | undefined
   for (let i = 0; i < value.length; i++) {

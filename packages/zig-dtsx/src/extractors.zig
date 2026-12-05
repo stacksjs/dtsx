@@ -279,6 +279,10 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         if (is_type_only and ch.startsWith(import_part, "type ")) {
             import_part = ch.sliceTrimmed(import_part, 5, import_part.len);
         }
+        if (!is_type_only and ch.startsWith(import_part, "defer ")) {
+            const after_defer = ch.sliceTrimmed(import_part, 6, import_part.len);
+            if (after_defer.len > 0 and after_defer[0] == '*') import_part = after_defer;
+        }
 
         var default_name: ?[]const u8 = null;
         var named_items = std.array_list.Managed([]const u8).init(s.allocator);

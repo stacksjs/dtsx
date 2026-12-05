@@ -1320,7 +1320,11 @@ fn inferPrefixAssertion(alloc: std.mem.Allocator, value: []const u8) InferError!
 }
 
 fn isUnaryOperand(alloc: std.mem.Allocator, raw_value: []const u8) InferError!bool {
-    const value = withoutEdgeComments(raw_value);
+    var value = withoutEdgeComments(raw_value);
+    while (value.len > 0 and (value[0] == '!' or value[0] == '+' or value[0] == '-' or value[0] == '~')) {
+        value = withoutEdgeComments(value[1..]);
+    }
+    if (value.len == 0) return false;
     var reader: ?@import("initializer_type_spans.zig").Reader = null;
     defer if (reader) |*parser| parser.deinit();
     var depth: i32 = 0;
@@ -2489,11 +2493,11 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // `typeof x` is a string, but `typeof x === 'object' && ...` is a larger
     // expression; leave those to the comparison and logical rules below.
     if (ch.startsWith(trimmed, "typeof ") and try isUnaryOperand(alloc, trimmed[7..])) return "string";
-    if (ch.startsWith(trimmed, "void ")) return "undefined";
-    if (ch.startsWith(trimmed, "delete ")) return "boolean";
-    if (trimmed[0] == '!') return "boolean";
-    if ((trimmed[0] == '+' or trimmed[0] == '~') and trimmed.len > 1) return "number";
-    if (trimmed[0] == '-' and trimmed.len > 1 and !(trimmed[1] >= '0' and trimmed[1] <= '9')) return "number";
+    if (ch.startsWith(trimmed, "void ") and try isUnaryOperand(alloc, trimmed[5..])) return "undefined";
+    if (ch.startsWith(trimmed, "delete ") and try isUnaryOperand(alloc, trimmed[7..])) return "boolean";
+    if (trimmed[0] == '!' and trimmed.len > 1 and try isUnaryOperand(alloc, trimmed[1..])) return "boolean";
+    if ((trimmed[0] == '+' or trimmed[0] == '~') and trimmed.len > 1 and try isUnaryOperand(alloc, trimmed[1..])) return "number";
+    if (trimmed[0] == '-' and trimmed.len > 1 and !(trimmed[1] >= '0' and trimmed[1] <= '9') and try isUnaryOperand(alloc, trimmed[1..])) return "number";
     if (isRegexLiteral(trimmed)) return "RegExp";
 
     // Fast path: if first char is a digit, it's almost certainly a number or BigInt literal
@@ -4473,4 +4477,14 @@ test "collapseWhitespace preserves spaces inside strings with escaped quotes" {
         "{ a: 'path\\\\', b: 1 }",
         try collapseWhitespace(alloc, "{ a: 'path\\\\',\n  b: 1 }"),
     );
+}
+
+test "unary negation does not swallow ternary or logical expressions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try std.testing.expectEqualStrings("boolean", try inferNarrowType(alloc, "!flag", true, false, 0));
+    try std.testing.expectEqualStrings("boolean", try inferNarrowType(alloc, "!!flag", true, false, 0));
+    try std.testing.expectEqualStrings("'active' | 'off'", try inferNarrowType(alloc, "!disabled ? 'active' : 'off'", true, false, 0));
+    try std.testing.expectEqualStrings("boolean | 'fallback'", try inferNarrowType(alloc, "!flag || 'fallback'", true, false, 0));
 }

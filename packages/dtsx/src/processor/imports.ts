@@ -142,6 +142,9 @@ export function parseImportDetailed(importText: string): ParsedImport | null {
   if (isTypeOnly && importPart.startsWith('type ')) {
     importPart = importPart.slice(5).trim()
   }
+  if (!isTypeOnly && importPart.startsWith('defer ') && importPart.slice(6).trimStart().startsWith('*')) {
+    importPart = importPart.slice(6).trim()
+  }
 
   let defaultName: string | null = null
   const namedItems: ImportItem[] = []
