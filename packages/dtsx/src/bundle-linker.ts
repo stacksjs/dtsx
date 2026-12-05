@@ -17,7 +17,7 @@
  * It works on generated declaration text rather than on source, so every
  * inferred type is the one per-file generation produced.
  */
-import { relative } from 'node:path'
+import { dirname, extname, join, relative, resolve } from 'node:path'
 import { isExternalModuleSource } from './declaration-references'
 import { scanAmbientDeclarationMembers } from './extractor/scanner'
 import { resolveRelativeSpecifier } from './module-graph'
@@ -80,6 +80,8 @@ interface ModuleInfo {
 }
 
 function ambientBlock(text: string): { specifier?: string, body: string, start: number, end: number } | undefined {
+  if (!text.startsWith('declare') && !(text.startsWith('export') && text.includes('declare'))) return undefined
+  if (!text.includes('module') && !text.includes('global')) return undefined
   const tokens = tokenizeDeclarationSyntax(text)
   const word = (index: number): string => tokens[index] ? text.slice(tokens[index].start, tokens[index].end) : ''
   let index = word(0) === 'export' ? 1 : 0
@@ -101,7 +103,27 @@ function ambientBlock(text: string): { specifier?: string, body: string, start: 
   return undefined
 }
 
-const IDENT = /^[A-Z_$][\w$]*$/i
+function isStmtStartChar(code: number): boolean {
+  return (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57)
+    || code === 95 // _
+    || code === 36 // $
+    || code === 64 // @
+    || code === 47 // /
+}
+
+function isIdentStartCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36
+}
+
+function isIdentPartCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code === 95 || code === 36
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 0xFEFF
+}
 
 /**
  * Split generated declaration text into top-level statements, each with the
@@ -184,8 +206,7 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
       continue
     }
     if (depth === 0 && c === '\n') {
-      const next = text[i + 1]
-      if (next !== undefined && /[\w$@/]/.test(next)) flush(i + 1)
+      if (i + 1 < n && isStmtStartChar(text.charCodeAt(i + 1))) flush(i + 1)
       i++
       continue
     }
@@ -198,7 +219,7 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
 function isCommentOnly(chunk: string): boolean {
   let i = 0
   while (i < chunk.length) {
-    while (i < chunk.length && /\s/.test(chunk[i])) i++
+    while (i < chunk.length && isWhitespaceCode(chunk.charCodeAt(i))) i++
     if (i >= chunk.length) return true
     if (chunk.startsWith('//', i)) {
       const end = chunk.indexOf('\n', i)
@@ -273,43 +294,47 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
 
     const text = statement.text.replace(/;\s*$/, '').trim()
 
-    const imported = text.startsWith('import') ? parseImportDetailed(text) : null
-    if (imported && !imported.isImportEquals) {
-      const specifier = imported.source
-      if (imported.defaultName) info.imports.set(imported.defaultName, { specifier, imported: 'default' })
-      if (imported.namespaceName) info.imports.set(imported.namespaceName, { specifier, imported: '*' })
-      for (const named of imported.namedItems) info.imports.set(named.name, { specifier, imported: /^['"]/.test(named.originalName) ? decodeStringLiteral(named.originalName)! : named.originalName })
-      continue
-    }
-    if (/^import\s+['"]/.test(text)) {
-      info.verbatim.push(statement)
-      continue
+    if (text.startsWith('import')) {
+      const imported = parseImportDetailed(text)
+      if (imported && !imported.isImportEquals) {
+        const specifier = imported.source
+        if (imported.defaultName) info.imports.set(imported.defaultName, { specifier, imported: 'default' })
+        if (imported.namespaceName) info.imports.set(imported.namespaceName, { specifier, imported: '*' })
+        for (const named of imported.namedItems) info.imports.set(named.name, { specifier, imported: /^['"]/.test(named.originalName) ? decodeStringLiteral(named.originalName)! : named.originalName })
+        continue
+      }
+      if (/^import\s+['"]/.test(text)) {
+        info.verbatim.push(statement)
+        continue
+      }
     }
 
-    let match = text.match(/^export\s+(?:type\s+)?\*\s+as\s+([\w$]+)\s+from\s+(['"])([^'"]+)\2/)
-    if (match) {
-      info.namespaceReExports.push({ specifier: match[3], exported: match[1] })
-      continue
-    }
-    match = text.match(/^export\s+(?:type\s+)?\*\s+from\s+(['"])([^'"]+)\1/)
-    if (match) {
-      info.starReExports.push(match[2])
-      continue
-    }
-    match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}\s+from\s+(['"])([^'"]+)\2/)
-    if (match) {
-      for (const spec of parseSpecifierList(match[1])) info.namedReExports.push({ specifier: match[3], imported: spec.local, exported: spec.exported })
-      continue
-    }
-    match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}$/)
-    if (match) {
-      for (const spec of parseSpecifierList(match[1])) info.localExports.set(spec.exported, spec.local)
-      continue
-    }
-    match = text.match(/^export\s+default\s+([\w$]+)$/)
-    if (match && IDENT.test(match[1])) {
-      info.localExports.set('default', match[1])
-      continue
+    if (text.startsWith('export')) {
+      let match = text.match(/^export\s+(?:type\s+)?\*\s+as\s+([\w$]+)\s+from\s+(['"])([^'"]+)\2/)
+      if (match) {
+        info.namespaceReExports.push({ specifier: match[3], exported: match[1] })
+        continue
+      }
+      match = text.match(/^export\s+(?:type\s+)?\*\s+from\s+(['"])([^'"]+)\1/)
+      if (match) {
+        info.starReExports.push(match[2])
+        continue
+      }
+      match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}\s+from\s+(['"])([^'"]+)\2/)
+      if (match) {
+        for (const spec of parseSpecifierList(match[1])) info.namedReExports.push({ specifier: match[3], imported: spec.local, exported: spec.exported })
+        continue
+      }
+      match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}$/)
+      if (match) {
+        for (const spec of parseSpecifierList(match[1])) info.localExports.set(spec.exported, spec.local)
+        continue
+      }
+      match = text.match(/^export\s+default\s+([\w$]+)$/)
+      if (match && isIdentStartCode(match[1].charCodeAt(0))) {
+        info.localExports.set('default', match[1])
+        continue
+      }
     }
     const block = ambientBlock(text)
     if (block?.specifier !== undefined && isExternalModuleSource(dts)) {
@@ -347,132 +372,181 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
  */
 export function renameIdentifiers(text: string, renames: Map<string, string>): string {
   if (renames.size === 0) return text
-  const tokens = tokenizeDeclarationSyntax(text)
-  const literalEnds = new Map(tokens.filter(token => token.kind === 'literal').map(token => [token.start, token.end]))
-  const tokenText = (index: number): string => tokens[index] ? text.slice(tokens[index].start, tokens[index].end) : ''
-  const pairs = new Map<number, number>()
-  const stack: number[] = []
-  for (let index = 0; index < tokens.length; index++) {
-    const word = tokenText(index)
-    if (['(', '[', '{', '<'].includes(word)) stack.push(index)
-    else if ([')', ']', '}', '>'].includes(word) && !(word === '>' && tokenText(index - 1) === '=')) {
-      const open = stack.at(-1)
-      if (open !== undefined && ['()', '[]', '{}', '<>'].includes(tokenText(open) + word)) {
-        stack.pop()
-        pairs.set(open, index)
+  if (renames.size <= 16) {
+    let anyMatch = false
+    for (const key of renames.keys()) {
+      if (text.includes(key)) { anyMatch = true; break }
+    }
+    if (!anyMatch) return text
+  }
+  const hasGenerics = text.includes('<')
+  const hasNamespace = text.includes('namespace') || text.includes('module')
+  const hasBacktick = text.includes('`')
+  let literalEnds: Map<number, number> | undefined
+  let shadowed: Set<number> | undefined
+
+  if (hasGenerics || hasNamespace || hasBacktick) {
+    const tokens = tokenizeDeclarationSyntax(text)
+    const tokenCount = tokens.length
+    if (hasBacktick) {
+      for (let idx = 0; idx < tokenCount; idx++) {
+        if (tokens[idx].kind === 'literal') {
+          literalEnds ??= new Map()
+          literalEnds.set(tokens[idx].start, tokens[idx].end)
+        }
+      }
+    }
+    if (hasGenerics || hasNamespace) {
+      const texts = new Array<string>(tokenCount)
+      for (let idx = 0; idx < tokenCount; idx++) texts[idx] = text.slice(tokens[idx].start, tokens[idx].end)
+      const tokenText = (index: number): string => (index >= 0 && index < tokenCount) ? texts[index] : ''
+      const pairs = new Map<number, number>()
+      const stack: number[] = []
+      for (let index = 0; index < tokenCount; index++) {
+        const word = texts[index]
+        if (word.length === 1) {
+          if (word === '(' || word === '[' || word === '{' || word === '<') stack.push(index)
+          else if ((word === ')' || word === ']' || word === '}' || word === '>') && !(word === '>' && tokenText(index - 1) === '=')) {
+            const open = stack.length > 0 ? stack[stack.length - 1] : undefined
+            if (open !== undefined) {
+              const opener = texts[open]
+              if ((opener === '(' && word === ')') || (opener === '[' && word === ']') || (opener === '{' && word === '}') || (opener === '<' && word === '>')) {
+                stack.pop()
+                pairs.set(open, index)
+              }
+            }
+          }
+        }
+      }
+      const signatureEnd = (start: number): number => {
+        for (let index = start; index < tokenCount; index++) {
+          const w = texts[index]
+          if (w === ';' || w === ',' || w === ')' || w === ']' || w === '}' || (w === '>' && tokenText(index - 1) !== '=')) return index
+          const close = pairs.get(index)
+          if (close !== undefined) index = close
+        }
+        return tokenCount
+      }
+      if (hasGenerics) {
+        for (let open = 0; open < tokenCount; open++) {
+          if (texts[open] !== '<') continue
+          const close = pairs.get(open)
+          if (close === undefined) continue
+          const prev2 = tokenText(open - 2)
+          const declaration = prev2 === 'class' || prev2 === 'interface' || prev2 === 'type'
+          if (!declaration && tokenText(close + 1) !== '(') continue
+          const names = new Set<string>()
+          for (let index = open + 1; index < close; index++) {
+            if (index === open + 1 || tokenText(index - 1) === ',') {
+              while (index < close && (texts[index] === 'const' || texts[index] === 'in' || texts[index] === 'out')) index++
+              if (index < close && tokens[index].kind === 'word') names.add(texts[index])
+            }
+            const nested = pairs.get(index)
+            if (nested !== undefined) index = nested
+          }
+          if (names.size === 0) continue
+          let end = signatureEnd(close + 1)
+          if (declaration && prev2 !== 'type') {
+            for (let index = close + 1; index < tokenCount; index++) {
+              if (texts[index] === '{') { end = pairs.get(index) ?? end; break }
+              const nested = pairs.get(index)
+              if (nested !== undefined) index = nested
+            }
+          }
+          for (let index = open + 1; index < end; index++) {
+            const valueHeritage = prev2 === 'class' && index > close && tokenText(index - 1) === 'extends'
+            if (names.has(texts[index]) && tokenText(index - 1) !== 'typeof' && !valueHeritage) {
+              shadowed ??= new Set()
+              shadowed.add(tokens[index].start)
+            }
+          }
+        }
+      }
+      if (hasNamespace) {
+        for (let index = 0; index < tokenCount; index++) {
+          const w = texts[index]
+          if ((w !== 'namespace' && w !== 'module') || tokens[index + 1]?.kind !== 'word' || tokenText(index + 2) !== '{') continue
+          const close = pairs.get(index + 2)
+          if (close === undefined) continue
+          const declarations = scanAmbientDeclarationMembers(text.slice(tokens[index + 2].end, tokens[close].start), 'bundle-namespace.ts')
+          const typeNames = new Set(declarations.filter(item => item.kind === 'class' || item.kind === 'interface' || item.kind === 'type' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace').map(item => item.name))
+          const valueNames = new Set(declarations.filter(item => item.kind === 'class' || item.kind === 'variable' || item.kind === 'function' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace').map(item => item.name))
+          for (let member = index + 3; member < close; member++) {
+            const names = tokenText(member - 1) === 'typeof' ? valueNames : typeNames
+            if (names.has(texts[member])) {
+              shadowed ??= new Set()
+              shadowed.add(tokens[member].start)
+            }
+          }
+        }
       }
     }
   }
-  const signatureEnd = (start: number): number => {
-    for (let index = start; index < tokens.length; index++) {
-      if ([';', ',', ')', ']', '}'].includes(tokenText(index)) || tokenText(index) === '>' && tokenText(index - 1) !== '=') return index
-      const close = pairs.get(index)
-      if (close !== undefined) index = close
-    }
-    return tokens.length
-  }
-  const shadowed = new Set<number>()
-  for (let open = 0; open < tokens.length; open++) {
-    const close = pairs.get(open)
-    if (tokenText(open) !== '<' || close === undefined) continue
-    const declaration = ['class', 'interface', 'type'].includes(tokenText(open - 2))
-    if (!declaration && tokenText(close + 1) !== '(') continue
-    const names = new Set<string>()
-    for (let index = open + 1; index < close; index++) {
-      if (index === open + 1 || tokenText(index - 1) === ',') {
-        while (['const', 'in', 'out'].includes(tokenText(index))) index++
-        if (tokens[index]?.kind === 'word') names.add(tokenText(index))
-      }
-      const nested = pairs.get(index)
-      if (nested !== undefined) index = nested
-    }
-    let end = signatureEnd(close + 1)
-    if (declaration && tokenText(open - 2) !== 'type') {
-      for (let index = close + 1; index < tokens.length; index++) {
-        if (tokenText(index) === '{') { end = pairs.get(index) ?? end; break }
-        const nested = pairs.get(index)
-        if (nested !== undefined) index = nested
-      }
-    }
-    for (let index = open + 1; index < end; index++) {
-      const valueHeritage = tokenText(open - 2) === 'class' && index > close && tokenText(index - 1) === 'extends'
-      if (names.has(tokenText(index)) && tokenText(index - 1) !== 'typeof' && !valueHeritage) shadowed.add(tokens[index].start)
-    }
-  }
-  for (let index = 0; index < tokens.length; index++) {
-    if (!['namespace', 'module'].includes(tokenText(index)) || tokens[index + 1]?.kind !== 'word' || tokenText(index + 2) !== '{') continue
-    const close = pairs.get(index + 2)
-    if (close === undefined) continue
-    const declarations = scanAmbientDeclarationMembers(text.slice(tokens[index + 2].end, tokens[close].start), 'bundle-namespace.ts')
-    const typeNames = new Set(declarations.filter(item => ['class', 'interface', 'type', 'enum', 'module', 'namespace'].includes(item.kind)).map(item => item.name))
-    const valueNames = new Set(declarations.filter(item => ['class', 'variable', 'function', 'enum', 'module', 'namespace'].includes(item.kind)).map(item => item.name))
-    for (let member = index + 3; member < close; member++) {
-      const names = tokenText(member - 1) === 'typeof' ? valueNames : typeNames
-      if (names.has(tokenText(member))) shadowed.add(tokens[member].start)
-    }
-  }
+
   let out = ''
+  let chunkStart = 0
   let i = 0
   const n = text.length
-  let lastSignificant = '\n'
+  let lastSignificant = 10 // '\n'
   while (i < n) {
-    const literalEnd = literalEnds.get(i)
-    if (literalEnd !== undefined) {
-      out += text.slice(i, literalEnd)
-      i = literalEnd
-      lastSignificant = '`'
-      continue
+    if (literalEnds !== undefined) {
+      const literalEnd = literalEnds.get(i)
+      if (literalEnd !== undefined) {
+        i = literalEnd
+        lastSignificant = 96 // '`'
+        continue
+      }
     }
-    const c = text[i]
-    if (c === '/' && text[i + 1] === '*') {
-      const end = text.indexOf('*/', i + 2)
-      const stop = end === -1 ? n : end + 2
-      out += text.slice(i, stop)
-      i = stop
-      continue
+    const code = text.charCodeAt(i)
+    if (code === 47) { // '/'
+      const next = text.charCodeAt(i + 1)
+      if (next === 42) { // '*'
+        const end = text.indexOf('*/', i + 2)
+        i = end === -1 ? n : end + 2
+        continue
+      }
+      if (next === 47) { // '/'
+        const end = text.indexOf('\n', i)
+        i = end === -1 ? n : end
+        continue
+      }
     }
-    if (c === '/' && text[i + 1] === '/') {
-      const end = text.indexOf('\n', i)
-      const stop = end === -1 ? n : end
-      out += text.slice(i, stop)
-      i = stop
-      continue
-    }
-    if (c === '\'' || c === '"') {
+    if (code === 39 || code === 34) { // '\'' or '"'
       let j = i + 1
-      while (j < n && text[j] !== c && text[j] !== '\n') {
-        if (text[j] === '\\') j++
+      while (j < n) {
+        const jc = text.charCodeAt(j)
+        if (jc === code || jc === 10) break
+        if (jc === 92) j++
         j++
       }
-      out += text.slice(i, j + 1)
       i = j + 1
-      lastSignificant = c
+      lastSignificant = code
       continue
     }
-    if (/[A-Z_$]/i.test(c)) {
+    if (isIdentStartCode(code)) {
       let j = i + 1
-      while (j < n && /[\w$]/.test(text[j])) j++
+      while (j < n && isIdentPartCode(text.charCodeAt(j))) j++
       const word = text.slice(i, j)
       const replacement = renames.get(word)
-      if (replacement !== undefined && lastSignificant !== '.' && !shadowed.has(i)) {
+      if (replacement !== undefined && lastSignificant !== 46 /* '.' */ && !shadowed?.has(i)) {
         let k = j
-        while (k < n && (text[k] === ' ' || text[k] === '\t')) k++
-        const isKey = (text[k] === ':' || (text[k] === '?' && text[k + 1] === ':'))
-          && /[{;,(\n]/.test(lastSignificant)
-        out += isKey ? word : replacement
+        while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k++
+        const kc = text.charCodeAt(k)
+        const isKey = (kc === 58 /* ':' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 58))
+          && (lastSignificant === 123 || lastSignificant === 59 || lastSignificant === 44 || lastSignificant === 40 || lastSignificant === 10)
+        if (!isKey) {
+          out += text.slice(chunkStart, i) + replacement
+          chunkStart = j
+        }
       }
-      else {
-        out += word
-      }
-      lastSignificant = 'a'
+      lastSignificant = 97 // 'a'
       i = j
       continue
     }
-    out += c
-    if (c === '\n' || !/\s/.test(c)) lastSignificant = c
+    if (code === 10 || !isWhitespaceCode(code)) lastSignificant = code
     i++
   }
-  return out
+  return chunkStart === 0 ? text : out + text.slice(chunkStart)
 }
 
 /**
@@ -498,10 +572,55 @@ export function linkBundle(
     modules.set(file, parseModule(file, dts))
   }
 
+  const resolveCache = new Map<string, string | null>()
+  const bundleExtensions = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.d.mts', '.d.cts']
+  const runtimeMappings: Record<string, readonly string[]> = {
+    '.js': ['.ts', '.tsx', '.d.ts'],
+    '.jsx': ['.tsx', '.ts', '.d.ts'],
+    '.mjs': ['.mts', '.d.mts'],
+    '.cjs': ['.cts', '.d.cts'],
+  }
   const resolveFile = (specifier: string, from: string): string | null => {
     if (!specifier.startsWith('.') && !specifier.startsWith('/')) return null
-    const resolved = resolveRelativeSpecifier(specifier, from).resolved
-    return resolved && modules.has(resolved) ? resolved : null
+    const cacheKey = `${from}\0${specifier}`
+    const cached = resolveCache.get(cacheKey)
+    if (cached !== undefined) return cached
+    // Fast in-memory lookup against already-bundled module paths before hitting disk.
+    const cleanSpecifier = specifier.includes('?') || specifier.includes('#') ? specifier.replace(/[?#].*$/, '') : specifier
+    const candidate = resolve(dirname(from), cleanSpecifier)
+    let hit: string | null = null
+    if (modules.has(candidate)) {
+      hit = candidate
+    }
+    else {
+      const ext = extname(candidate)
+      const mapped = runtimeMappings[ext]
+      if (mapped) {
+        const stem = candidate.slice(0, -ext.length)
+        for (const sourceExt of mapped) {
+          const target = stem + sourceExt
+          if (modules.has(target)) { hit = target; break }
+        }
+      }
+      if (!hit) {
+        for (const sourceExt of bundleExtensions) {
+          const target = candidate + sourceExt
+          if (modules.has(target)) { hit = target; break }
+        }
+      }
+      if (!hit) {
+        for (const sourceExt of bundleExtensions) {
+          const target = join(candidate, `index${sourceExt}`)
+          if (modules.has(target)) { hit = target; break }
+        }
+      }
+    }
+    if (!hit) {
+      const resolved = resolveRelativeSpecifier(specifier, from).resolved
+      hit = resolved && modules.has(resolved) ? resolved : null
+    }
+    resolveCache.set(cacheKey, hit)
+    return hit
   }
   const isRelative = (specifier: string): boolean => specifier.startsWith('.') || specifier.startsWith('/')
 
