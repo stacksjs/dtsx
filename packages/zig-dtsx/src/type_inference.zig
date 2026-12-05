@@ -2794,6 +2794,7 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Symbol
     if (ch.startsWith(trimmed, "Symbol(") or std.mem.eql(u8, trimmed, "Symbol.for")) return "symbol";
 
+    if (try inferObjectFreezeType(alloc, trimmed, depth, key_constants)) |frozen| return frozen;
     if (try inferCallType(alloc, trimmed)) |call_type| return call_type;
     if (try inferInstantiationExpressionType(alloc, trimmed)) |inst_type| return inst_type;
     if (try inferTaggedTemplateType(alloc, trimmed)) |tag_type| return tag_type;
@@ -3696,6 +3697,41 @@ pub fn inferInstantiationExpressionType(alloc: std.mem.Allocator, value: []const
     const span = (try reader.read(lt, 0, null)) orelse return null;
     if (!span.complete_operand or span.parameters or span.end != trimmed.len) return null;
     return try std.fmt.allocPrint(alloc, "typeof {s}{s}", .{ target, trimmed[lt..span.end] });
+}
+
+pub fn inferObjectFreezeType(alloc: std.mem.Allocator, value: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError!?[]const u8 {
+    const trimmed = trim(value);
+    if (!ch.startsWith(trimmed, "Object.freeze(") or trimmed[trimmed.len - 1] != ')') return null;
+    if (findMatchingBracket(trimmed, 13, '(', ')') != trimmed.len - 1) return null;
+    const arg = trim(trimmed[14 .. trimmed.len - 1]);
+    if (arg.len == 0) return null;
+    const saved_collect = _collect_clean_default;
+    const saved_result = _clean_default_result;
+    _collect_clean_default = false;
+    defer {
+        _collect_clean_default = saved_collect;
+        _clean_default_result = saved_result;
+    }
+    if (ch.endsWith(arg, "as const")) {
+        return try inferNarrowTypeWithKeyConstants(alloc, arg, true, false, depth + 1, key_constants);
+    }
+    if (arg.len >= 2 and arg[0] == '[' and arg[arg.len - 1] == ']' and findMatchingBracket(arg, 0, '[', ']') == arg.len - 1) {
+        const arr_type = try inferArrayTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants);
+        if (ch.startsWith(arr_type, "readonly ")) return arr_type;
+        return try std.fmt.allocPrint(alloc, "readonly {s}", .{arr_type});
+    }
+    if (arg.len >= 2 and arg[0] == '{' and arg[arg.len - 1] == '}' and findMatchingBracket(arg, 0, '{', '}') == arg.len - 1) {
+        const obj_type = try withoutComments(alloc, try inferObjectTypeWithKeyConstants(alloc, arg, false, depth + 1, key_constants));
+        return try std.fmt.allocPrint(alloc, "Readonly<{s}>", .{obj_type});
+    }
+    if (isEntityName(arg)) {
+        const root = arg[0 .. std.mem.indexOfScalar(u8, arg, '.') orelse arg.len];
+        for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null", "undefined", "this", "super" }) |kw| {
+            if (std.mem.eql(u8, root, kw)) return null;
+        }
+        return try std.fmt.allocPrint(alloc, "Readonly<typeof {s}>", .{arg});
+    }
+    return null;
 }
 
 pub fn inferNonNullAssertionType(alloc: std.mem.Allocator, value: []const u8, is_const: bool, depth: usize, key_constants: ?*const KeyConstants) InferError!?[]const u8 {

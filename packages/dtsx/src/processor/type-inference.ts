@@ -372,6 +372,9 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     return 'symbol'
   }
 
+  const frozenType = inferObjectFreezeType(trimmed, _depth, keyConstants)
+  if (frozenType !== null) return frozenType
+
   const callType = inferCallType(trimmed)
   if (callType !== null) return callType
 
@@ -484,6 +487,41 @@ export function inferInstantiationExpressionType(value: string): string | null {
   const span = createInitializerTypeReader(trimmed)(lt, 0)
   if (!span || !span.completeOperand || span.parameters || span.end !== trimmed.length) return null
   return `typeof ${target}${trimmed.slice(lt, span.end)}`
+}
+
+export function inferObjectFreezeType(value: string, depth = 0, keyConstants?: KeyConstants): string | null {
+  const trimmed = value.trim()
+  if (!trimmed.startsWith('Object.freeze(') || !trimmed.endsWith(')')) return null
+  if (findMatchingBracket(trimmed, 13, '(', ')') !== trimmed.length - 1) return null
+  const arg = trimmed.slice(14, -1).trim()
+  if (!arg) return null
+  const savedCollect = _collectCleanDefault
+  const savedResult = _cleanDefaultResult
+  _collectCleanDefault = false
+  try {
+    if (arg.endsWith('as const')) {
+      return inferNarrowType(arg, true, false, depth + 1, keyConstants)
+    }
+    if (arg.startsWith('[') && arg.endsWith(']') && findMatchingBracket(arg, 0, '[', ']') === arg.length - 1) {
+      const arrType = inferArrayType(arg, false, depth + 1, keyConstants)
+      return arrType.startsWith('readonly ') ? arrType : `readonly ${arrType}`
+    }
+    if (arg.startsWith('{') && arg.endsWith('}') && findMatchingBracket(arg, 0, '{', '}') === arg.length - 1) {
+      const objType = withoutComments(inferObjectType(arg, false, depth + 1, keyConstants))
+      return `Readonly<${objType}>`
+    }
+    if (isEntityName(arg)) {
+      const dot = arg.indexOf('.')
+      const root = dot === -1 ? arg : arg.slice(0, dot)
+      if (INSTANTIATION_KEYWORDS.has(root) || root === 'undefined' || root === 'this' || root === 'super') return null
+      return `Readonly<typeof ${arg}>`
+    }
+    return null
+  }
+  finally {
+    _collectCleanDefault = savedCollect
+    _cleanDefaultResult = savedResult
+  }
 }
 
 export function inferNonNullAssertionType(value: string, isConst = false, depth = 0, keyConstants?: KeyConstants): string | null {
