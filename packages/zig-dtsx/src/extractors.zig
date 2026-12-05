@@ -557,6 +557,12 @@ pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
         else => "unknown",
     };
     if (!std.mem.eql(u8, simple, "unknown")) return simple;
+    if (type_inf.isFunctionExpression(v)) {
+        return type_inf.inferFunctionType(s.allocator, v, false, 0, false) catch |err| {
+            s.pending_error = err;
+            return "unknown";
+        };
+    }
     return type_inf.inferCallType(s.allocator, v) catch |err| {
         s.pending_error = err;
         return "unknown";
@@ -3285,6 +3291,7 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                     // kw is "const" — first-byte check is sufficient since it's
                     // one of "const" / "let" / "var".
                     vtype = inferLiteralType(s.allocator, init_text);
+                    if (std.mem.eql(u8, vtype, "unknown")) vtype = inferTypeFromDefault(s, init_text);
                 } else {
                     vtype = inferTypeFromDefault(s, init_text);
                 }

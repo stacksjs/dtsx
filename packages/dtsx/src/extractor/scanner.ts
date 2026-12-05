@@ -15,7 +15,7 @@ import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexStar
 import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyntaxTokens, tokenizeDeclarationSyntax } from '../module-references'
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
-import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferNarrowType, inferNewExpressionType, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
+import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
 
@@ -1973,6 +1973,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       return 'unknown[]'
     if (v.startsWith('{'))
       return 'Record<string, unknown>'
+    if (isFunctionExpression(v))
+      return inferFunctionType(v, false, 0, false)
     return inferCallType(v) ?? 'unknown'
   }
 
@@ -3216,6 +3218,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             const isConstAssertion = initText.endsWith('as const')
             const isConstLike = isReadonly && (isStatic || isPrimitiveLiteralText(initText))
             type = (isConstAssertion || isConstLike) ? inferLiteralType(initText) : inferTypeFromDefault(initText)
+            if (isConstLike && type === 'unknown') type = inferTypeFromDefault(initText)
             if (type === 'unknown' && isEntityNameText(initText) && !initText.includes('.')) type = deferClassInitializer(initText, true)
           }
         }
@@ -3504,6 +3507,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           }
           else if (kw === 'const') {
             vtype = inferLiteralType(initText)
+            if (vtype === 'unknown') vtype = inferTypeFromDefault(initText)
           }
           else {
             vtype = inferTypeFromDefault(initText)

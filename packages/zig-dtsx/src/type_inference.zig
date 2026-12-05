@@ -1416,6 +1416,45 @@ fn lastTopLevelArithmetic(value: []const u8) ?usize {
     return last;
 }
 
+/// Whether `value` is a function expression or arrow function (`function...`,
+/// `async function...`, `[async] [<T>](...) [: R] => ...`, or `[async] x => ...`).
+/// Guards against identifiers starting with `async`/`function` (e.g. `asyncHelper()`)
+/// and outer expressions like ternaries containing arrows (`cond ? () => 1 : () => 2`).
+pub fn isFunctionExpression(value: []const u8) bool {
+    var v = trim(value);
+    if (v.len < 4) return false;
+    if (ch.startsWith(v, "async") and v.len > 5 and ch.isWhitespace(v[5])) {
+        v = trim(v[5..]);
+        if (v.len < 4) return false;
+    }
+    if (ch.startsWith(v, "function")) {
+        if (v.len > 8) {
+            const next = v[8];
+            if (ch.isWhitespace(next) or next == '(' or next == '*' or next == '<') return true;
+        }
+        return false;
+    }
+    if (v[0] == '<') {
+        const angle_end = findMatchingBracket(v, 0, '<', '>') orelse return false;
+        v = trim(v[angle_end + 1 ..]);
+        if (v.len == 0 or v[0] != '(') return false;
+    }
+    if (v[0] == '(') {
+        const paren_end = findMatchingBracket(v, 0, '(', ')') orelse return false;
+        const after = trim(v[paren_end + 1 ..]);
+        if (ch.startsWith(after, "=>")) return true;
+        if (after.len > 0 and after[0] == ':') return findMainArrowIndex(after) != null;
+        return false;
+    }
+    if (ch.isIdentStart(v[0])) {
+        var i: usize = 1;
+        while (i < v.len and ch.isIdentChar(v[i])) : (i += 1) {}
+        const after = trim(v[i..]);
+        return ch.startsWith(after, "=>");
+    }
+    return false;
+}
+
 fn findMainArrowIndex(str: []const u8) ?usize {
     // Only an existing `=>` can be returned; most data initializers have none,
     // so a vectorized substring check avoids the depth-tracking walk.
@@ -2179,25 +2218,6 @@ fn withoutEdgeComments(value: []const u8) []const u8 {
     return trim(@import("extractors.zig").withoutTrailingComments(value[start..]));
 }
 
-/// A complete function value: `function ...`, or an arrow whose header is a
-/// parameter list (optionally async, generic, annotated) or one identifier.
-fn isFunctionExpression(value: []const u8) bool {
-    if (ch.startsWith(value, "function") and (value.len == 8 or !ch.isIdentChar(value[8]))) return true;
-    const arrow = findMainArrowIndex(value) orelse return false;
-    var header = trim(value[0..arrow]);
-    if (ch.startsWith(header, "async") and (header.len == 5 or !ch.isIdentChar(header[5]))) header = trim(header[5..]);
-    if (header.len > 0 and header[0] == '<') {
-        const end = findMatchingBracket(header, 0, '<', '>') orelse return false;
-        header = trim(header[end + 1 ..]);
-    }
-    if (header.len > 0 and header[0] == '(') {
-        const close = findMatchingBracket(header, 0, '(', ')') orelse return false;
-        const suffix = trim(header[close + 1 ..]);
-        return suffix.len == 0 or suffix[0] == ':';
-    }
-    return isIdentifierName(header);
-}
-
 /// Implementation bindings differ from the externally optional call signature.
 pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassScope) InferError![]const u8 {
     const syntax = @import("module_specifiers.zig");
@@ -2447,9 +2467,9 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     if (isJsxExpression(trimmed)) return "JSX.Element";
     if (try inferPrefixAssertion(alloc, trimmed)) |asserted| return asserted;
 
-    // Recognize an outer arrow before comma-operator handling because JSX text
-    // and children may contain commas that are not JavaScript operators.
-    if (findMainArrowIndex(trimmed) != null) return inferFunctionType(alloc, trimmed, in_union, depth, is_const);
+    // Recognize an outer function or arrow before comma-operator handling
+    // because JSX text and children may contain commas that are not operators.
+    if (isFunctionExpression(trimmed)) return inferFunctionType(alloc, trimmed, in_union, depth, is_const);
 
     // The comma operator evaluates to its final operand. Reuse the balanced
     // element splitter so commas inside calls, arrays, and objects are ignored.
@@ -2475,13 +2495,6 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     if ((trimmed[0] == '+' or trimmed[0] == '~') and trimmed.len > 1) return "number";
     if (trimmed[0] == '-' and trimmed.len > 1 and !(trimmed[1] >= '0' and trimmed[1] <= '9')) return "number";
     if (isRegexLiteral(trimmed)) return "RegExp";
-
-    // Recognize functions before expression operators so the `>` in `=>` and
-    // generic parameter lists cannot be mistaken for a comparison. A value
-    // with a main arrow has already returned above.
-    if (ch.startsWith(trimmed, "function") or ch.startsWith(trimmed, "async")) {
-        return inferFunctionType(alloc, trimmed, in_union, depth, is_const);
-    }
 
     // Fast path: if first char is a digit, it's almost certainly a number or BigInt literal
     if (trimmed[0] >= '0' and trimmed[0] <= '9') {

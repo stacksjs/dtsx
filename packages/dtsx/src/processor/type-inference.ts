@@ -204,7 +204,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   const prefixAssertion = inferPrefixAssertion(trimmed)
   if (prefixAssertion) return prefixAssertion
 
-  if (findMainArrowIndex(trimmed) === -1) {
+  if (!isFunctionExpression(trimmed)) {
     const commaIdx = findTopLevelComma(trimmed)
     if (commaIdx !== -1) {
       return inferNarrowType(trimmed.slice(commaIdx + 1), isConst, inUnion, _depth + 1, keyConstants)
@@ -321,7 +321,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   // Function expressions. Check these after `as const` so an asserted
   // object or array containing arrow-function properties is inferred as a
   // container instead of treating the complete initializer as one function.
-  if (findMainArrowIndex(trimmed) !== -1 || trimmed.startsWith('function') || trimmed.startsWith('async')) {
+  if (isFunctionExpression(trimmed)) {
     return inferFunctionType(trimmed, inUnion, _depth, isConst)
   }
 
@@ -1251,28 +1251,6 @@ function isUnaryOperand(value: string): boolean {
     }
   }
   return true
-}
-
-/** Recognize a complete function value without consuming an outer conditional. */
-function isFunctionExpression(value: string): boolean {
-  if (value.startsWith('function') && isWordBoundary(value, 0, 8)) return true
-  const arrow = findMainArrowIndex(value)
-  if (arrow === -1) return false
-  let header = value.slice(0, arrow).trim()
-  if (header.startsWith('async') && isWordBoundary(header, 0, 5)) header = header.slice(5).trim()
-  if (header.startsWith('<')) {
-    const end = findMatchingBracket(header, 0, '<', '>')
-    if (end === -1) return false
-    header = header.slice(end + 1).trim()
-  }
-  if (header.startsWith('(')) {
-    const close = findMatchingBracket(header, 0, '(', ')')
-    if (close === -1) return false
-    const suffix = header.slice(close + 1).trim()
-    if (suffix && !suffix.startsWith(':')) return false
-  }
-  const signature = splitArrowSignature(header)
-  return hasBalancedOuterParentheses(signature.params) || isIdentifierName(signature.params)
 }
 
 function hasBalancedOuterParentheses(value: string): boolean {
@@ -3115,6 +3093,46 @@ export function findMatchingBracket(str: string, start: number, openChar: string
 }
 
 /**
+ * Whether `value` is a function expression or arrow function (`function...`,
+ * `async function...`, `[async] [<T>](...) [: R] => ...`, or `[async] x => ...`).
+ */
+export function isFunctionExpression(value: string): boolean {
+  let v = value.trim()
+  if (v.length < 4) return false
+  if (v.startsWith('async') && v.length > 5 && /\s/.test(v[5])) {
+    v = v.slice(5).trim()
+    if (v.length < 4) return false
+  }
+  if (v.startsWith('function')) {
+    if (v.length > 8) {
+      const next = v[8]
+      if (/\s/.test(next) || next === '(' || next === '*' || next === '<') return true
+    }
+    return false
+  }
+  if (v[0] === '<') {
+    const angleEnd = findMatchingBracket(v, 0, '<', '>')
+    if (angleEnd === -1) return false
+    v = v.slice(angleEnd + 1).trim()
+    if (v.length === 0 || v[0] !== '(') return false
+  }
+  if (v[0] === '(') {
+    const parenEnd = findMatchingBracket(v, 0, '(', ')')
+    if (parenEnd === -1) return false
+    const after = v.slice(parenEnd + 1).trim()
+    if (after.startsWith('=>')) return true
+    if (after.startsWith(':')) return findMainArrowIndex(after) !== -1
+    return false
+  }
+  if (/[A-Za-z_$]/.test(v[0])) {
+    let i = 1
+    while (i < v.length && /[\w$]/.test(v[i])) i++
+    return v.slice(i).trimStart().startsWith('=>')
+  }
+  return false
+}
+
+/**
  * Find the main arrow (=>) in a function, ignoring nested arrows in parameter types
  */
 function findMainArrowIndex(str: string): number {
@@ -3182,6 +3200,22 @@ function findMainArrowIndex(str: string): number {
 export function inferFunctionType(value: string, inUnion: boolean = false, _depth: number = 0, isConst: boolean = true): string {
   const trimmed = value.trim()
 
+  if (trimmed.startsWith('async function')) {
+    const syncType = inferFunctionType(trimmed.slice(6).trim(), false, _depth + 1, isConst)
+    const arrow = syncType.lastIndexOf(' => ')
+    if (arrow === -1) {
+      return inUnion ? '((...args: any[]) => Promise<unknown>)' : '(...args: any[]) => Promise<unknown>'
+    }
+    const returnType = syncType.slice(arrow + 4).trim()
+    const wrappedReturn = returnType.startsWith('Generator<')
+      ? `AsyncGenerator<${returnType.slice('Generator<'.length)}`
+      : returnType.startsWith('Promise<')
+        ? returnType
+        : `Promise<${returnType}>`
+    const funcType = `${syncType.slice(0, arrow + 4)}${wrappedReturn}`
+    return inUnion ? `(${funcType})` : funcType
+  }
+
   // Handle very complex function types early (but not function expressions)
   // Only simplify if it's truly complex AND looks like a problematic signature
   if (trimmed.length > 200 && countOccurrences(trimmed, '=>') > 2 && countOccurrences(trimmed, '<') > 5 && !trimmed.startsWith('function')) {
@@ -3192,7 +3226,15 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
 
   // Handle async arrow functions
   if (trimmed.startsWith('async ') && trimmed.includes('=>')) {
-    const asyncRemoved = trimmed.slice(5).trim() // Remove 'async '
+    let asyncRemoved = trimmed.slice(5).trim() // Remove 'async '
+    let generics = ''
+    if (asyncRemoved.startsWith('<')) {
+      const genericEnd = findMatchingBracket(asyncRemoved, 0, '<', '>')
+      if (genericEnd !== -1) {
+        generics = asyncRemoved.substring(0, genericEnd + 1)
+        asyncRemoved = asyncRemoved.substring(genericEnd + 1).trim()
+      }
+    }
     const arrowIndex = findMainArrowIndex(asyncRemoved)
     if (arrowIndex === -1) return inUnion ? '(() => Promise<unknown>)' : '() => Promise<unknown>'
     const rawParams = asyncRemoved.substring(0, arrowIndex).trim()
@@ -3226,7 +3268,7 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
       returnType = inferBodyExpressionType(body, collectParameterTypes(signature.params))
     }
 
-    const funcType = `${params} => ${explicitReturnType || returnType.startsWith('Promise<') ? returnType : `Promise<${returnType}>`}`
+    const funcType = `${generics}${params} => ${explicitReturnType || returnType.startsWith('Promise<') ? returnType : `Promise<${returnType}>`}`
     return inUnion ? `(${funcType})` : funcType
   }
 
@@ -3405,6 +3447,9 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
         const boundary = findReturnTypeBoundary(typeContent, 0)
         const annotated = (boundary ? typeContent.slice(0, boundary.index) : typeContent).trim()
         if (annotated) returnType = annotated
+      }
+      else if (afterParams.startsWith('{')) {
+        returnType = inferFunctionBodyReturnType(afterParams.slice(1, afterParams.endsWith('}') ? -1 : undefined), false, paramTypes)
       }
 
       const funcType = `${generics}${paramTypes} => ${returnType}`
