@@ -847,6 +847,7 @@ const ObjectProperty = struct {
 /// dropped, as in the TypeScript emitter.
 fn splitPropertyComments(alloc: std.mem.Allocator, raw: []const u8) InferError!struct { comments: []const u8, key: []const u8 } {
     const text = trim(raw);
+    if (text.len < 2 or text[0] != '/') return .{ .comments = "", .key = text };
     var kept = std.array_list.Managed(u8).init(alloc);
     var line_comment = false;
     var pos: usize = 0;
@@ -968,7 +969,6 @@ fn parseObjectProperties(alloc: std.mem.Allocator, content: []const u8) InferErr
     var in_string = false;
     var string_char: u8 = 0;
     var in_key = true;
-    var in_comment = false;
     var is_method = false;
     var method_awaiting_body = false;
     var arrow_parameter_list_closed = false;
@@ -983,26 +983,36 @@ fn parseObjectProperties(alloc: std.mem.Allocator, content: []const u8) InferErr
 
         // Track single-line comments — SIMD scan to end of line via indexOfChar
         // instead of a byte-by-byte loop.
-        if (!in_string and !in_comment and c == '/' and next == '/') {
+        if (!in_string and c == '/' and next == '/') {
             const nl = ch.indexOfChar(content, '\n', i + 2);
             i = if (nl) |n| n else content.len;
             continue;
         }
 
-        // Track block comments
-        if (!in_string and !in_comment and c == '/' and next == '*') {
-            in_comment = true;
-            i += 1;
+        // Track block comments — jump directly to closing */ instead of scanning byte-by-byte.
+        if (!in_string and c == '/' and next == '*') {
+            if (ch.indexOf(content, "*/", i + 2)) |end_idx| {
+                i = end_idx + 1;
+            } else {
+                i = content.len;
+            }
             continue;
         }
-        if (in_comment and c == '*' and next == '/') {
-            in_comment = false;
-            i += 1;
-            continue;
-        }
-        if (in_comment) continue;
 
-        if (!in_string and (c == '"' or c == '\'' or c == '`')) {
+        if (!in_string and (c == '"' or c == '\'')) {
+            // Fast-skip single/double quoted string in one tight scan
+            var j = i + 1;
+            while (j < content.len) : (j += 1) {
+                if (content[j] == '\\') {
+                    j += 1;
+                } else if (content[j] == c) {
+                    break;
+                }
+            }
+            i = if (j < content.len) j else content.len - 1;
+            continue;
+        }
+        if (!in_string and c == '`') {
             in_string = true;
             string_char = c;
         } else if (in_string and c == string_char and !ch.isEscaped(content, i)) {
@@ -2387,6 +2397,29 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     const trimmed = trim(value);
     if (trimmed.len == 0) return "unknown";
 
+    // Fast path for pure primitive literals: avoids JSX/assertion/arrow/comma/hint
+    // scans on the most common property and array element values.
+    switch (trimmed[0]) {
+        '\'', '"' => {
+            if (trimmed.len >= 2 and trimmed[trimmed.len - 1] == trimmed[0] and isQuotedLiteral(trimmed, trimmed[0])) {
+                return if (!is_const) "string" else trimmed;
+            }
+        },
+        '0'...'9' => {
+            if (isNumericLiteral(trimmed)) {
+                return if (!is_const) "number" else try numericLiteralType(alloc, trimmed);
+            }
+            if (isBigIntLiteral(trimmed)) {
+                return if (is_const) try numericLiteralType(alloc, trimmed) else "bigint";
+            }
+        },
+        't' => if (trimmed.len == 4 and std.mem.eql(u8, trimmed, "true")) return if (!is_const) "boolean" else trimmed,
+        'f' => if (trimmed.len == 5 and std.mem.eql(u8, trimmed, "false")) return if (!is_const) "boolean" else trimmed,
+        'n' => if (trimmed.len == 4 and std.mem.eql(u8, trimmed, "null")) return "null",
+        'u' => if (trimmed.len == 9 and std.mem.eql(u8, trimmed, "undefined")) return "undefined",
+        else => {},
+    }
+
     // A value that is one bracketed literal from its first byte to its last
     // is an object or an array, whatever it contains. Deciding that here keeps
     // the operator probes below from walking a nested literal once per level
@@ -2398,6 +2431,19 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
             return inferObjectTypeWithKeyConstants(alloc, trimmed, is_const, depth + 1, key_constants);
         if (trimmed[0] == '[' and trimmed[last] == ']' and findMatchingBracket(trimmed, 0, '[', ']') == last)
             return inferArrayTypeWithKeyConstants(alloc, trimmed, is_const, depth + 1, key_constants);
+    }
+
+    // Early fast path for `{ ... } as const` and `[ ... ] as const` so nested
+    // const-asserted containers skip the arrow/comma/hint scans before recursing.
+    if (trimmed.len >= 10 and (trimmed[0] == '{' or trimmed[0] == '[') and ch.endsWith(trimmed, "as const")) {
+        const without_as_const = trim(trimmed[0 .. trimmed.len - 8]);
+        if (without_as_const.len >= 2) {
+            const wlast = without_as_const.len - 1;
+            if (without_as_const[0] == '{' and without_as_const[wlast] == '}' and findMatchingBracket(without_as_const, 0, '{', '}') == wlast)
+                return inferObjectTypeWithKeyConstants(alloc, without_as_const, true, depth + 1, key_constants);
+            if (without_as_const[0] == '[' and without_as_const[wlast] == ']' and findMatchingBracket(without_as_const, 0, '[', ']') == wlast)
+                return inferArrayTypeWithKeyConstants(alloc, without_as_const, true, depth + 1, key_constants);
+        }
     }
 
     while (trimmed.len >= 2 and trimmed[0] == '(' and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 0, '(', ')') == trimmed.len - 1) {
@@ -3125,10 +3171,14 @@ fn inferObjectTypeContextual(alloc: std.mem.Allocator, value: []const u8, is_con
     if (depth >= MAX_INFERENCE_DEPTH) return "Record<string, unknown>";
 
     const properties = try parseObjectProperties(alloc, content);
-    var getter_names = std.StringHashMap(void).init(alloc);
-    defer getter_names.deinit();
+    // Lazy-init getter_names only when at least one getter exists (rare).
+    var getter_names: ?std.StringHashMap(void) = null;
+    defer if (getter_names) |*gm| gm.deinit();
     for (properties) |property| {
-        if (ch.startsWith(property.key, "get ")) try getter_names.put(trim(property.key[4..]), {});
+        if (ch.startsWith(property.key, "get ")) {
+            if (getter_names == null) getter_names = std.StringHashMap(void).init(alloc);
+            try getter_names.?.put(trim(property.key[4..]), {});
+        }
     }
 
     // Track clean default parts when collecting and this is a non-const container
@@ -3199,19 +3249,22 @@ fn inferObjectTypeContextual(alloc: std.mem.Allocator, value: []const u8, is_con
         const is_getter = ch.startsWith(prop.key, "get ");
         const is_setter = ch.startsWith(prop.key, "set ");
         const property_name = if (is_getter or is_setter) trim(prop.key[4..]) else prop.key;
-        const has_getter = is_setter and getter_names.contains(property_name);
-        if (!try computed_keys.isSymbolKey(alloc, property_name, key_constants) and !has_getter)
+        const has_getter = is_setter and getter_names != null and getter_names.?.contains(property_name);
+        const is_computed_key = property_name.len > 0 and property_name[0] == '[';
+        if ((!is_computed_key or !try computed_keys.isSymbolKey(alloc, property_name, key_constants)) and !has_getter)
             try property_types.append(if (is_getter or is_setter) accessorValueType(is_getter, val_type) else val_type);
         var emit_key = prop.key;
         var index_key = false;
         const raw_val = trim(prop.value);
-        if (try computed_keys.resolve(alloc, prop.key, key_constants)) |key| {
-            switch (key) {
-                .name => |name| emit_key = name,
-                .index => {
-                    string_index = true;
-                    index_key = true;
-                },
+        if (prop.key.len > 0 and prop.key[0] == '[') {
+            if (try computed_keys.resolve(alloc, prop.key, key_constants)) |key| {
+                switch (key) {
+                    .name => |name| emit_key = name,
+                    .index => {
+                        string_index = true;
+                        index_key = true;
+                    },
+                }
             }
         }
         if (!index_key) {
