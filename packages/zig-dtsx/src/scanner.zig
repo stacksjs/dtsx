@@ -1054,7 +1054,11 @@ pub const Scanner = struct {
         if (self.matchWord("as")) {
             self.pos += 2;
             while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
-            _ = self.readIdent();
+            if (self.pos < self.len and (self.source[self.pos] == ch.CH_SQUOTE or self.source[self.pos] == ch.CH_DQUOTE)) {
+                self.skipString(self.source[self.pos]);
+            } else {
+                _ = self.readIdent();
+            }
             while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
         }
         if (self.matchWord("from")) {

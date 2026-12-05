@@ -2047,7 +2047,7 @@ function wholeReturnAssertion(value: string): string | undefined {
   for (const token of tokens.slice(assertion + 1)) {
     const text = value.slice(token.start, token.end)
     if (token.kind === 'word') {
-      if (!depth && (text === 'instanceof' || text === 'in')) return undefined
+      if (!depth && (text === 'instanceof' || text === 'in' || text === 'satisfies')) return undefined
       continue
     }
     if (token.kind !== 'punctuation') continue

@@ -1084,7 +1084,10 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (matchWord('as')) {
       pos += 2
       while (pos < len && isWhitespace(source.charCodeAt(pos))) pos++
-      readIdent()
+      if (pos < len && (source.charCodeAt(pos) === CH_SQUOTE || source.charCodeAt(pos) === CH_DQUOTE))
+        skipString(source.charCodeAt(pos))
+      else
+        readIdent()
       while (pos < len && isWhitespace(source.charCodeAt(pos))) pos++
     }
     if (matchWord('from')) {
@@ -4178,14 +4181,17 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
         else if (dch === 97 /* a */ && matchWord('async') && peekAfterWord('async') !== CH_SEMI) {
           pos += 5
+          const afterAsync = pos
           skipWhitespaceAndComments()
-          if (matchWord('function')) {
+          const hasLineBreak = source.slice(afterAsync, pos).includes('\n') || source.slice(afterAsync, pos).includes('\r')
+          if (!hasLineBreak && matchWord('function')) {
             const decl = extractFunction(stmtStart, true, true, true)
             if (decl)
               declarations.push(decl)
           }
           else {
-            // export default async expression
+            // export default async (identifier or async expression): restore pos so ASI works
+            pos = defaultExpressionStart
             extractDefaultExpression(stmtStart, defaultExpressionStart)
           }
         }
@@ -4199,10 +4205,16 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
         else if (dch === 97 /* a */ && matchWord('abstract')) {
           pos += 8
+          const afterAbstract = pos
           skipWhitespaceAndComments()
-          if (matchWord('class')) {
+          const hasLineBreak = source.slice(afterAbstract, pos).includes('\n') || source.slice(afterAbstract, pos).includes('\r')
+          if (!hasLineBreak && matchWord('class')) {
             const decl = extractClass(stmtStart, true, true, true)
             declarations.push(decl)
+          }
+          else {
+            pos = defaultExpressionStart
+            extractDefaultExpression(stmtStart, defaultExpressionStart)
           }
         }
         else {

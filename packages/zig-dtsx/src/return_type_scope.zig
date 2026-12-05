@@ -385,7 +385,7 @@ pub fn assertion(allocator: std.mem.Allocator, value: []const u8) Error!?[]const
     for (tokens[index + 1 ..]) |token| {
         const text = value[token.start..token.end];
         if (token.kind == .word) {
-            if (depth == 0 and (std.mem.eql(u8, text, "instanceof") or std.mem.eql(u8, text, "in"))) return null;
+            if (depth == 0 and (std.mem.eql(u8, text, "instanceof") or std.mem.eql(u8, text, "in") or std.mem.eql(u8, text, "satisfies"))) return null;
             continue;
         }
         if (token.kind != .punctuation) continue;

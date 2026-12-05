@@ -204,19 +204,27 @@ fn handleExport(s: *Scanner, stmt_start: usize) !void {
             // and only one matchWord runs per code path.
             if (s.matchWord("async")) {
                 s.pos += 5;
+                const after_async = s.pos;
                 s.skipWhitespaceAndComments();
-                if (s.matchWord("function")) {
+                const has_line_break = std.mem.indexOfAny(u8, s.source[after_async..s.pos], "\r\n") != null;
+                if (!has_line_break and s.matchWord("function")) {
                     const decl = ext.extractFunction(s, stmt_start, true, true, true);
                     if (decl) |d| try s.declarations.append(d);
                 } else {
+                    s.pos = expression_start;
                     try extractDefaultExpression(s, stmt_start, expression_start);
                 }
             } else if (s.matchWord("abstract")) {
                 s.pos += 8;
+                const after_abstract = s.pos;
                 s.skipWhitespaceAndComments();
-                if (s.matchWord("class")) {
+                const has_line_break = std.mem.indexOfAny(u8, s.source[after_abstract..s.pos], "\r\n") != null;
+                if (!has_line_break and s.matchWord("class")) {
                     const decl = ext.extractClass(s, stmt_start, true, true, true);
                     try s.declarations.append(decl);
+                } else {
+                    s.pos = expression_start;
+                    try extractDefaultExpression(s, stmt_start, expression_start);
                 }
             } else {
                 try extractDefaultExpression(s, stmt_start, expression_start);
