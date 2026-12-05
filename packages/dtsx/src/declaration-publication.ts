@@ -210,7 +210,7 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
     // does not imply a durable crash journal or automatic recovery support.
     await writeFile(resolve(lock, 'manifest.json'), JSON.stringify({ version: 1, outdir, targets: [...targets.values()].map(target => ({ path: relative(outdir, target.path), backup: relative(lock, target.backup), hadPrevious: !!target.existing })) }))
     const outputEntries = [...outputs.entries()]
-    const STAGE_BATCH = 32
+    const STAGE_BATCH = 64
     for (let i = 0; i < outputEntries.length; i += STAGE_BATCH) {
       await Promise.all(outputEntries.slice(i, i + STAGE_BATCH).map(async ([path, output]) => {
         const target = targets.get(path)!
@@ -242,15 +242,9 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
       const current = backupStats[i]
       if (!current || !sameIdentity(current, target.existing!)) throw new Error(`Declaration output changed before commit: ${target.path}`)
     }
-    for (let i = 0; i < backupTargets.length; i += STAGE_BATCH) {
-      const chunk = backupTargets.slice(i, i + STAGE_BATCH)
-      const results = await Promise.allSettled(chunk.map(target => rename(target.path, target.backup)))
-      let firstError: unknown
-      for (let j = 0; j < results.length; j++) {
-        if (results[j].status === 'fulfilled') backups.push(chunk[j])
-        else if (firstError === undefined) firstError = (results[j] as PromiseRejectedResult).reason
-      }
-      if (firstError !== undefined) throw firstError
+    for (const target of backupTargets) {
+      await rename(target.path, target.backup)
+      backups.push(target)
     }
 
     const commitTargets: PublicationTarget[] = []
@@ -278,15 +272,9 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
     for (let i = 0; i < commitTargets.length; i++) {
       if (commitStats[i]) throw new Error(`Declaration output appeared during commit: ${commitTargets[i].path}`)
     }
-    for (let i = 0; i < commitTargets.length; i += STAGE_BATCH) {
-      const chunk = commitTargets.slice(i, i + STAGE_BATCH)
-      const results = await Promise.allSettled(chunk.map(target => rename(target.staged!, target.path)))
-      let firstError: unknown
-      for (let j = 0; j < results.length; j++) {
-        if (results[j].status === 'fulfilled') installed.push({ path: chunk[j].path, identity: chunk[j].stagedIdentity! })
-        else if (firstError === undefined) firstError = (results[j] as PromiseRejectedResult).reason
-      }
-      if (firstError !== undefined) throw firstError
+    for (const target of commitTargets) {
+      await rename(target.staged!, target.path)
+      installed.push({ path: target.path, identity: target.stagedIdentity! })
     }
     committed = true
     try { await removeTransaction() }
