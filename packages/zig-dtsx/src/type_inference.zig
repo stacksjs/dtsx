@@ -954,14 +954,15 @@ fn appendShorthand(alloc: std.mem.Allocator, properties: *std.array_list.Managed
     }
 }
 
+const obj_prop_special_table: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for ("'\"`/.(){}[]<>:=,") |byte| table[byte] = true;
+    break :blk table;
+};
+
 fn parseObjectProperties(alloc: std.mem.Allocator, content: []const u8) InferError![]ObjectProperty {
     var properties = std.array_list.Managed(ObjectProperty).init(alloc);
-    // Pre-size: estimate property count from top-level commas
-    var est: usize = 1;
-    for (content) |cc| if (cc == ',') {
-        est += 1;
-    };
-    try properties.ensureTotalCapacity(est);
+    try properties.ensureTotalCapacity(8);
     var current_start: usize = 0;
     var key_start: usize = 0;
     var key_end: usize = 0;
@@ -977,6 +978,10 @@ fn parseObjectProperties(alloc: std.mem.Allocator, content: []const u8) InferErr
     var i: usize = 0;
 
     while (i < content.len) : (i += 1) {
+        if (!in_string) {
+            while (i < content.len and !obj_prop_special_table[content[i]]) i += 1;
+            if (i >= content.len) break;
+        }
         const c = content[i];
         const prev = if (i > 0) content[i - 1] else @as(u8, 0);
         const next = if (i + 1 < content.len) content[i + 1] else @as(u8, 0);
@@ -1117,7 +1122,26 @@ test "object spread operands are expressions rather than method declarations" {
 fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?usize {
     var depth: i32 = 0;
     var i = start;
+    const open_vec: @Vector(16, u8) = @splat(open);
+    const close_vec: @Vector(16, u8) = @splat(close);
+    const sq_vec: @Vector(16, u8) = @splat('\'');
+    const dq_vec: @Vector(16, u8) = @splat('"');
+    const bt_vec: @Vector(16, u8) = @splat('`');
+    const sl_vec: @Vector(16, u8) = @splat('/');
     while (i < str.len) : (i += 1) {
+        while (i + 16 <= str.len) {
+            const chunk: @Vector(16, u8) = str[i..][0..16].*;
+            const interesting = (chunk == open_vec) | (chunk == close_vec) |
+                (chunk == sq_vec) | (chunk == dq_vec) | (chunk == bt_vec) | (chunk == sl_vec);
+            const mask: u16 = @bitCast(interesting);
+            if (mask == 0) {
+                i += 16;
+            } else {
+                i += @ctz(mask);
+                break;
+            }
+        }
+        if (i >= str.len) break;
         const c = str[i];
         // Skip string literals — handle backslash escapes, otherwise SIMD-scan
         // for the next quote/backslash byte.

@@ -174,63 +174,54 @@ pub const Scanner = struct {
 
     /// Skip whitespace and comments (line and block)
     pub fn skipWhitespaceAndComments(self: *Scanner) void {
-        if (self.pos >= self.len) return;
-        const first = self.source[self.pos];
-        if (first != ch.CH_SPACE and first != ch.CH_TAB and first != ch.CH_LF and first != ch.CH_CR and first != ch.CH_SLASH) return;
+        var pos = self.pos;
+        const len = self.len;
+        if (pos >= len) return;
+        const src = self.source;
+        var c = src[pos];
+        if (c != ch.CH_SPACE and c != ch.CH_TAB and c != ch.CH_LF and c != ch.CH_CR and c != ch.CH_SLASH) return;
 
-        while (self.pos < self.len) {
-            // SIMD fast path: skip 16 whitespace bytes at a time
-            // All whitespace chars (space=32, tab=9, LF=10, CR=13) are <= 32;
-            // non-whitespace control chars (0-8, 14-31) are absent in TS source.
-            while (self.pos + 16 <= self.len) {
-                const chunk: @Vector(16, u8) = self.source[self.pos..][0..16].*;
-                const whitespace = (chunk == @as(@Vector(16, u8), @splat(ch.CH_SPACE))) |
-                    (chunk == @as(@Vector(16, u8), @splat(ch.CH_TAB))) |
-                    (chunk == @as(@Vector(16, u8), @splat(ch.CH_LF))) |
-                    (chunk == @as(@Vector(16, u8), @splat(ch.CH_CR)));
-                if (@reduce(.And, whitespace)) {
-                    self.pos += 16;
-                } else {
-                    break;
+        while (true) {
+            while (c == ch.CH_SPACE or c == ch.CH_TAB or c == ch.CH_LF or c == ch.CH_CR) {
+                pos += 1;
+                if (pos >= len) {
+                    self.pos = pos;
+                    return;
                 }
+                c = src[pos];
             }
-            if (self.pos >= self.len) break;
-
-            // Scalar: consume single whitespace bytes
-            const c = self.source[self.pos];
-            if (c == ch.CH_SPACE or c == ch.CH_TAB or c == ch.CH_LF or c == ch.CH_CR) {
-                self.pos += 1;
-                // Fast scalar drain: consume consecutive whitespace without re-entering the outer loop
-                while (self.pos < self.len) {
-                    const c2 = self.source[self.pos];
-                    if (c2 == ch.CH_SPACE or c2 == ch.CH_TAB or c2 == ch.CH_LF or c2 == ch.CH_CR) {
-                        self.pos += 1;
-                    } else break;
-                }
-                continue;
-            }
-            if (c == ch.CH_SLASH and self.pos + 1 < self.len) {
-                const next = self.source[self.pos + 1];
+            if (c == ch.CH_SLASH and pos + 1 < len) {
+                const next = src[pos + 1];
                 if (next == ch.CH_SLASH) {
                     // Line comment — SIMD scan via indexOfChar.
-                    self.pos = @min(ch.lineCommentEnd(self.source, self.pos + 2) + 1, self.len);
+                    pos = @min(ch.lineCommentEnd(src, pos + 2) + 1, len);
+                    if (pos >= len) {
+                        self.pos = pos;
+                        return;
+                    }
+                    c = src[pos];
                     continue;
                 }
                 if (next == ch.CH_STAR) {
                     // Block comment — `*/` is two specific bytes; the SIMD
                     // first-byte scan in indexOf handles this efficiently.
-                    const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
-                    if (end_idx) |e| {
-                        self.pos = e + 2;
+                    if (ch.indexOf(src, "*/", pos + 2)) |e| {
+                        pos = e + 2;
+                        if (pos >= len) {
+                            self.pos = pos;
+                            return;
+                        }
+                        c = src[pos];
+                        continue;
                     } else {
                         self.pending_error = error.InvalidContext;
-                        self.pos = self.len;
+                        self.pos = len;
                         return;
                     }
-                    continue;
                 }
             }
-            break;
+            self.pos = pos;
+            return;
         }
     }
 
