@@ -178,6 +178,7 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
     var found_quote = false;
     var binding_braces: usize = 0;
     var import_equals: ?module_specifiers.ImportEquals = null;
+    var import_attributes: []const u8 = "";
     while (s.pos < s.len) {
         const c = s.source[s.pos];
         if (c == ch.CH_SLASH and s.pos + 1 < s.len and (s.source[s.pos + 1] == ch.CH_SLASH or s.source[s.pos + 1] == ch.CH_STAR)) {
@@ -202,7 +203,10 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
                     return .{ .kind = .unknown_decl };
                 };
                 if (import_equals != null) s.pos = close_end else s.pos = quote_end;
-            } else s.pos = quote_end;
+            } else {
+                s.pos = quote_end;
+                import_attributes = s.skipImportAttributes();
+            }
             while (s.pos < s.len and (s.source[s.pos] == ch.CH_SPACE or s.source[s.pos] == ch.CH_TAB)) s.pos += 1;
             if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
             break;
@@ -408,6 +412,7 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
                 s.pending_error = err;
                 return .{ .kind = .unknown_decl };
             },
+            .attributes = import_attributes,
         };
     }
 
@@ -1659,7 +1664,10 @@ pub fn extractFunction(s: *Scanner, decl_start: usize, is_exported: bool, is_asy
     const total = export_prefix.len + text_name.len + generics.len +
         dts_params.len + colon_sep.len + return_type.len + 1; // +1 for ';'
     const dts_text = blk: {
-        const buf = s.allocator.alloc(u8, total) catch break :blk @as([]const u8, "");
+        const buf = s.allocator.alloc(u8, total) catch |err| {
+            s.pending_error = err;
+            break :blk @as([]const u8, "");
+        };
         var tp: usize = 0;
         @memcpy(buf[tp..][0..export_prefix.len], export_prefix);
         tp += export_prefix.len;
@@ -3518,10 +3526,20 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             const raw_params = extractParamList(s);
             s.skipWhitespaceAndComments();
             var ret_type = extractReturnType(s);
-            if (ret_type.len == 0) ret_type = if (is_async) "Promise<void>" else "void";
+            const has_explicit_ret = ret_type.len > 0;
+            if (!has_explicit_ret) {
+                if (is_async and is_gen) ret_type = "AsyncGenerator<unknown, void, unknown>" else if (is_gen) ret_type = "Generator<unknown, void, unknown>" else ret_type = if (is_async) "Promise<void>" else "void";
+            }
             s.skipWhitespaceAndComments();
             if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) {
+                const fn_body_start = s.pos;
                 _ = s.findMatchingClose(ch.CH_LBRACE, ch.CH_RBRACE);
+                if (!has_explicit_ret and is_gen) {
+                    ret_type = type_inf.inferGeneratorBodyReturnTypeGeneric(s.allocator, s.source[fn_body_start..s.pos], raw_params, is_async, 0, s, generics) catch |err| blk: {
+                        s.pending_error = err;
+                        break :blk ret_type;
+                    };
+                }
             } else if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
                 s.pos += 1;
             }
@@ -3551,25 +3569,31 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             fp += ret_type.len;
             fn_buf[fp] = ';';
             lines.append(fn_buf) catch {};
-        } else if (s.matchWord("const") or s.matchWord("let") or s.matchWord("var")) {
-            // First-char dispatch — previously matchWord ran twice more here.
-            const kw: []const u8 = switch (s.source[s.pos]) {
-                'c' => "const",
-                'l' => "let",
-                else => "var",
-            };
-            s.pos += kw.len;
+        } else if (s.matchWord("const") or s.matchWord("let") or s.matchWord("var") or (s.matchWord("using") and s.isUsingBinding()) or (s.matchWord("await") and s.isAwaitUsingBinding())) {
+            var kw: []const u8 = "const";
+            if (s.matchWord("await")) {
+                s.pos += 5;
+                s.skipWhitespaceAndComments();
+                s.pos += 5; // using
+            } else if (s.matchWord("using")) {
+                s.pos += 5;
+            } else {
+                kw = switch (s.source[s.pos]) {
+                    'c' => "const",
+                    'l' => "let",
+                    else => "var",
+                };
+                s.pos += kw.len;
+            }
             s.skipWhitespaceAndComments();
 
             // Check for const enum
-            // kw is one of "const", "let", "var" — check by first byte instead of mem.eql.
             if (kw[0] == 'c' and s.matchWord("enum")) {
                 s.pos += 4;
                 s.skipWhitespaceAndComments();
                 const ce_name = s.readIdent();
                 s.skipWhitespaceAndComments();
                 const ce_body = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
-                // Direct alloc — fixed shape "<indent><prefix>const enum <name> <body>".
                 const ce_kw = "const enum ";
                 const ce_total = indent.len + prefix.len + ce_kw.len + ce_name.len + 1 + ce_body.len;
                 const ce_buf = s.allocator.alloc(u8, ce_total) catch continue;
@@ -3590,107 +3614,114 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                 continue;
             }
 
-            const vname = s.readIdent();
-            @import("semantic_context.zig").registerNamespaceConstructorBinding(s, vname, .value, has_export) catch |err| {
-                s.pending_error = err;
-                s.pos = s.len;
-                return "{}";
-            };
-            if (vname.len == 0) {
-                s.skipToStatementEndInBlock();
-                continue;
-            }
-            s.skipWhitespaceAndComments();
-            var vtype: []const u8 = "";
-            if (s.pos < s.len and s.source[s.pos] == ch.CH_COLON) {
-                s.pos += 1;
+            while (s.pos < s.len) {
                 s.skipWhitespaceAndComments();
-                const ts = s.pos;
-                var depth: isize = 0;
-                while (s.pos < s.len) {
-                    if (s.skipNonCode()) continue;
-                    const tc = s.source[s.pos];
-                    if (tc == ch.CH_LPAREN or tc == ch.CH_LBRACE or tc == ch.CH_LBRACKET or tc == ch.CH_LANGLE) {
-                        depth += 1;
-                    } else if (tc == ch.CH_RBRACE and depth == 0) {
-                        break; // closes the namespace: `{ export const x = 1 }`
-                    } else if (tc == ch.CH_RPAREN or tc == ch.CH_RBRACE or tc == ch.CH_RBRACKET or (tc == ch.CH_RANGLE and !s.isArrowGT())) {
-                        depth -= 1;
-                    } else if (depth == 0 and ((tc == ch.CH_EQUAL and !(s.pos + 1 < s.len and s.source[s.pos + 1] == ch.CH_RANGLE)) or tc == ch.CH_SEMI or tc == ch.CH_COMMA)) {
-                        break;
-                    }
-                    if (depth == 0 and s.checkASITopLevel()) break;
-                    s.pos += 1;
-                }
-                vtype = s.sliceTrimmed(ts, s.pos);
-            }
-            if (vtype.len > 0) {
-                if (s.constructor_namespace) |index| s.constructor_namespaces.items[index].annotated_values.put(vname, {}) catch |err| {
+                const vname = s.readIdent();
+                @import("semantic_context.zig").registerNamespaceConstructorBinding(s, vname, .value, has_export) catch |err| {
                     s.pending_error = err;
                     s.pos = s.len;
                     return "{}";
                 };
-            }
-            var init_text: []const u8 = "";
-            if (s.pos < s.len and s.source[s.pos] == ch.CH_EQUAL) {
-                s.pos += 1;
+                if (vname.len == 0) {
+                    s.skipToStatementEndInBlock();
+                    break;
+                }
                 s.skipWhitespaceAndComments();
-                const is2 = s.pos;
-                var depth: isize = 0;
-                while (s.pos < s.len) {
-                    if (s.skipNonCode()) continue;
-                    const ic = s.source[s.pos];
-                    if (ic == ch.CH_LPAREN or ic == ch.CH_LBRACE or ic == ch.CH_LBRACKET or ic == ch.CH_LANGLE) {
-                        depth += 1;
-                    } else if (ic == ch.CH_RBRACE and depth == 0) {
-                        break; // closes the namespace: `{ export const x = 1 }`
-                    } else if (ic == ch.CH_RPAREN or ic == ch.CH_RBRACE or ic == ch.CH_RBRACKET or (ic == ch.CH_RANGLE and !s.isArrowGT())) {
-                        depth -= 1;
-                    } else if (depth == 0 and (ic == ch.CH_SEMI or ic == ch.CH_COMMA)) {
-                        break;
+                var vtype: []const u8 = "";
+                if (s.pos < s.len and s.source[s.pos] == ch.CH_COLON) {
+                    s.pos += 1;
+                    s.skipWhitespaceAndComments();
+                    const ts = s.pos;
+                    var depth: isize = 0;
+                    while (s.pos < s.len) {
+                        if (s.skipNonCode()) continue;
+                        const tc = s.source[s.pos];
+                        if (tc == ch.CH_LPAREN or tc == ch.CH_LBRACE or tc == ch.CH_LBRACKET or tc == ch.CH_LANGLE) {
+                            depth += 1;
+                        } else if (tc == ch.CH_RBRACE and depth == 0) {
+                            break; // closes the namespace: `{ export const x = 1 }`
+                        } else if (tc == ch.CH_RPAREN or tc == ch.CH_RBRACE or tc == ch.CH_RBRACKET or (tc == ch.CH_RANGLE and !s.isArrowGT())) {
+                            depth -= 1;
+                        } else if (depth == 0 and ((tc == ch.CH_EQUAL and !(s.pos + 1 < s.len and s.source[s.pos + 1] == ch.CH_RANGLE)) or tc == ch.CH_SEMI or tc == ch.CH_COMMA)) {
+                            break;
+                        }
+                        if (depth == 0 and s.checkASITopLevel()) break;
+                        s.pos += 1;
                     }
-                    if (depth == 0 and s.checkASITopLevel()) break;
+                    vtype = s.sliceTrimmed(ts, s.pos);
+                }
+                if (vtype.len > 0) {
+                    if (s.constructor_namespace) |index| s.constructor_namespaces.items[index].annotated_values.put(vname, {}) catch |err| {
+                        s.pending_error = err;
+                        s.pos = s.len;
+                        return "{}";
+                    };
+                }
+                var init_text: []const u8 = "";
+                if (s.pos < s.len and s.source[s.pos] == ch.CH_EQUAL) {
+                    s.pos += 1;
+                    s.skipWhitespaceAndComments();
+                    const is2 = s.pos;
+                    var depth: isize = 0;
+                    while (s.pos < s.len) {
+                        if (s.skipNonCode()) continue;
+                        const ic = s.source[s.pos];
+                        if (ic == ch.CH_LPAREN or ic == ch.CH_LBRACE or ic == ch.CH_LBRACKET or ic == ch.CH_LANGLE) {
+                            depth += 1;
+                        } else if (ic == ch.CH_RBRACE and depth == 0) {
+                            break; // closes the namespace: `{ export const x = 1 }`
+                        } else if (ic == ch.CH_RPAREN or ic == ch.CH_RBRACE or ic == ch.CH_RBRACKET or (ic == ch.CH_RANGLE and !s.isArrowGT())) {
+                            depth -= 1;
+                        } else if (depth == 0 and (ic == ch.CH_SEMI or ic == ch.CH_COMMA)) {
+                            break;
+                        }
+                        if (depth == 0 and s.checkASITopLevel()) break;
+                        s.pos += 1;
+                    }
+                    init_text = s.sliceTrimmed(is2, s.pos);
+                }
+                const has_more = s.pos < s.len and s.source[s.pos] == ch.CH_COMMA;
+                if (has_more) {
+                    s.pos += 1;
+                } else if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
                     s.pos += 1;
                 }
-                init_text = s.sliceTrimmed(is2, s.pos);
-            }
-            if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
 
-            if (vtype.len == 0 and init_text.len > 0) {
-                const as_type = (if (ch.contains(init_text, "satisfies")) type_inf.extractSatisfiesType(init_text) else null) orelse extractAssertion(init_text);
-                if (as_type) |t| {
-                    vtype = t;
-                } else if (kw[0] == 'c') {
-                    // kw is "const" — first-byte check is sufficient since it's
-                    // one of "const" / "let" / "var".
-                    vtype = inferLiteralType(s.allocator, init_text);
-                    if (std.mem.eql(u8, vtype, "unknown")) vtype = inferTypeFromDefault(s, init_text);
-                } else {
-                    vtype = inferTypeFromDefault(s, init_text);
+                if (vtype.len == 0 and init_text.len > 0) {
+                    const as_type = (if (ch.contains(init_text, "satisfies")) type_inf.extractSatisfiesType(init_text) else null) orelse extractAssertion(init_text);
+                    if (as_type) |t| {
+                        vtype = t;
+                    } else if (kw[0] == 'c') {
+                        vtype = inferLiteralType(s.allocator, init_text);
+                        if (std.mem.eql(u8, vtype, "unknown")) vtype = inferTypeFromDefault(s, init_text);
+                    } else {
+                        vtype = inferTypeFromDefault(s, init_text);
+                    }
                 }
-            }
-            if (vtype.len == 0) vtype = "unknown";
+                if (vtype.len == 0) vtype = "unknown";
 
-            // Direct alloc — fixed shape "<indent><prefix><kw> <name>: <type>;".
-            const var_total = indent.len + prefix.len + kw.len + 1 + vname.len + 2 + vtype.len + 1;
-            const var_buf = s.allocator.alloc(u8, var_total) catch continue;
-            var vp: usize = 0;
-            @memcpy(var_buf[vp..][0..indent.len], indent);
-            vp += indent.len;
-            @memcpy(var_buf[vp..][0..prefix.len], prefix);
-            vp += prefix.len;
-            @memcpy(var_buf[vp..][0..kw.len], kw);
-            vp += kw.len;
-            var_buf[vp] = ' ';
-            vp += 1;
-            @memcpy(var_buf[vp..][0..vname.len], vname);
-            vp += vname.len;
-            @memcpy(var_buf[vp..][0..2], ": ");
-            vp += 2;
-            @memcpy(var_buf[vp..][0..vtype.len], vtype);
-            vp += vtype.len;
-            var_buf[vp] = ';';
-            lines.append(var_buf) catch {};
+                // Direct alloc — fixed shape "<indent><prefix><kw> <name>: <type>;".
+                const var_total = indent.len + prefix.len + kw.len + 1 + vname.len + 2 + vtype.len + 1;
+                const var_buf = s.allocator.alloc(u8, var_total) catch break;
+                var vp: usize = 0;
+                @memcpy(var_buf[vp..][0..indent.len], indent);
+                vp += indent.len;
+                @memcpy(var_buf[vp..][0..prefix.len], prefix);
+                vp += prefix.len;
+                @memcpy(var_buf[vp..][0..kw.len], kw);
+                vp += kw.len;
+                var_buf[vp] = ' ';
+                vp += 1;
+                @memcpy(var_buf[vp..][0..vname.len], vname);
+                vp += vname.len;
+                @memcpy(var_buf[vp..][0..2], ": ");
+                vp += 2;
+                @memcpy(var_buf[vp..][0..vtype.len], vtype);
+                vp += vtype.len;
+                var_buf[vp] = ';';
+                lines.append(var_buf) catch {};
+                if (!has_more) break;
+            }
         } else if (s.matchWord("interface")) {
             s.pos += 9;
             s.skipWhitespaceAndComments();

@@ -131,6 +131,8 @@ pub const ParsedImport = struct {
     namespace_name: ?[]const u8 = null,
     /// Pre-resolved item names (type/as stripped) for fast filtering
     resolved_items: []const []const u8 = &.{},
+    /// Trailing import attributes clause (`with { ... }` or `assert { ... }`)
+    attributes: []const u8 = "",
 };
 
 /// Constructor parameter modifiers (hoisted to avoid per-call allocation)

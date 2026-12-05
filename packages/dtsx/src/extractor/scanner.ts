@@ -1052,8 +1052,76 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     skipToStatementEnd()
   }
 
+  /** Return true when `using` at `pos` starts an ES2025 `using <ident>` binding on the same line. */
+  function isUsingBinding(): boolean {
+    let p = pos + 5
+    let sawWs = false
+    while (p < len) {
+      const c = source.charCodeAt(p)
+      if (c === CH_SPACE || c === CH_TAB) {
+        sawWs = true
+        p++
+      }
+      else if (c === CH_SLASH && source.charCodeAt(p + 1) === CH_STAR) {
+        const end = source.indexOf('*/', p + 2)
+        if (end === -1) return false
+        const comment = source.slice(p + 2, end)
+        if (comment.includes('\n') || comment.includes('\r')) return false
+        sawWs = true
+        p = end + 2
+      }
+      else break
+    }
+    return sawWs && p < len && isIdentStart(source.charCodeAt(p))
+  }
+
+  /** Return true when `await` at `pos` is followed on the same line by `using <ident>`. */
+  function isAwaitUsingBinding(): boolean {
+    let p = pos + 5
+    let sawWs = false
+    while (p < len) {
+      const c = source.charCodeAt(p)
+      if (c === CH_SPACE || c === CH_TAB) {
+        sawWs = true
+        p++
+      }
+      else if (c === CH_SLASH && source.charCodeAt(p + 1) === CH_STAR) {
+        const end = source.indexOf('*/', p + 2)
+        if (end === -1) return false
+        const comment = source.slice(p + 2, end)
+        if (comment.includes('\n') || comment.includes('\r')) return false
+        sawWs = true
+        p = end + 2
+      }
+      else break
+    }
+    if (!sawWs || !source.startsWith('using', p)) return false
+    if (p + 5 < len && isIdentChar(source.charCodeAt(p + 5))) return false
+    const saved = pos
+    pos = p
+    const ok = isUsingBinding()
+    pos = saved
+    return ok
+  }
+
+  /** Skip trailing `with { ... }` or `assert { ... }` import/export attributes. */
+  function skipImportAttributes(): void {
+    const saved = pos
+    skipWhitespaceAndComments()
+    const kwLen = matchWord('with') ? 4 : matchWord('assert') ? 6 : 0
+    if (kwLen > 0) {
+      pos += kwLen
+      skipWhitespaceAndComments()
+      if (pos < len && source.charCodeAt(pos) === CH_LBRACE) {
+        findMatchingClose(CH_LBRACE, CH_RBRACE)
+        return
+      }
+    }
+    pos = saved
+  }
+
   /**
-   * Skip an export re-export: { ... } [from '...'] [;]
+   * Skip an export re-export: { ... } [from '...'] [with { ... }] [;]
    * pos should be at the opening {
    */
   function skipExportBraces(): void {
@@ -1065,8 +1133,10 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       while (pos < len && isWhitespace(source.charCodeAt(pos))) pos++
       if (pos < len) {
         const ch = source.charCodeAt(pos)
-        if (ch === CH_SQUOTE || ch === CH_DQUOTE)
+        if (ch === CH_SQUOTE || ch === CH_DQUOTE) {
           skipString(ch)
+          skipImportAttributes()
+        }
       }
     }
     while (pos < len && (source.charCodeAt(pos) === CH_SPACE || source.charCodeAt(pos) === CH_TAB)) pos++
@@ -1075,7 +1145,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   }
 
   /**
-   * Skip an export star: * [as name] from '...' [;]
+   * Skip an export star: * [as name] from '...' [with { ... }] [;]
    * pos should be at *
    */
   function skipExportStar(): void {
@@ -1095,8 +1165,10 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       while (pos < len && isWhitespace(source.charCodeAt(pos))) pos++
       if (pos < len) {
         const ch = source.charCodeAt(pos)
-        if (ch === CH_SQUOTE || ch === CH_DQUOTE)
+        if (ch === CH_SQUOTE || ch === CH_DQUOTE) {
           skipString(ch)
+          skipImportAttributes()
+        }
       }
     }
     while (pos < len && (source.charCodeAt(pos) === CH_SPACE || source.charCodeAt(pos) === CH_TAB)) pos++
@@ -1299,7 +1371,10 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           importEquals = parseImportEquals(source.slice(stmtStart, closeEnd))
           pos = importEquals ? closeEnd : quoteEnd
         }
-        else pos = quoteEnd
+        else {
+          pos = quoteEnd
+          skipImportAttributes()
+        }
         // After closing quote of module specifier, the import is done
         // Skip optional semicolon and stop
         while (pos < len && (source.charCodeAt(pos) === CH_SPACE || source.charCodeAt(pos) === CH_TAB)) pos++
@@ -3706,19 +3781,39 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const rawParams = extractParamList()
         skipWhitespaceAndComments()
         let retType = extractReturnType()
-        if (!retType)
-          retType = isAsync ? 'Promise<void>' : 'void'
+        const hasExplicitRet = retType.length > 0
+        if (!hasExplicitRet) {
+          if (isAsync && isGen) retType = 'AsyncGenerator<unknown, void, unknown>'
+          else if (isGen) retType = 'Generator<unknown, void, unknown>'
+          else retType = isAsync ? 'Promise<void>' : 'void'
+        }
         skipWhitespaceAndComments()
-        if (pos < len && source.charCodeAt(pos) === CH_LBRACE)
+        if (pos < len && source.charCodeAt(pos) === CH_LBRACE) {
+          const fnBodyStart = pos + 1
           findMatchingClose(CH_LBRACE, CH_RBRACE)
+          if (!hasExplicitRet && isGen) {
+            retType = inferGeneratorBodyReturnType(source.slice(fnBodyStart, pos - 1), isAsync, rawParams, scopedClassExpression)
+          }
+        }
         else if (pos < len && source.charCodeAt(pos) === CH_SEMI)
           pos++
         const dtsParams = buildDtsParams(rawParams)
         lines.push(`${indent}${prefix}function ${fname}${generics}${dtsParams}: ${retType};`)
       }
-      else if (matchWord('const') || matchWord('let') || matchWord('var')) {
-        const kw = matchWord('const') ? 'const' : matchWord('let') ? 'let' : 'var'
-        pos += kw.length
+      else if (matchWord('const') || matchWord('let') || matchWord('var') || (matchWord('using') && isUsingBinding()) || (matchWord('await') && isAwaitUsingBinding())) {
+        let kw = 'const'
+        if (matchWord('await')) {
+          pos += 5
+          skipWhitespaceAndComments()
+          pos += 5 // using
+        }
+        else if (matchWord('using')) {
+          pos += 5
+        }
+        else {
+          kw = matchWord('const') ? 'const' : matchWord('let') ? 'let' : 'var'
+          pos += kw.length
+        }
         skipWhitespaceAndComments()
         if (kw === 'const' && matchWord('enum')) {
           pos += 4
@@ -3729,83 +3824,88 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           lines.push(`${indent}${prefix}const enum ${ceName} ${ceBody}`)
           continue
         }
-        const vname = readIdent()
-        scope.bindings.set(vname, 'value')
-        if (hasExport || scope.ambient) scope.exports.add(vname)
-        if (!vname) { skipToStatementEnd(true); continue }
-        skipWhitespaceAndComments()
-
-        let vtype = ''
-        if (pos < len && source.charCodeAt(pos) === CH_COLON) {
-          pos++
+        while (pos < len) {
           skipWhitespaceAndComments()
-          const ts = pos
-          let depth = 0
-          while (pos < len) {
-            if (skipNonCode())
-              continue
-            const tc = source.charCodeAt(pos)
-            if (tc === CH_LPAREN || tc === CH_LBRACE || tc === CH_LBRACKET || tc === CH_LANGLE)
-              depth++
-            else if (tc === CH_RBRACE && depth === 0)
-              break // closes the namespace: `{ export const x = 1 }`
-            else if (tc === CH_RPAREN || tc === CH_RBRACE || tc === CH_RBRACKET || (tc === CH_RANGLE && !isArrowGT()))
-              depth--
-            else if (depth === 0 && (tc === CH_SEMI || tc === CH_COMMA))
-              break
-            else if (depth === 0 && tc === CH_EQUAL && !isArrowEq())
-              break
-            if (depth === 0 && checkASITopLevel())
-              break
-            pos++
-          }
-          vtype = sliceTrimmed(ts, pos)
-        }
-
-        if (vtype) scope.annotatedValues.add(vname)
-        let initText = ''
-        if (pos < len && source.charCodeAt(pos) === CH_EQUAL) {
-          pos++
+          const vname = readIdent()
+          scope.bindings.set(vname, 'value')
+          if (hasExport || scope.ambient) scope.exports.add(vname)
+          if (!vname) { skipToStatementEnd(true); break }
           skipWhitespaceAndComments()
-          const is2 = pos
-          let depth = 0
-          while (pos < len) {
-            if (skipNonCode())
-              continue
-            const ic = source.charCodeAt(pos)
-            if (ic === CH_LPAREN || ic === CH_LBRACE || ic === CH_LBRACKET || ic === CH_LANGLE)
-              depth++
-            else if (ic === CH_RBRACE && depth === 0)
-              break // closes the namespace: `{ export const x = 1 }`
-            else if (ic === CH_RPAREN || ic === CH_RBRACE || ic === CH_RBRACKET || (ic === CH_RANGLE && !isArrowGT()))
-              depth--
-            else if (depth === 0 && (ic === CH_SEMI || ic === CH_COMMA))
-              break
-            if (depth === 0 && checkASITopLevel())
-              break
-            pos++
-          }
-          initText = sliceTrimmed(is2, pos)
-        }
-        if (pos < len && source.charCodeAt(pos) === CH_SEMI)
-          pos++
 
-        if (!vtype && initText) {
-          const asType = extractSatisfiesType(initText) ?? extractAssertion(initText)
-          if (asType) {
-            vtype = asType
+          let vtype = ''
+          if (pos < len && source.charCodeAt(pos) === CH_COLON) {
+            pos++
+            skipWhitespaceAndComments()
+            const ts = pos
+            let depth = 0
+            while (pos < len) {
+              if (skipNonCode())
+                continue
+              const tc = source.charCodeAt(pos)
+              if (tc === CH_LPAREN || tc === CH_LBRACE || tc === CH_LBRACKET || tc === CH_LANGLE)
+                depth++
+              else if (tc === CH_RBRACE && depth === 0)
+                break // closes the namespace: `{ export const x = 1 }`
+              else if (tc === CH_RPAREN || tc === CH_RBRACE || tc === CH_RBRACKET || (tc === CH_RANGLE && !isArrowGT()))
+                depth--
+              else if (depth === 0 && (tc === CH_SEMI || tc === CH_COMMA))
+                break
+              else if (depth === 0 && tc === CH_EQUAL && !isArrowEq())
+                break
+              if (depth === 0 && checkASITopLevel())
+                break
+              pos++
+            }
+            vtype = sliceTrimmed(ts, pos)
           }
-          else if (kw === 'const') {
-            vtype = inferLiteralType(initText)
-            if (vtype === 'unknown') vtype = inferTypeFromDefault(initText)
+
+          if (vtype) scope.annotatedValues.add(vname)
+          let initText = ''
+          if (pos < len && source.charCodeAt(pos) === CH_EQUAL) {
+            pos++
+            skipWhitespaceAndComments()
+            const is2 = pos
+            let depth = 0
+            while (pos < len) {
+              if (skipNonCode())
+                continue
+              const ic = source.charCodeAt(pos)
+              if (ic === CH_LPAREN || ic === CH_LBRACE || ic === CH_LBRACKET || ic === CH_LANGLE)
+                depth++
+              else if (ic === CH_RBRACE && depth === 0)
+                break // closes the namespace: `{ export const x = 1 }`
+              else if (ic === CH_RPAREN || ic === CH_RBRACE || ic === CH_RBRACKET || (ic === CH_RANGLE && !isArrowGT()))
+                depth--
+              else if (depth === 0 && (ic === CH_SEMI || ic === CH_COMMA))
+                break
+              if (depth === 0 && checkASITopLevel())
+                break
+              pos++
+            }
+            initText = sliceTrimmed(is2, pos)
           }
-          else {
-            vtype = inferTypeFromDefault(initText)
+          const hasMore = pos < len && source.charCodeAt(pos) === CH_COMMA
+          if (hasMore) pos++
+          else if (pos < len && source.charCodeAt(pos) === CH_SEMI) pos++
+
+          if (!vtype && initText) {
+            const asType = extractSatisfiesType(initText) ?? extractAssertion(initText)
+            if (asType) {
+              vtype = asType
+            }
+            else if (kw === 'const') {
+              vtype = inferLiteralType(initText)
+              if (vtype === 'unknown') vtype = inferTypeFromDefault(initText)
+            }
+            else {
+              vtype = inferTypeFromDefault(initText)
+            }
           }
+          if (!vtype)
+            vtype = 'unknown'
+          lines.push(`${indent}${prefix}${kw} ${vname}: ${vtype};`)
+          if (!hasMore) break
         }
-        if (!vtype)
-          vtype = 'unknown'
-        lines.push(`${indent}${prefix}${kw} ${vname}: ${vtype};`)
       }
       else if (matchWord('interface')) {
         pos += 9
@@ -4541,6 +4641,14 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           skipToStatementEnd()
         }
       }
+      else if (matchWord('await') && isAwaitUsingBinding()) {
+        pos += 5
+        skipWhitespaceAndComments()
+        const decls = extractVariable(stmtStart, 'const', false)
+        for (let _di = 0; _di < decls.length; _di++) {
+          retainNonExportedType(decls[_di].name, decls[_di])
+        }
+      }
       else {
         pos++
         skipToStatementEnd()
@@ -4592,6 +4700,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       // reference pointing at a name the declaration file never declared.
       const kw = matchWord('let') ? 'let' : 'var'
       const decls = extractVariable(stmtStart, kw, false)
+      for (let _di = 0; _di < decls.length; _di++) {
+        retainNonExportedType(decls[_di].name, decls[_di])
+      }
+    }
+    else if (ch0 === 117 /* u */ && matchWord('using') && isUsingBinding()) {
+      const decls = extractVariable(stmtStart, 'const', false)
       for (let _di = 0; _di < decls.length; _di++) {
         retainNonExportedType(decls[_di].name, decls[_di])
       }

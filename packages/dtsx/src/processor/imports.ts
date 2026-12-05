@@ -37,6 +37,20 @@ export interface ParsedImport {
   namespaceName: string | null
   /** External import-equals syntax must retain its require clause. */
   isImportEquals?: boolean
+  /** Trailing import attributes clause (`with { ... }` or `assert { ... }`) */
+  attributes?: string
+}
+
+function extractTrailingImportAttributes(importText: string, specifierEnd: number): string | undefined {
+  let rest = importText.slice(specifierEnd).trim()
+  if (rest.endsWith(';')) rest = rest.slice(0, -1).trim()
+  if (!rest) return undefined
+  if ((rest.startsWith('with') && (rest.length === 4 || !/[\w$]/.test(rest[4])))
+    || (rest.startsWith('assert') && (rest.length === 6 || !/[\w$]/.test(rest[6])))) {
+    const brace = rest.indexOf('{')
+    if (brace !== -1 && rest.endsWith('}')) return rest
+  }
+  return undefined
 }
 
 function getStaticImportReference(importText: string): ModuleReference | undefined {
@@ -110,8 +124,8 @@ function splitImportItems(source: string): string[] {
  * Parse an import statement with detailed type-only information for each item
  * Handles: import type { X }, import { type X, Y }, import * as X, etc.
  */
-export function parseImportDetailed(importText: string): ParsedImport | null {
-  importText = normalizeImportSyntax(importText)
+export function parseImportDetailed(rawImportText: string): ParsedImport | null {
+  const importText = normalizeImportSyntax(rawImportText)
   const importEquals = parseImportEquals(importText)
   if (importEquals) return {
     defaultName: importEquals.name,
@@ -130,6 +144,8 @@ export function parseImportDetailed(importText: string): ParsedImport | null {
   const reference = getStaticImportReference(importText)
   if (!reference) return null
   const source = reference.specifier
+  const rawRef = rawImportText === importText ? reference : getStaticImportReference(rawImportText)
+  const attributes = rawRef ? extractTrailingImportAttributes(rawImportText, rawRef.end) : undefined
 
   // Parse the import part (before 'from')
   let importPart = importText.slice(0, fromIndex).trim()
@@ -220,6 +236,7 @@ export function parseImportDetailed(importText: string): ParsedImport | null {
     isTypeOnly,
     isNamespace,
     namespaceName,
+    attributes,
   }
 }
 

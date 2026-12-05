@@ -232,6 +232,7 @@ const ParsedImportResult = struct {
     is_namespace: bool,
     is_import_equals: bool,
     namespace_name: ?[]const u8,
+    attributes: []const u8,
 };
 
 /// Get parsed import components from a declaration's cached parsed_import.
@@ -245,6 +246,7 @@ fn getParsedImport(decl: Declaration) ?ParsedImportResult {
         .is_namespace = pi.is_namespace,
         .is_import_equals = pi.is_import_equals,
         .namespace_name = pi.namespace_name,
+        .attributes = pi.attributes,
     };
 }
 
@@ -1195,6 +1197,10 @@ fn processDeclarationsInternal(
                 } else {
                     try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
                 }
+                if (parsed.attributes.len > 0) {
+                    try import_buf.append(' ');
+                    try import_buf.appendSlice(parsed.attributes);
+                }
                 try import_buf.append(';');
 
                 try processed_imports.append(try alloc.dupe(u8, import_buf.items));
@@ -1205,6 +1211,10 @@ fn processDeclarationsInternal(
                     try module_specifiers.appendDecodedImportSource(parsed.source, &import_buf);
                 } else {
                     try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
+                }
+                if (parsed.attributes.len > 0) {
+                    try import_buf.append(' ');
+                    try import_buf.appendSlice(parsed.attributes);
                 }
                 try import_buf.append(';');
                 try processed_imports.append(try alloc.dupe(u8, import_buf.items));

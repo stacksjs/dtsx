@@ -92,6 +92,11 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     s.has_unknown_top_level_stmt = true;
                     s.skipToStatementEnd();
                 }
+            } else if (s.matchWord("await") and s.isAwaitUsingBinding()) {
+                s.pos += 5;
+                s.skipWhitespaceAndComments();
+                const decls = ext.extractVariable(s, stmt_start, "const", false);
+                for (decls) |decl| s.putNonExportedType(decl.name, decl);
             } else {
                 s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
@@ -127,6 +132,9 @@ pub fn scanMainLoop(s: *Scanner) !void {
             // closure; this does not make a private variable an emission root.
             const kind: []const u8 = if (ch0 == 'l') "let" else "var";
             const decls = ext.extractVariable(s, stmt_start, kind, false);
+            for (decls) |decl| s.putNonExportedType(decl.name, decl);
+        } else if (ch0 == 'u' and s.matchWord("using") and s.isUsingBinding()) {
+            const decls = ext.extractVariable(s, stmt_start, "const", false);
             for (decls) |decl| s.putNonExportedType(decl.name, decl);
         } else if ((ch0 == 'm' and s.matchWord("module") and s.isModuleLikeDeclaration(6)) or (ch0 == 'n' and s.matchWord("namespace"))) {
             // Both module/namespace dispatch to the same extractor; share the

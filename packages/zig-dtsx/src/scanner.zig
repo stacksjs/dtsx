@@ -1031,7 +1031,71 @@ pub const Scanner = struct {
         }
     }
 
-    /// Skip export braces: { ... } [from '...'] [;]
+    /// Return true when `using` at `self.pos` starts an ES2025 `using <ident> ...` binding (no line terminator).
+    pub fn isUsingBinding(self: *const Scanner) bool {
+        var p = self.pos + 5;
+        var saw_ws = false;
+        while (p < self.len) {
+            const c = self.source[p];
+            if (c == ch.CH_SPACE or c == ch.CH_TAB) {
+                saw_ws = true;
+                p += 1;
+            } else if (c == ch.CH_SLASH and p + 1 < self.len and self.source[p + 1] == ch.CH_STAR) {
+                if (ch.indexOf(self.source, "*/", p + 2)) |end| {
+                    if (std.mem.indexOfAny(u8, self.source[p + 2 .. end], "\r\n") != null) return false;
+                    saw_ws = true;
+                    p = end + 2;
+                } else return false;
+            } else break;
+        }
+        return saw_ws and p < self.len and ch.isIdentStart(self.source[p]);
+    }
+
+    /// Return true when `await` at `self.pos` is followed on the same line by `using <ident> ...`.
+    pub fn isAwaitUsingBinding(self: *const Scanner) bool {
+        var p = self.pos + 5;
+        var saw_ws = false;
+        while (p < self.len) {
+            const c = self.source[p];
+            if (c == ch.CH_SPACE or c == ch.CH_TAB) {
+                saw_ws = true;
+                p += 1;
+            } else if (c == ch.CH_SLASH and p + 1 < self.len and self.source[p + 1] == ch.CH_STAR) {
+                if (ch.indexOf(self.source, "*/", p + 2)) |end| {
+                    if (std.mem.indexOfAny(u8, self.source[p + 2 .. end], "\r\n") != null) return false;
+                    saw_ws = true;
+                    p = end + 2;
+                } else return false;
+            } else break;
+        }
+        if (!saw_ws or p + 5 > self.len or !std.mem.eql(u8, self.source[p .. p + 5], "using")) return false;
+        if (p + 5 < self.len and ch.isIdentChar(self.source[p + 5])) return false;
+        var probe = self.*;
+        probe.pos = p;
+        return probe.isUsingBinding();
+    }
+
+    /// Skip trailing `with { ... }` or `assert { ... }` import/export attributes.
+    pub fn skipImportAttributes(self: *Scanner) []const u8 {
+        const saved = self.pos;
+        self.skipWhitespaceAndComments();
+        if (self.pos < self.len) {
+            const attr_start = self.pos;
+            const kw_len: usize = if (self.matchWord("with")) 4 else if (self.matchWord("assert")) 6 else 0;
+            if (kw_len > 0) {
+                self.pos += kw_len;
+                self.skipWhitespaceAndComments();
+                if (self.pos < self.len and self.source[self.pos] == ch.CH_LBRACE) {
+                    _ = self.findMatchingClose(ch.CH_LBRACE, ch.CH_RBRACE);
+                    return self.sliceTrimmed(attr_start, self.pos);
+                }
+            }
+        }
+        self.pos = saved;
+        return "";
+    }
+
+    /// Skip export braces: { ... } [from '...'] [with { ... }] [;]
     pub fn skipExportBraces(self: *Scanner) void {
         _ = self.findMatchingClose(ch.CH_LBRACE, ch.CH_RBRACE);
         while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
@@ -1040,14 +1104,17 @@ pub const Scanner = struct {
             while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
             if (self.pos < self.len) {
                 const qc = self.source[self.pos];
-                if (qc == ch.CH_SQUOTE or qc == ch.CH_DQUOTE) self.skipString(qc);
+                if (qc == ch.CH_SQUOTE or qc == ch.CH_DQUOTE) {
+                    self.skipString(qc);
+                    _ = self.skipImportAttributes();
+                }
             }
         }
         while (self.pos < self.len and (self.source[self.pos] == ch.CH_SPACE or self.source[self.pos] == ch.CH_TAB)) self.pos += 1;
         if (self.pos < self.len and self.source[self.pos] == ch.CH_SEMI) self.pos += 1;
     }
 
-    /// Skip export star: * [as name] from '...' [;]
+    /// Skip export star: * [as name] from '...' [with { ... }] [;]
     pub fn skipExportStar(self: *Scanner) void {
         self.pos += 1; // skip *
         while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
@@ -1066,7 +1133,10 @@ pub const Scanner = struct {
             while (self.pos < self.len and ch.isWhitespace(self.source[self.pos])) self.pos += 1;
             if (self.pos < self.len) {
                 const qc = self.source[self.pos];
-                if (qc == ch.CH_SQUOTE or qc == ch.CH_DQUOTE) self.skipString(qc);
+                if (qc == ch.CH_SQUOTE or qc == ch.CH_DQUOTE) {
+                    self.skipString(qc);
+                    _ = self.skipImportAttributes();
+                }
             }
         }
         while (self.pos < self.len and (self.source[self.pos] == ch.CH_SPACE or self.source[self.pos] == ch.CH_TAB)) self.pos += 1;
