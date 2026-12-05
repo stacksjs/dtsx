@@ -24,12 +24,68 @@ export function analyzeDeclarationImportUsage(declarations: readonly Declaration
   }
   const referenceText = parts.join('\n')
   const usedItems = new Set<string>()
-  for (let index = 0; index < referenceText.length; ) {
-    if (!isIdentStart(referenceText.charCodeAt(index))) { index++; continue }
-    const start = index++
-    while (index < referenceText.length && isIdentChar(referenceText.charCodeAt(index))) index++
-    const word = referenceText.slice(start, index)
-    if (names.has(word)) usedItems.add(word)
+  if (names.size > 0) {
+    let inTemplate = false
+    let braceDepth = 0
+    const templateDepths: number[] = []
+    for (let index = 0; index < referenceText.length; ) {
+      const ch = referenceText.charCodeAt(index)
+      if (inTemplate) {
+        if (ch === 92) { index += 2; continue } // '\\'
+        if (ch === 96) { inTemplate = false; index++; continue } // '`'
+        if (ch === 36 && referenceText.charCodeAt(index + 1) === 123) { // '${'
+          templateDepths.push(braceDepth)
+          braceDepth++
+          inTemplate = false
+          index += 2
+          continue
+        }
+        index++
+        continue
+      }
+      if (ch === 47) { // '/'
+        const next = referenceText.charCodeAt(index + 1)
+        if (next === 47) {
+          const nl = referenceText.indexOf('\n', index + 2)
+          index = nl === -1 ? referenceText.length : nl + 1
+          continue
+        }
+        if (next === 42) {
+          const end = referenceText.indexOf('*/', index + 2)
+          index = end === -1 ? referenceText.length : end + 2
+          continue
+        }
+      }
+      if (ch === 39 || ch === 34) { // '\'' or '"'
+        index++
+        while (index < referenceText.length) {
+          const sc = referenceText.charCodeAt(index)
+          if (sc === 92) { index += 2; continue }
+          index++
+          if (sc === ch || sc === 10) break
+        }
+        continue
+      }
+      if (ch === 96) { inTemplate = true; index++; continue }
+      if (ch === 123) { braceDepth++; index++; continue }
+      if (ch === 125) {
+        braceDepth--
+        if (templateDepths.length > 0 && braceDepth === templateDepths[templateDepths.length - 1]) {
+          templateDepths.pop()
+          inTemplate = true
+        }
+        index++
+        continue
+      }
+      if (!isIdentStart(ch)) { index++; continue }
+      const start = index++
+      while (index < referenceText.length && isIdentChar(referenceText.charCodeAt(index))) index++
+      const word = referenceText.slice(start, index)
+      if (names.has(word)) {
+        usedItems.add(word)
+        if (usedItems.size >= names.size) break
+      }
+    }
   }
   return { usedItems, referenceText }
 }

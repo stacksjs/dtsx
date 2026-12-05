@@ -18,38 +18,117 @@ inline fn isIdentChar(c: u8) bool {
 /// Check if `name` appears as a whole word in `text` — delegated to scanner.zig (single source of truth)
 pub const isWordInText = @import("scanner.zig").isWordInText;
 
-/// Extract all identifier words from text into an existing HashMap (single pass, O(n)).
-/// Uses SIMD to skip 16 non-identifier bytes at a time.
-fn extractWords(words: *std.StringHashMap(void), text: []const u8) void {
-    var i: usize = 0;
-    while (i < text.len) {
-        // SIMD fast-skip: tighten the "interesting byte" predicate to actual
-        // identifier-start chars. Previously the `>= 'A'` check accepted brace
-        // and bracket characters too (all in 91..96, 123..126), causing
-        // unnecessary scalar fall-throughs for type-heavy declarations.
-        while (i + 16 <= text.len) {
-            const chunk: @Vector(16, u8) = text[i..][0..16].*;
-            const upper = (chunk >= @as(@Vector(16, u8), @splat('A'))) & (chunk <= @as(@Vector(16, u8), @splat('Z')));
-            const lower = (chunk >= @as(@Vector(16, u8), @splat('a'))) & (chunk <= @as(@Vector(16, u8), @splat('z')));
-            const is_dollar = chunk == @as(@Vector(16, u8), @splat('$'));
-            const is_under = chunk == @as(@Vector(16, u8), @splat('_'));
-            const is_high = chunk > @as(@Vector(16, u8), @splat(127));
-            const interesting = upper | lower | is_dollar | is_under | is_high;
-            if (@reduce(.Or, interesting)) {
-                const bits: u16 = @bitCast(interesting);
-                i += @ctz(bits);
-                break;
-            }
-            i += 16;
-        }
-        if (i >= text.len) break;
+const ImportWordFilter = struct {
+    first_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    min_len: usize = std.math.maxInt(usize),
 
+    fn add(self: *ImportWordFilter, name: []const u8) void {
+        if (name.len == 0) return;
+        const b = name[0];
+        self.first_bytes[b >> 6] |= @as(u64, 1) << @intCast(b & 63);
+        if (name.len < self.min_len) self.min_len = name.len;
+    }
+
+    inline fn hasFirstByte(self: ImportWordFilter, byte: u8) bool {
+        return (self.first_bytes[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63))) != 0;
+    }
+};
+
+/// Scan declaration code for imported identifiers, skipping comments, quoted
+/// string literals, and non-interpolation template literal text.
+fn collectUsedImportWords(
+    candidates: *const std.StringHashMap(Declaration),
+    filter: ImportWordFilter,
+    used: *std.StringHashMap(void),
+    text: []const u8,
+) void {
+    const total = candidates.count();
+    if (total == 0 or text.len < filter.min_len or used.count() >= total) return;
+    var i: usize = 0;
+    var in_template = false;
+    var brace_depth: i32 = 0;
+    var template_depths: [16]i32 = undefined;
+    var template_top: usize = 0;
+    while (i < text.len) {
         const c = text[i];
+        if (in_template) {
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '`') {
+                in_template = false;
+                i += 1;
+                continue;
+            }
+            if (c == '$' and i + 1 < text.len and text[i + 1] == '{') {
+                if (template_top < template_depths.len) {
+                    template_depths[template_top] = brace_depth;
+                    template_top += 1;
+                }
+                brace_depth += 1;
+                in_template = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < text.len) {
+            const next = text[i + 1];
+            if (next == '/') {
+                i = if (ch.indexOfChar(text, '\n', i + 2)) |nl| nl + 1 else text.len;
+                continue;
+            }
+            if (next == '*') {
+                i = if (std.mem.indexOfPos(u8, text, i + 2, "*/")) |end| end + 2 else text.len;
+                continue;
+            }
+        }
+        if (c == '\'' or c == '"') {
+            i += 1;
+            while (i < text.len) {
+                if (text[i] == '\\') {
+                    i += 2;
+                    continue;
+                }
+                const sc = text[i];
+                i += 1;
+                if (sc == c or sc == '\n') break;
+            }
+            continue;
+        }
+        if (c == '`') {
+            in_template = true;
+            i += 1;
+            continue;
+        }
+        if (c == '{') {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            brace_depth -= 1;
+            if (template_top > 0 and brace_depth == template_depths[template_top - 1]) {
+                template_top -= 1;
+                in_template = true;
+            }
+            i += 1;
+            continue;
+        }
         if (ch.isIdentStart(c)) {
             const start = i;
             i += 1;
             while (i < text.len and ch.isIdentChar(text[i])) i += 1;
-            words.put(text[start..i], {}) catch {};
+            const len = i - start;
+            if (len >= filter.min_len and filter.hasFirstByte(c)) {
+                const word = text[start..i];
+                if (candidates.contains(word)) {
+                    used.put(word, {}) catch {};
+                    if (used.count() >= total) return;
+                }
+            }
         } else {
             i += 1;
         }
@@ -965,56 +1044,50 @@ fn processDeclarationsInternal(
         const ImportDeclMap = std.StringHashMap(Declaration);
         var all_imported_items_map = ImportDeclMap.init(alloc);
         try all_imported_items_map.ensureTotalCapacity(@intCast(@max(imports_idx.len * 4, 8)));
+        var import_filter = ImportWordFilter{};
         for (imports_idx) |iidx| {
             const imp = declarations[iidx];
             const items = extractAllImportedItems(imp);
             for (items) |item| {
                 try all_imported_items_map.put(item, imp);
-            }
-        }
-        // Collect references from every declaration emitted below. The scanner
-        // has already selected the reachable non-exported declarations.
-        // Single pass over all declarations instead of 7 separate loops per group.
-        var combined_words = std.StringHashMap(void).init(alloc);
-        try combined_words.ensureTotalCapacity(@intCast(@max(declarations.len * 4, 128)));
-        variable_inferences = try alloc.alloc(?VariableInference, declarations.len);
-        @memset(variable_inferences, null);
-        for (declarations, 0..) |d, declaration_index| {
-            switch (d.kind) {
-                .function_decl => {
-                    extractWords(&combined_words, d.text);
-                },
-                .variable_decl => {
-                    extractWords(&combined_words, d.text);
-                    if (d.type_annotation.len > 0) {
-                        extractWords(&combined_words, d.type_annotation);
-                    } else if (d.value.len > 0) {
-                        extractWords(&combined_words, try processVariableDeclarationCached(alloc, d, false, &variable_inferences[declaration_index]));
-                    }
-                },
-                .interface_decl, .type_decl, .class_decl, .enum_decl, .module_decl, .namespace_decl, .export_decl => {
-                    extractWords(&combined_words, d.text);
-                },
-                .import_decl, .unknown_decl => {},
+                import_filter.add(item);
             }
         }
         var used_import_items = std.StringHashMap(void).init(alloc);
         try used_import_items.ensureTotalCapacity(@intCast(@max(imports_idx.len * 4, 8)));
 
-        if (combined_words.count() > 0) {
-            var map_iter = all_imported_items_map.keyIterator();
-            while (map_iter.next()) |key_ptr| {
-                if (combined_words.contains(key_ptr.*)) {
-                    try used_import_items.put(key_ptr.*, {});
-                }
-            }
-        }
-
-        // Check re-exports
+        // Check re-exports first so any re-exported import is marked used up front.
         var exp_iter = exported_items.keyIterator();
         while (exp_iter.next()) |key_ptr| {
             if (all_imported_items_map.contains(key_ptr.*)) {
                 try used_import_items.put(key_ptr.*, {});
+            }
+        }
+
+        // Collect references from every declaration emitted below, scanning only
+        // for candidate imported names (skipping comments and string literals).
+        variable_inferences = try alloc.alloc(?VariableInference, declarations.len);
+        @memset(variable_inferences, null);
+        if (all_imported_items_map.count() > used_import_items.count()) {
+            for (declarations, 0..) |d, declaration_index| {
+                if (used_import_items.count() >= all_imported_items_map.count()) break;
+                switch (d.kind) {
+                    .function_decl => {
+                        collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.text);
+                    },
+                    .variable_decl => {
+                        collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.text);
+                        if (d.type_annotation.len > 0) {
+                            collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.type_annotation);
+                        } else if (d.value.len > 0) {
+                            collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, try processVariableDeclarationCached(alloc, d, false, &variable_inferences[declaration_index]));
+                        }
+                    },
+                    .interface_decl, .type_decl, .class_decl, .enum_decl, .module_decl, .namespace_decl, .export_decl => {
+                        collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.text);
+                    },
+                    .import_decl, .unknown_decl => {},
+                }
             }
         }
 
