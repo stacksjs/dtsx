@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { renameIdentifiers, splitTopLevelStatements } from '../src/bundle-linker'
+import { linkBundle, renameIdentifiers, splitTopLevelStatements } from '../src/bundle-linker'
 
 describe('splitTopLevelStatements', () => {
   it('keeps multi-line declarations whole and attaches leading comments', () => {
@@ -47,5 +47,59 @@ describe('renameIdentifiers', () => {
       .toBe('declare interface Box {\n  readonly Item: string;\n  run(): Item_1;\n  run<T>(x: T): Item_1;\n}')
     expect(renameIdentifiers('type Pick<T> = T extends string ?\n  Foo : number;', renames))
       .toBe('type Pick<T> = T extends string ?\n  Foo_1 : number;')
+  })
+
+  it('preserves type predicate and assertion parameter names', () => {
+    const renames = new Map([['x', 'x_1'], ['Foo', 'Foo_1']])
+    expect(renameIdentifiers('declare function isFoo(x: unknown): x is Foo;', renames))
+      .toBe('declare function isFoo(x: unknown): x is Foo_1;')
+    expect(renameIdentifiers('declare function assertFoo(x: unknown): asserts x is Foo;', renames))
+      .toBe('declare function assertFoo(x: unknown): asserts x is Foo_1;')
+    expect(renameIdentifiers('declare function assertVal(x: unknown): asserts x;', renames))
+      .toBe('declare function assertVal(x: unknown): asserts x;')
+    expect(renameIdentifiers('declare const check: (x: unknown) => x is Foo;', renames))
+      .toBe('declare const check: (x: unknown) => x is Foo_1;')
+  })
+})
+
+describe('linkBundle', () => {
+  it('preserves type-only external imports and re-exports', () => {
+    const entry = '/proj/src/index.ts'
+    const dts = new Map([
+      [entry, [
+        'import type { ExtType } from \'ext-pkg\';',
+        'export type * from \'ext-star\';',
+        'export type * as ExtNs from \'ext-ns\';',
+        'export type { Foo } from \'ext-named\';',
+        'export declare function use(x: ExtType): void;',
+      ].join('\n')],
+    ])
+    const result = linkBundle(entry, [entry], dts, { cwd: '/proj' })
+    expect(result.content).toContain('import type { ExtType } from \'ext-pkg\';')
+    expect(result.content).toContain('export type { Foo } from \'ext-named\';')
+    expect(result.content).toContain('export type * as ExtNs from \'ext-ns\';')
+    expect(result.content).toContain('export type * from \'ext-star\';')
+  })
+
+  it('preserves namespace default exports, quoted re-exports, and import-equals aliases', () => {
+    const entry = '/proj/src/index.ts'
+    const dep = '/proj/src/dep.ts'
+    const dts = new Map([
+      [dep, [
+        'declare namespace Ns { export interface B { v: number } }',
+        'import A = Ns.B;',
+        'declare const _default: number;',
+        'export { A, _default as default };',
+      ].join('\n')],
+      [entry, [
+        'export * as "my-ns" from \'./dep\';',
+        'export { A as "my-a" } from \'./dep\';',
+      ].join('\n')],
+    ])
+    const result = linkBundle(entry, [entry, dep], dts, { cwd: '/proj' })
+    expect(result.warnings).toEqual([])
+    expect(result.content).toContain('_default as default')
+    expect(result.content).toContain('as "my-ns"')
+    expect(result.content).toContain('as "my-a"')
   })
 })

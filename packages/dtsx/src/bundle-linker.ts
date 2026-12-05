@@ -49,12 +49,13 @@ export interface DeclarationStatement {
 type Binding =
 | { kind: 'local', name: string }
 | { kind: 'namespace', file: string }
-| { kind: 'external', source: string, imported: string }
-| { kind: 'external-namespace', source: string }
+| { kind: 'external', source: string, imported: string, isTypeOnly?: boolean }
+| { kind: 'external-namespace', source: string, isTypeOnly?: boolean }
 
 interface ExportSpecifier {
   local: string
   exported: string
+  isTypeOnly: boolean
 }
 
 interface ModuleInfo {
@@ -63,15 +64,15 @@ interface ModuleInfo {
   /** Local name -> declaration name in this file (always the same name) */
   declared: Set<string>
   /** Local import binding -> what it imports */
-  imports: Map<string, { specifier: string, imported: string }>
+  imports: Map<string, { specifier: string, imported: string, isTypeOnly: boolean }>
   /** Exported name -> local name, for `export <decl>`, `export { a as b }` and `export default X` */
   localExports: Map<string, string>
   /** `export { a as b } from 'x'` */
-  namedReExports: Array<{ specifier: string, imported: string, exported: string }>
+  namedReExports: Array<{ specifier: string, imported: string, exported: string, isTypeOnly: boolean }>
   /** `export * from 'x'` */
-  starReExports: string[]
+  starReExports: Array<{ specifier: string, isTypeOnly: boolean }>
   /** `export * as ns from 'x'` */
-  namespaceReExports: Array<{ specifier: string, exported: string }>
+  namespaceReExports: Array<{ specifier: string, exported: string, isTypeOnly: boolean }>
   /** `declare module 'x'`, `declare global`, `export as namespace` */
   verbatim: DeclarationStatement[]
   augmentations: Array<{ statement: DeclarationStatement, specifier: string, body: string }>
@@ -242,14 +243,26 @@ function isCommentOnly(chunk: string): boolean {
   return true
 }
 
-function parseSpecifierList(list: string): ExportSpecifier[] {
+const EXPORT_SPEC_RE = /^([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")(?:\s+as\s+([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"))?$/
+
+function parseSpecifierList(list: string, outerTypeOnly = false): ExportSpecifier[] {
   const result: ExportSpecifier[] = []
+  const hasBlockComment = list.includes('/*')
   for (const raw of list.split(',')) {
-    const part = raw.replace(/\/\*[\s\S]*?\*\//g, '').trim().replace(/^type\s+/, '')
+    let part = (hasBlockComment ? raw.replace(/\/\*[\s\S]*?\*\//g, '') : raw).trim()
     if (!part) continue
-    const match = part.match(/^([\w$]+)(?:\s+as\s+([\w$]+))?$/)
+    let isTypeOnly = outerTypeOnly
+    if (part.startsWith('type') && part.length > 4 && part.charCodeAt(4) <= 32) {
+      const rest = part.slice(4).trimStart()
+      const startsWithAs = rest.startsWith('as') && rest.length > 2 && rest.charCodeAt(2) <= 32
+      if (!startsWithAs && rest.length > 0) {
+        isTypeOnly = true
+        part = rest
+      }
+    }
+    const match = EXPORT_SPEC_RE.exec(part)
     if (!match) continue
-    result.push({ local: match[1], exported: match[2] ?? match[1] })
+    result.push({ local: match[1], exported: match[2] ?? match[1], isTypeOnly })
   }
   return result
 }
@@ -298,48 +311,83 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
       return true
     })
 
-    const text = statement.text.replace(/;\s*$/, '').trim()
+    let text = statement.text.trim()
+    if (text.endsWith(';')) text = text.slice(0, -1).trimEnd()
 
     if (text.startsWith('import')) {
       const imported = parseImportDetailed(text)
       if (imported && !imported.isImportEquals) {
         const specifier = imported.source
-        if (imported.defaultName) info.imports.set(imported.defaultName, { specifier, imported: 'default' })
-        if (imported.namespaceName) info.imports.set(imported.namespaceName, { specifier, imported: '*' })
-        for (const named of imported.namedItems) info.imports.set(named.name, { specifier, imported: /^['"]/.test(named.originalName) ? decodeStringLiteral(named.originalName)! : named.originalName })
+        if (imported.defaultName) info.imports.set(imported.defaultName, { specifier, imported: 'default', isTypeOnly: imported.isTypeOnly })
+        if (imported.namespaceName) info.imports.set(imported.namespaceName, { specifier, imported: '*', isTypeOnly: imported.isTypeOnly })
+        for (const named of imported.namedItems) {
+          info.imports.set(named.name, {
+            specifier,
+            imported: /^['"]/.test(named.originalName) ? decodeStringLiteral(named.originalName)! : named.originalName,
+            isTypeOnly: imported.isTypeOnly || named.isTypeOnly,
+          })
+        }
         continue
       }
       if (/^import\s+['"]/.test(text)) {
         info.verbatim.push(statement)
         continue
       }
+      // `import A = Ns.B` entity-name alias (not `import x = require(...)`)
+      const importAlias = /^import\s+([\w$]+)\s*=\s*(?!require\s*\()/.exec(text)
+      if (importAlias) {
+        const name = importAlias[1]
+        info.declared.add(name)
+        info.declarations.push({ statement, name, emit: statement.text })
+        continue
+      }
     }
 
-    if (text.startsWith('export')) {
-      let match = text.match(/^export\s+(?:type\s+)?\*\s+as\s+([\w$]+)\s+from\s+(['"])([^'"]+)\2/)
-      if (match) {
-        info.namespaceReExports.push({ specifier: match[3], exported: match[1] })
-        continue
-      }
-      match = text.match(/^export\s+(?:type\s+)?\*\s+from\s+(['"])([^'"]+)\1/)
-      if (match) {
-        info.starReExports.push(match[2])
-        continue
-      }
-      match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}\s+from\s+(['"])([^'"]+)\2/)
-      if (match) {
-        for (const spec of parseSpecifierList(match[1])) info.namedReExports.push({ specifier: match[3], imported: spec.local, exported: spec.exported })
-        continue
-      }
-      match = text.match(/^export\s+(?:type\s+)?\{([\s\S]*)\}$/)
-      if (match) {
-        for (const spec of parseSpecifierList(match[1])) info.localExports.set(spec.exported, spec.local)
-        continue
-      }
-      match = text.match(/^export\s+default\s+([\w$]+)$/)
-      if (match && isIdentStartCode(match[1].charCodeAt(0))) {
-        info.localExports.set('default', match[1])
-        continue
+    if (text.startsWith('export') && text.length > 6 && text.charCodeAt(6) <= 32) {
+      let afterExport = 7
+      while (afterExport < text.length && text.charCodeAt(afterExport) <= 32) afterExport++
+      const nextCh = text.charCodeAt(afterExport)
+      // Fast gate: re-exports, export clauses, `export default <ident>`, and `export import`
+      // only start with `*`, `{`, `t` (`type`), `d` (`default`), or `i` (`import`).
+      if (nextCh === 42 /* * */ || nextCh === 123 /* { */ || nextCh === 116 /* t */ || nextCh === 100 /* d */ || nextCh === 105 /* i */) {
+        if (nextCh === 105 /* i */) {
+          const exportImportAlias = /^export\s+import\s+([\w$]+)\s*=\s*(?!require\s*\()/.exec(text)
+          if (exportImportAlias) {
+            const name = exportImportAlias[1]
+            info.declared.add(name)
+            info.localExports.set(name, name)
+            info.declarations.push({ statement, name, emit: statement.text.replace(/^export\s+/, '') })
+            continue
+          }
+        }
+        let match = text.match(/^export\s+(type\s+)?\*\s+as\s+([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s+from\s+(['"])([^'"]+)\3/)
+        if (match) {
+          info.namespaceReExports.push({ specifier: match[4], exported: match[2], isTypeOnly: Boolean(match[1]) })
+          continue
+        }
+        match = text.match(/^export\s+(type\s+)?\*\s+from\s+(['"])([^'"]+)\2/)
+        if (match) {
+          info.starReExports.push({ specifier: match[3], isTypeOnly: Boolean(match[1]) })
+          continue
+        }
+        match = text.match(/^export\s+(type\s+)?\{([\s\S]*)\}\s+from\s+(['"])([^'"]+)\3/)
+        if (match) {
+          const outerTypeOnly = Boolean(match[1])
+          for (const spec of parseSpecifierList(match[2], outerTypeOnly)) {
+            info.namedReExports.push({ specifier: match[4], imported: spec.local, exported: spec.exported, isTypeOnly: spec.isTypeOnly })
+          }
+          continue
+        }
+        match = text.match(/^export\s+(type\s+)?\{([\s\S]*)\}$/)
+        if (match) {
+          for (const spec of parseSpecifierList(match[2], Boolean(match[1]))) info.localExports.set(spec.exported, spec.local)
+          continue
+        }
+        match = text.match(/^export\s+default\s+([\w$]+)$/)
+        if (match && isIdentStartCode(match[1].charCodeAt(0))) {
+          info.localExports.set('default', match[1])
+          continue
+        }
       }
     }
     const block = ambientBlock(text)
@@ -551,6 +599,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
   let lastSignificant = 10 // '\n'
   let lastNonNewline = 59 // ';'
   let atMemberStart = true
+  let prevWasAsserts = false
   const containers: number[] = []
   while (i < n) {
     if (literalEnds !== undefined) {
@@ -560,6 +609,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
         lastSignificant = 96 // '`'
         lastNonNewline = 96
         atMemberStart = false
+        prevWasAsserts = false
         continue
       }
     }
@@ -589,6 +639,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = false
+      prevWasAsserts = false
       continue
     }
     if (isIdentStartCode(code)) {
@@ -604,6 +655,10 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
         const kc = text.charCodeAt(k)
         const isPropOrParamKey = atMemberStart
           && (kc === 58 /* ':' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 58))
+        const isFollowedByIs = kc === 105 /* i */ && k + 1 < n && text.charCodeAt(k + 1) === 115 /* s */
+          && (k + 2 === n || !isIdentPartCode(text.charCodeAt(k + 2)))
+        const isTypePredicateParam = prevWasAsserts
+          || ((lastSignificant === 58 /* ':' */ || lastSignificant === 62 /* '>' */) && isFollowedByIs)
         let isMethodName = false
         if (atMemberStart && container === 123 /* '{' */) {
           if (kc === 40 /* '(' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 40)) {
@@ -622,11 +677,12 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
             if (depth === 0 && text.charCodeAt(m) === 40 /* '(' */) isMethodName = true
           }
         }
-        if (!isPropOrParamKey && !isMethodName) {
+        if (!isPropOrParamKey && !isMethodName && !isTypePredicateParam) {
           out += text.slice(chunkStart, i) + replacement
           chunkStart = j
         }
       }
+      prevWasAsserts = (lastSignificant === 58 /* ':' */ || lastSignificant === 62 /* '>' */) && word === 'asserts'
       lastSignificant = 97 // 'a'
       lastNonNewline = 97
       atMemberStart = isModifierPos
@@ -638,12 +694,14 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = code === 123 || code === 40
+      prevWasAsserts = false
     }
     else if (code === 125 /* '}' */ || code === 41 /* ')' */ || code === 93 /* ']' */) {
       if (containers.length > 0) containers.pop()
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = code === 125
+      prevWasAsserts = false
     }
     else if (code === 10) {
       lastSignificant = 10
@@ -658,6 +716,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = code === 59 /* ';' */ || code === 44 /* ',' */
+      prevWasAsserts = false
     }
     i++
   }
@@ -756,25 +815,31 @@ export function linkBundle(
   }
 
   // External imports share one binding per (source, imported name).
-  const externalNames = new Map<string, string>()
-  const externalBinding = (source: string, imported: string, preferred: string): string => {
+  // Track whether any usage requires a value import (non-type-only); if all
+  // usages are type-only, preserve `import type` for verbatimModuleSyntax.
+  const externalNames = new Map<string, { local: string, isTypeOnly: boolean }>()
+  const externalBinding = (source: string, imported: string, preferred: string, isTypeOnly = false): string => {
     const key = `${source}\0${imported}`
-    let name = externalNames.get(key)
-    if (!name) {
-      name = allocate(preferred)
-      externalNames.set(key, name)
+    let entry = externalNames.get(key)
+    if (!entry) {
+      const safePreferred = /^[\w$]+$/.test(preferred) ? preferred : '_ext'
+      entry = { local: allocate(safePreferred), isTypeOnly }
+      externalNames.set(key, entry)
     }
-    return name
+    else if (!isTypeOnly) {
+      entry.isTypeOnly = false
+    }
+    return entry.local
   }
 
   // 2. What each module exports, following re-exports.
   const exportCache = new Map<string, Map<string, Binding>>()
-  const externalStars = new Map<string, Set<string>>()
+  const externalStars = new Map<string, Map<string, boolean>>()
   const inProgress = new Set<string>()
   const augmentationExports = new Map<string, Map<string, Binding>>()
   let discoveringAugmentations = true
 
-  const resolveImport = (info: ModuleInfo, specifier: string, imported: string): Binding | null => {
+  const resolveImport = (info: ModuleInfo, specifier: string, imported: string, isTypeOnly = false): Binding | null => {
     const target = resolveFile(specifier, info.file)
     if (target) {
       if (imported === '*') return { kind: 'namespace', file: target }
@@ -786,13 +851,15 @@ export function linkBundle(
       warnings.push(`${relative(options.cwd, info.file)}: '${specifier}' is not part of the bundle`)
       return null
     }
-    return imported === '*' ? { kind: 'external-namespace', source: specifier } : { kind: 'external', source: specifier, imported }
+    return imported === '*'
+      ? { kind: 'external-namespace', source: specifier, isTypeOnly }
+      : { kind: 'external', source: specifier, imported, isTypeOnly }
   }
 
   const resolveLocal = (info: ModuleInfo, name: string): Binding | null => {
     if (info.declared.has(name)) return { kind: 'local', name: bundleNames.get(info.file)!.get(name)! }
     const imported = info.imports.get(name)
-    if (imported) return resolveImport(info, imported.specifier, imported.imported)
+    if (imported) return resolveImport(info, imported.specifier, imported.imported, imported.isTypeOnly)
     warnings.push(`${relative(options.cwd, info.file)}: cannot resolve exported name '${name}'`)
     return null
   }
@@ -804,33 +871,38 @@ export function linkBundle(
     const info = modules.get(file)
     if (!info || inProgress.has(file)) return result
     inProgress.add(file)
-    const stars = new Set<string>()
+    const stars = new Map<string, boolean>()
+    const addExternalStar = (source: string, isTypeOnly: boolean): void => {
+      const prev = stars.get(source)
+      if (prev === undefined) stars.set(source, isTypeOnly)
+      else if (!isTypeOnly) stars.set(source, false)
+    }
 
     for (const [exported, local] of info.localExports) {
       const binding = resolveLocal(info, local)
       if (binding) result.set(exported, binding)
     }
     for (const reExport of info.namedReExports) {
-      const binding = resolveImport(info, reExport.specifier, reExport.imported)
+      const binding = resolveImport(info, reExport.specifier, reExport.imported, reExport.isTypeOnly)
       if (binding) result.set(reExport.exported, binding)
     }
     for (const reExport of info.namespaceReExports) {
-      const binding = resolveImport(info, reExport.specifier, '*')
+      const binding = resolveImport(info, reExport.specifier, '*', reExport.isTypeOnly)
       if (binding) result.set(reExport.exported, binding)
     }
-    for (const specifier of info.starReExports) {
-      const target = resolveFile(specifier, file)
+    for (const star of info.starReExports) {
+      const target = resolveFile(star.specifier, file)
       if (target) {
         for (const [name, binding] of exportsOf(target)) {
           if (name !== 'default' && !result.has(name)) result.set(name, binding)
         }
-        for (const source of externalStars.get(target) ?? []) stars.add(source)
+        for (const [source, typeOnly] of externalStars.get(target) ?? []) addExternalStar(source, star.isTypeOnly || typeOnly)
       }
-      else if (isRelative(specifier)) {
-        warnings.push(`${relative(options.cwd, file)}: '${specifier}' is not part of the bundle`)
+      else if (isRelative(star.specifier)) {
+        warnings.push(`${relative(options.cwd, file)}: '${star.specifier}' is not part of the bundle`)
       }
       else {
-        stars.add(specifier)
+        addExternalStar(star.specifier, star.isTypeOnly)
       }
     }
     for (const [name, binding] of augmentationExports.get(file) ?? []) result.set(name, binding)
@@ -874,20 +946,20 @@ export function linkBundle(
   const bindingName = (binding: Binding, preferred: string): string => {
     switch (binding.kind) {
       case 'local': return binding.name
-      case 'external': return externalBinding(binding.source, binding.imported, binding.imported === 'default' ? preferred : binding.imported)
-      case 'external-namespace': return externalBinding(binding.source, '*', preferred)
+      case 'external': return externalBinding(binding.source, binding.imported, binding.imported === 'default' ? preferred : binding.imported, Boolean(binding.isTypeOnly))
+      case 'external-namespace': return externalBinding(binding.source, '*', preferred, Boolean(binding.isTypeOnly))
       case 'namespace': return namespaceFor(binding.file, preferred)
     }
   }
   function namespaceFor(file: string, preferred: string): string {
     const existing = namespaceNames.get(file)
     if (existing) return existing
-    const name = allocate(preferred)
+    const safePreferred = /^[\w$]+$/.test(preferred) ? preferred : '_ns'
+    const name = allocate(safePreferred)
     namespaceNames.set(file, name)
     const members: string[] = []
     for (const [exported, binding] of exportsOf(file)) {
-      if (exported === 'default') continue
-      const local = bindingName(binding, exported)
+      const local = bindingName(binding, exported === 'default' ? '_default' : exported)
       members.push(local === exported ? exported : `${local} as ${exported}`)
     }
     if (externalStars.get(file)?.size) {
@@ -909,7 +981,7 @@ export function linkBundle(
     }
     for (const [local, imported] of info.imports) {
       if (info.declared.has(local)) continue
-      const binding = resolveImport(info, imported.specifier, imported.imported)
+      const binding = resolveImport(info, imported.specifier, imported.imported, imported.isTypeOnly)
       if (!binding) continue
       const target = bindingName(binding, local)
       if (target !== local) renames.set(local, target)
@@ -964,33 +1036,45 @@ export function linkBundle(
   const externalReExports: string[] = []
   for (const [exported, binding] of entryExports) {
     if (binding.kind === 'external') {
-      externalReExports.push(`export { ${binding.imported === exported ? exported : `${binding.imported} as ${exported}`} } from '${binding.source}';`)
+      const kw = binding.isTypeOnly ? 'export type' : 'export'
+      externalReExports.push(`${kw} { ${binding.imported === exported ? exported : `${binding.imported} as ${exported}`} } from '${binding.source}';`)
       continue
     }
     if (binding.kind === 'external-namespace') {
-      externalReExports.push(`export * as ${exported} from '${binding.source}';`)
+      const kw = binding.isTypeOnly ? 'export type' : 'export'
+      externalReExports.push(`${kw} * as ${exported} from '${binding.source}';`)
       continue
     }
     const local = bindingName(binding, exported === 'default' ? '_default' : exported)
     clause.push(local === exported ? exported : `${local} as ${exported}`)
   }
-  for (const source of externalStars.get(entry) ?? []) externalReExports.push(`export * from '${source}';`)
+  for (const [source, isTypeOnly] of externalStars.get(entry) ?? []) {
+    externalReExports.push(`${isTypeOnly ? 'export type' : 'export'} * from '${source}';`)
+  }
 
   // 6. External imports, grouped per source.
-  const importsBySource = new Map<string, { named: string[], defaults: string[], namespaces: string[] }>()
-  for (const [key, local] of externalNames) {
+  const importsBySource = new Map<string, { named: Array<{ text: string, isTypeOnly: boolean }>, defaults: Array<{ local: string, isTypeOnly: boolean }>, namespaces: Array<{ local: string, isTypeOnly: boolean }> }>()
+  for (const [key, entryInfo] of externalNames) {
     const [source, imported] = key.split('\0')
     const group = importsBySource.get(source) ?? { named: [], defaults: [], namespaces: [] }
     importsBySource.set(source, group)
-    if (imported === '*') group.namespaces.push(local)
-    else if (imported === 'default') group.defaults.push(local)
-    else group.named.push(imported === local ? local : `${imported} as ${local}`)
+    if (imported === '*') group.namespaces.push(entryInfo)
+    else if (imported === 'default') group.defaults.push(entryInfo)
+    else group.named.push({ text: imported === entryInfo.local ? entryInfo.local : `${imported} as ${entryInfo.local}`, isTypeOnly: entryInfo.isTypeOnly })
   }
   const importLines: string[] = []
   for (const [source, group] of [...importsBySource].sort(([a], [b]) => a.localeCompare(b))) {
-    for (const local of group.defaults) importLines.push(`import ${local} from '${source}';`)
-    for (const local of group.namespaces) importLines.push(`import * as ${local} from '${source}';`)
-    if (group.named.length > 0) importLines.push(`import { ${group.named.join(', ')} } from '${source}';`)
+    for (const item of group.defaults) importLines.push(`${item.isTypeOnly ? 'import type' : 'import'} ${item.local} from '${source}';`)
+    for (const item of group.namespaces) importLines.push(`${item.isTypeOnly ? 'import type' : 'import'} * as ${item.local} from '${source}';`)
+    if (group.named.length > 0) {
+      const allTypeOnly = group.named.every(item => item.isTypeOnly)
+      if (allTypeOnly) {
+        importLines.push(`import type { ${group.named.map(item => item.text).join(', ')} } from '${source}';`)
+      }
+      else {
+        importLines.push(`import { ${group.named.map(item => (item.isTypeOnly ? `type ${item.text}` : item.text)).join(', ')} } from '${source}';`)
+      }
+    }
   }
 
   const sections: string[] = []
