@@ -2287,6 +2287,178 @@ pub fn inferFunctionBodyReturnTypeScoped(alloc: std.mem.Allocator, body: []const
     return inferFunctionBodyReturnTypeGeneric(alloc, body, parameters, depth, class_scope, "");
 }
 
+fn isBodyStatementBreakKeyword(content: []const u8, next: usize) bool {
+    if (next >= content.len) return true;
+    const c = content[next];
+    if (c == '}') return true;
+    return switch (c) {
+        'r' => wordAt(content, next, "return"),
+        'c' => wordAt(content, next, "case") or wordAt(content, next, "const") or wordAt(content, next, "continue") or wordAt(content, next, "catch") or wordAt(content, next, "class"),
+        'd' => wordAt(content, next, "default") or wordAt(content, next, "do"),
+        'b' => wordAt(content, next, "break"),
+        'l' => wordAt(content, next, "let"),
+        'v' => wordAt(content, next, "var"),
+        'i' => wordAt(content, next, "if"),
+        'e' => wordAt(content, next, "else"),
+        'f' => wordAt(content, next, "for") or wordAt(content, next, "finally") or wordAt(content, next, "function"),
+        'w' => wordAt(content, next, "while"),
+        's' => wordAt(content, next, "switch"),
+        't' => wordAt(content, next, "try") or wordAt(content, next, "throw"),
+        else => false,
+    };
+}
+
+fn isBodyControlKeyword(word: []const u8) bool {
+    const keywords = [_][]const u8{
+        "if",     "for",      "while",  "switch",   "catch",  "with", "function", "class",
+        "return", "else",     "do",     "try",      "finally", "case", "default",  "typeof",
+        "void",   "delete",   "await",  "yield",    "throw",  "new",  "in",       "instanceof",
+        "of",
+    };
+    for (keywords) |kw| {
+        if (std.mem.eql(u8, word, kw)) return true;
+    }
+    return false;
+}
+
+/// Detect an object-literal shorthand method or accessor (`foo() { ... }`,
+/// `get x() { ... }`, `async run(): Promise<void> { ... }`) starting at `i`
+/// and return the index after its closing `}`, or `null` otherwise.
+fn skipObjectShorthandMethod(content: []const u8, i: usize) ?usize {
+    var prev: isize = @as(isize, @intCast(i)) - 1;
+    while (prev >= 0 and content[@intCast(prev)] <= 32) prev -= 1;
+    if (prev < 0) return null;
+    const pc = content[@intCast(prev)];
+    if (pc == '*') {
+        var before_star = prev - 1;
+        while (before_star >= 0 and content[@intCast(before_star)] <= 32) before_star -= 1;
+        if (before_star < 0) return null;
+        const bs = content[@intCast(before_star)];
+        if (bs != '{' and bs != ',') return null;
+    } else if (pc != '{' and pc != ',') {
+        return null;
+    }
+
+    var cur = i;
+    var end = cur;
+    while (end < content.len and ch.isIdentChar(content[end])) end += 1;
+    if (end == cur) return null;
+    const word = content[cur..end];
+    if (isBodyControlKeyword(word)) return null;
+    cur = end;
+
+    if (std.mem.eql(u8, word, "get") or std.mem.eql(u8, word, "set") or std.mem.eql(u8, word, "async")) {
+        const after_mod = skipReturnTrivia(content, cur);
+        if (after_mod < content.len and content[after_mod] != '(' and content[after_mod] != '<') {
+            cur = after_mod;
+            if (content[cur] == '*') cur = skipReturnTrivia(content, cur + 1);
+            if (cur < content.len and ch.isIdentChar(content[cur])) {
+                while (cur < content.len and ch.isIdentChar(content[cur])) cur += 1;
+            } else if (cur < content.len and content[cur] == '[') {
+                var bdepth: usize = 1;
+                cur += 1;
+                while (cur < content.len and bdepth > 0) {
+                    const bc = content[cur];
+                    if (bc == '"' or bc == '\'' or bc == '`') {
+                        cur = skipQuotedValue(content, cur, bc);
+                        continue;
+                    }
+                    if (bc == '[') bdepth += 1 else if (bc == ']') bdepth -= 1;
+                    cur += 1;
+                }
+            }
+        }
+    }
+
+    cur = skipReturnTrivia(content, cur);
+    if (cur < content.len and content[cur] == '<') {
+        var adepth: usize = 1;
+        cur += 1;
+        while (cur < content.len and adepth > 0) {
+            const ac = content[cur];
+            if (ac == '"' or ac == '\'' or ac == '`') {
+                cur = skipQuotedValue(content, cur, ac);
+                continue;
+            }
+            if (ac == '<') adepth += 1 else if (ac == '>' and content[cur - 1] != '=') adepth -= 1;
+            cur += 1;
+        }
+        cur = skipReturnTrivia(content, cur);
+    }
+
+    if (cur >= content.len or content[cur] != '(') return null;
+    var pdepth: usize = 1;
+    cur += 1;
+    while (cur < content.len and pdepth > 0) {
+        const cc = content[cur];
+        if (cc == '"' or cc == '\'' or cc == '`') {
+            cur = skipQuotedValue(content, cur, cc);
+            continue;
+        }
+        if (cc == '/' and cur + 1 < content.len and content[cur + 1] == '/') {
+            cur = ch.lineCommentEnd(content, cur + 2);
+            continue;
+        }
+        if (cc == '/' and cur + 1 < content.len and content[cur + 1] == '*') {
+            cur = if (ch.indexOf(content, "*/", cur + 2)) |cl| cl + 2 else content.len;
+            continue;
+        }
+        if (cc == '(') pdepth += 1 else if (cc == ')') pdepth -= 1;
+        cur += 1;
+    }
+    if (pdepth != 0) return null;
+
+    var saw_newline = false;
+    var saw_colon = false;
+    while (cur < content.len) {
+        const cc = content[cur];
+        if (cc == '\n' or cc == '\r') {
+            saw_newline = true;
+            cur += 1;
+            continue;
+        }
+        if (cc <= 32) {
+            cur += 1;
+            continue;
+        }
+        if (cc == '/' and cur + 1 < content.len and content[cur + 1] == '/') {
+            cur = ch.lineCommentEnd(content, cur + 2);
+            continue;
+        }
+        if (cc == '/' and cur + 1 < content.len and content[cur + 1] == '*') {
+            cur = if (ch.indexOf(content, "*/", cur + 2)) |cl| cl + 2 else content.len;
+            continue;
+        }
+        break;
+    }
+    if (cur < content.len and content[cur] == ':') {
+        saw_colon = true;
+        cur += 1;
+        var tdepth: usize = 0;
+        while (cur < content.len) {
+            const tc = content[cur];
+            if (tc == '"' or tc == '\'' or tc == '`') {
+                cur = skipQuotedValue(content, cur, tc);
+                continue;
+            }
+            if (tc == '(' or tc == '[' or tc == '<') {
+                tdepth += 1;
+            } else if (tc == ')' or tc == ']' or (tc == '>' and cur > 0 and content[cur - 1] != '=')) {
+                if (tdepth > 0) tdepth -= 1;
+            } else if (tc == '{' and tdepth == 0) {
+                break;
+            } else if (tc == ';' and tdepth == 0) {
+                return null;
+            }
+            cur += 1;
+        }
+    }
+    if (cur >= content.len or content[cur] != '{') return null;
+    if (saw_newline and !saw_colon) return null;
+    if (findMatchingBracket(content, cur, '{', '}')) |close| return close + 1;
+    return null;
+}
+
 pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []const u8, raw_parameters: []const u8, depth: usize, class_scope: ?*ClassScope, generics: []const u8) InferError![]const u8 {
     const content = if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') body[1 .. body.len - 1] else body;
     const parameters = try appendHeaderLocalBindings(alloc, try bodyParameters(alloc, raw_parameters, class_scope), content);
@@ -2297,14 +2469,7 @@ pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []cons
     var i: usize = 0;
     while (i < content.len) {
         if (content[i] == '"' or content[i] == '\'' or content[i] == '`') {
-            const quote = content[i];
-            i += 1;
-            while (i < content.len) : (i += 1) {
-                if (content[i] == quote and !ch.isEscaped(content, i)) {
-                    i += 1;
-                    break;
-                }
-            }
+            i = skipQuotedValue(content, i, content[i]);
             continue;
         }
         if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '/') {
@@ -2314,6 +2479,12 @@ pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []cons
         if (content[i] == '/' and i + 1 < content.len and content[i + 1] == '*') {
             i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
             continue;
+        }
+        if (content[i] == '/') {
+            if (skipBodyRegex(content, 0, i)) |re_end| {
+                i = re_end;
+                continue;
+            }
         }
         // Nested implementations have their own return signature. Their
         // balanced blocks do not contribute to the enclosing callable.
@@ -2334,8 +2505,28 @@ pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []cons
                 }
             }
         }
+        if (ch.isIdentChar(content[i]) and (i == 0 or !ch.isIdentChar(content[i - 1]))) {
+            if (skipObjectShorthandMethod(content, i)) |method_end| {
+                i = method_end;
+                continue;
+            }
+        }
         if (!ch.startsWith(content[i..], "return") or (i > 0 and ch.isIdentChar(content[i - 1])) or (i + 6 < content.len and ch.isIdentChar(content[i + 6]))) {
             i += 1;
+            continue;
+        }
+
+        // Ignore property access (`g.return(42)`) and object keys (`{ return: "x" }`).
+        var prev_non_ws: isize = @as(isize, @intCast(i)) - 1;
+        while (prev_non_ws >= 0 and content[@intCast(prev_non_ws)] <= 32) prev_non_ws -= 1;
+        if (prev_non_ws >= 0 and content[@intCast(prev_non_ws)] == '.') {
+            i += 6;
+            continue;
+        }
+        var next_non_horiz = i + 6;
+        while (next_non_horiz < content.len and (content[next_non_horiz] == ' ' or content[next_non_horiz] == '\t')) next_non_horiz += 1;
+        if (next_non_horiz < content.len and content[next_non_horiz] == ':') {
+            i += 6;
             continue;
         }
 
@@ -2382,7 +2573,7 @@ pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []cons
             } else if (c == ';' and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break else if ((c == '\n' or c == '\r') and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
                 var next = i + 1;
                 while (next < content.len and ch.isWhitespace(content[next])) next += 1;
-                if (ch.startsWith(content[next..], "return") and (next + 6 >= content.len or !ch.isIdentChar(content[next + 6]))) break;
+                if (isBodyStatementBreakKeyword(content, next)) break;
             }
             i += 1;
         }

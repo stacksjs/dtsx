@@ -1049,6 +1049,155 @@ export function inferNarrowTypeInUnion(value: unknown, isConst: boolean = false,
  * This is intentionally used only by the semantic generation path. Isolated
  * declarations remain annotation-first and never scan implementation bodies.
  */
+function isBodyStatementBreakKeyword(body: string, next: number): boolean {
+  if (next >= body.length) return true
+  const c = body.charCodeAt(next)
+  if (c === 125 /* } */) return true
+  if (c === 114 /* r */ && body.startsWith('return', next) && !isWordChar(body.charCodeAt(next + 6))) return true
+  if (c === 99 /* c */) {
+    if (body.startsWith('case', next) && !isWordChar(body.charCodeAt(next + 4))) return true
+    if (body.startsWith('const', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+    if (body.startsWith('continue', next) && !isWordChar(body.charCodeAt(next + 8))) return true
+    if (body.startsWith('catch', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+    if (body.startsWith('class', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+  }
+  else if (c === 100 /* d */) {
+    if (body.startsWith('default', next) && !isWordChar(body.charCodeAt(next + 7))) return true
+    if (body.startsWith('do', next) && !isWordChar(body.charCodeAt(next + 2))) return true
+  }
+  else if (c === 98 /* b */ && body.startsWith('break', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+  else if (c === 108 /* l */ && body.startsWith('let', next) && !isWordChar(body.charCodeAt(next + 3))) return true
+  else if (c === 118 /* v */ && body.startsWith('var', next) && !isWordChar(body.charCodeAt(next + 3))) return true
+  else if (c === 105 /* i */ && body.startsWith('if', next) && !isWordChar(body.charCodeAt(next + 2))) return true
+  else if (c === 101 /* e */ && body.startsWith('else', next) && !isWordChar(body.charCodeAt(next + 4))) return true
+  else if (c === 102 /* f */) {
+    if (body.startsWith('for', next) && !isWordChar(body.charCodeAt(next + 3))) return true
+    if (body.startsWith('finally', next) && !isWordChar(body.charCodeAt(next + 7))) return true
+    if (body.startsWith('function', next) && !isWordChar(body.charCodeAt(next + 8))) return true
+  }
+  else if (c === 119 /* w */ && body.startsWith('while', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+  else if (c === 115 /* s */ && body.startsWith('switch', next) && !isWordChar(body.charCodeAt(next + 6))) return true
+  else if (c === 116 /* t */) {
+    if (body.startsWith('try', next) && !isWordChar(body.charCodeAt(next + 3))) return true
+    if (body.startsWith('throw', next) && !isWordChar(body.charCodeAt(next + 5))) return true
+  }
+  return false
+}
+
+const BODY_CONTROL_KEYWORDS = new Set([
+  'if', 'for', 'while', 'switch', 'catch', 'with', 'function', 'class',
+  'return', 'else', 'do', 'try', 'finally', 'case', 'default', 'typeof',
+  'void', 'delete', 'await', 'yield', 'throw', 'new', 'in', 'instanceof', 'of',
+])
+
+/**
+ * Detect an object-literal shorthand method or accessor (`foo() { ... }`,
+ * `get x() { ... }`, `async run(): Promise<void> { ... }`) starting at `i`
+ * and return the index after its closing `}`, or `-1` otherwise.
+ */
+function skipObjectShorthandMethod(body: string, i: number): number {
+  let prev = i - 1
+  while (prev >= 0 && body.charCodeAt(prev) <= 32) prev--
+  if (prev < 0) return -1
+  const pc = body.charCodeAt(prev)
+  if (pc === 42 /* * */) {
+    let beforeStar = prev - 1
+    while (beforeStar >= 0 && body.charCodeAt(beforeStar) <= 32) beforeStar--
+    if (beforeStar < 0) return -1
+    const bs = body.charCodeAt(beforeStar)
+    if (bs !== 123 /* { */ && bs !== 44 /* , */) return -1
+  }
+  else if (pc !== 123 /* { */ && pc !== 44 /* , */) {
+    return -1
+  }
+
+  let cur = i
+  let end = cur
+  while (end < body.length && isWordChar(body.charCodeAt(end))) end++
+  if (end === cur) return -1
+  const word = body.slice(cur, end)
+  if (BODY_CONTROL_KEYWORDS.has(word)) return -1
+  cur = end
+
+  if (word === 'get' || word === 'set' || word === 'async') {
+    const afterMod = skipCallableTrivia(body, cur)
+    if (afterMod < body.length && body.charCodeAt(afterMod) !== 40 /* ( */ && body.charCodeAt(afterMod) !== 60 /* < */) {
+      cur = afterMod
+      if (body.charCodeAt(cur) === 42 /* * */) cur = skipCallableTrivia(body, cur + 1)
+      if (cur < body.length && isWordChar(body.charCodeAt(cur))) {
+        while (cur < body.length && isWordChar(body.charCodeAt(cur))) cur++
+      }
+      else if (cur < body.length && body.charCodeAt(cur) === 91 /* [ */) {
+        let bdepth = 1
+        cur++
+        while (cur < body.length && bdepth > 0) {
+          const bc = body.charCodeAt(cur)
+          if (bc === 34 || bc === 39 || bc === 96) { cur = skipQuotedValue(body, cur, bc); continue }
+          if (bc === 91) bdepth++
+          else if (bc === 93) bdepth--
+          cur++
+        }
+      }
+    }
+  }
+
+  cur = skipCallableTrivia(body, cur)
+  if (cur < body.length && body.charCodeAt(cur) === 60 /* < */) {
+    let adepth = 1
+    cur++
+    while (cur < body.length && adepth > 0) {
+      const ac = body.charCodeAt(cur)
+      if (ac === 34 || ac === 39 || ac === 96) { cur = skipQuotedValue(body, cur, ac); continue }
+      if (ac === 60) adepth++
+      else if (ac === 62 && body.charCodeAt(cur - 1) !== 61) adepth--
+      cur++
+    }
+    cur = skipCallableTrivia(body, cur)
+  }
+
+  if (cur >= body.length || body.charCodeAt(cur) !== 40 /* ( */) return -1
+  let pdepth = 1
+  cur++
+  while (cur < body.length && pdepth > 0) {
+    const cc = body.charCodeAt(cur)
+    if (cc === 34 || cc === 39 || cc === 96) { cur = skipQuotedValue(body, cur, cc); continue }
+    if (cc === 47 && body.charCodeAt(cur + 1) === 47) { while (cur < body.length && body.charCodeAt(cur) !== 10) cur++; continue }
+    if (cc === 47 && body.charCodeAt(cur + 1) === 42) { const cl = body.indexOf('*/', cur + 2); cur = cl === -1 ? body.length : cl + 2; continue }
+    if (cc === 40) pdepth++
+    else if (cc === 41) pdepth--
+    cur++
+  }
+  if (pdepth !== 0) return -1
+
+  let sawNewline = false
+  let sawColon = false
+  while (cur < body.length) {
+    const cc = body.charCodeAt(cur)
+    if (cc === 10 || cc === 13) { sawNewline = true; cur++; continue }
+    if (cc <= 32) { cur++; continue }
+    if (cc === 47 && body.charCodeAt(cur + 1) === 47) { while (cur < body.length && body.charCodeAt(cur) !== 10) cur++; continue }
+    if (cc === 47 && body.charCodeAt(cur + 1) === 42) { const cl = body.indexOf('*/', cur + 2); cur = cl === -1 ? body.length : cl + 2; continue }
+    break
+  }
+  if (cur < body.length && body.charCodeAt(cur) === 58 /* : */) {
+    sawColon = true
+    cur++
+    let tdepth = 0
+    while (cur < body.length) {
+      const tc = body.charCodeAt(cur)
+      if (tc === 34 || tc === 39 || tc === 96) { cur = skipQuotedValue(body, cur, tc); continue }
+      if (tc === 40 || tc === 91 || tc === 60) tdepth++
+      else if (tc === 41 || tc === 93 || (tc === 62 && body.charCodeAt(cur - 1) !== 61)) { if (tdepth > 0) tdepth-- }
+      else if (tc === 123 /* { */ && tdepth === 0) break
+      else if (tc === 59 /* ; */ && tdepth === 0) return -1
+      cur++
+    }
+  }
+  if (cur >= body.length || body.charCodeAt(cur) !== 123 /* { */) return -1
+  if (sawNewline && !sawColon) return -1
+  return skipBalancedCodeBlock(body, cur)
+}
+
 export function inferFunctionBodyReturnType(body: string, isAsync: boolean = false, parameters: string = '', classExpression?: (value: string) => string | undefined, assertedType?: (type: string, position: number) => string): string {
   const parameterTypes = collectParameterTypes(parameters, classExpression)
   collectHeaderLocalBindings(body, parameterTypes)
@@ -1073,6 +1222,13 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
       i = close === -1 ? body.length : close + 2
       continue
     }
+    if (char === 47) {
+      const reEnd = skipBodyRegex(body, 0, i)
+      if (reEnd !== -1) {
+        i = reEnd
+        continue
+      }
+    }
 
     // Return statements in nested function/class bodies do not contribute to
     // the outer signature. Skip their balanced implementation blocks.
@@ -1092,10 +1248,30 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
         continue
       }
     }
+    if (isWordChar(char) && (i === 0 || !isWordChar(body.charCodeAt(i - 1)))) {
+      const methodEnd = skipObjectShorthandMethod(body, i)
+      if (methodEnd !== -1) {
+        i = methodEnd
+        continue
+      }
+    }
 
     if (body.startsWith('return', i)
       && (i === 0 || !isWordChar(body.charCodeAt(i - 1)))
       && !isWordChar(body.charCodeAt(i + 6))) {
+      // Ignore property access (`g.return(42)`) and object keys (`{ return: "x" }`).
+      let prevNonWs = i - 1
+      while (prevNonWs >= 0 && body.charCodeAt(prevNonWs) <= 32) prevNonWs--
+      if (prevNonWs >= 0 && body.charCodeAt(prevNonWs) === 46 /* . */) {
+        i += 6
+        continue
+      }
+      let nextNonHoriz = i + 6
+      while (nextNonHoriz < body.length && (body.charCodeAt(nextNonHoriz) === 32 || body.charCodeAt(nextNonHoriz) === 9)) nextNonHoriz++
+      if (nextNonHoriz < body.length && body.charCodeAt(nextNonHoriz) === 58 /* : */) {
+        i += 6
+        continue
+      }
       i += 6
       let sawLineBreak = false
       while (i < body.length && body.charCodeAt(i) <= 32) {
@@ -1152,7 +1328,7 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
         else if ((expressionChar === 10 || expressionChar === 13) && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
           let next = i + 1
           while (next < body.length && body.charCodeAt(next) <= 32) next++
-          if (body.startsWith('return', next) && !isWordChar(body.charCodeAt(next + 6))) break
+          if (isBodyStatementBreakKeyword(body, next)) break
         }
         i++
       }

@@ -1682,6 +1682,63 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return out.trim()
   }
 
+  /**
+   * Look ahead from a `<` inside a parameter default value to check whether it
+   * opens a generic type argument list (`new Map<string, number>()`) rather
+   * than a comparison/shift operator (`a < b`). Returns the index of the
+   * matching `>` when followed by `(` or `` ` ``, or `-1` otherwise.
+   */
+  function findDefaultGenericClose(text: string, start: number): number {
+    let prev = start - 1
+    while (prev >= 0 && text.charCodeAt(prev) <= 32) prev--
+    if (prev < 0) return -1
+    const pc = text.charCodeAt(prev)
+    if (!isIdentChar(pc) && pc !== CH_RBRACKET && pc !== CH_RPAREN) return -1
+    let angle = 1
+    let paren = 0
+    let bracket = 0
+    let brace = 0
+    for (let j = start + 1; j < text.length; j++) {
+      const c = text.charCodeAt(j)
+      if (c === CH_SQUOTE || c === CH_DQUOTE || c === CH_BACKTICK) {
+        j = findQuotedValueEnd(text, j, c) - 1
+        continue
+      }
+      if (c === CH_LPAREN) paren++
+      else if (c === CH_RPAREN) {
+        if (paren === 0) return -1
+        paren--
+      }
+      else if (c === CH_LBRACKET) bracket++
+      else if (c === CH_RBRACKET) {
+        if (bracket === 0) return -1
+        bracket--
+      }
+      else if (c === CH_LBRACE) brace++
+      else if (c === CH_RBRACE) {
+        if (brace === 0) return -1
+        brace--
+      }
+      else if (paren === 0 && bracket === 0 && brace === 0) {
+        if (c === CH_SEMI) return -1
+        if (c === CH_EQUAL && text.charCodeAt(j + 1) !== CH_RANGLE) return -1
+        if (c === CH_LANGLE) angle++
+        else if (c === CH_RANGLE && text.charCodeAt(j - 1) !== CH_EQUAL) {
+          angle--
+          if (angle === 0) {
+            let after = j + 1
+            while (after < text.length && text.charCodeAt(after) <= 32) after++
+            if (after < text.length && (text.charCodeAt(after) === CH_LPAREN || text.charCodeAt(after) === CH_BACKTICK)) {
+              return j
+            }
+            return -1
+          }
+        }
+      }
+    }
+    return -1
+  }
+
   function buildDtsParams(rawParams: string): string {
     // Strip outer parens
     const inner = rawParams.slice(1, -1).trim()
@@ -1729,6 +1786,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const params: string[] = []
     let paramStart = 0
     let depth = 0
+    let angleDepth = 0
+    let inDefault = false
     let inStr = false
     let strCh = 0
 
@@ -1769,15 +1828,32 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         strCh = ch
         continue
       }
-      if (ch === CH_LPAREN || ch === CH_LBRACE || ch === CH_LBRACKET || ch === CH_LANGLE) {
+      if (ch === CH_LPAREN || ch === CH_LBRACE || ch === CH_LBRACKET) {
         depth++
       }
-      else if (ch === CH_RPAREN || ch === CH_RBRACE || ch === CH_RBRACKET || (ch === CH_RANGLE && !(i > 0 && inner.charCodeAt(i - 1) === CH_EQUAL))) {
-        depth--
+      else if (ch === CH_RPAREN || ch === CH_RBRACE || ch === CH_RBRACKET) {
+        if (depth > 0) depth--
       }
-      else if (ch === CH_COMMA && depth === 0) {
+      else if (ch === CH_LANGLE) {
+        if (!inDefault) {
+          angleDepth++
+        }
+        else if (depth === 0) {
+          const close = findDefaultGenericClose(inner, i)
+          if (close !== -1) i = close
+        }
+      }
+      else if (ch === CH_RANGLE && !(i > 0 && inner.charCodeAt(i - 1) === CH_EQUAL)) {
+        if (!inDefault && angleDepth > 0) angleDepth--
+      }
+      else if (ch === CH_EQUAL && depth === 0 && angleDepth === 0 && !inDefault
+        && inner.charCodeAt(i + 1) !== CH_RANGLE && inner.charCodeAt(i + 1) !== CH_EQUAL) {
+        inDefault = true
+      }
+      else if (ch === CH_COMMA && depth === 0 && angleDepth === 0) {
         params.push(stripParamComments(inner.slice(paramStart, i).trim()))
         paramStart = i + 1
+        inDefault = false
       }
     }
 
@@ -3662,6 +3738,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const params: string[] = []
     let start = 0
     let depth = 0
+    let angleDepth = 0
+    let inDefault = false
     let inStr = false
     let strCh = 0
     const rawParamTexts: string[] = []
@@ -3694,16 +3772,33 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
       }
       if (ch === CH_SQUOTE || ch === CH_DQUOTE || ch === CH_BACKTICK) { inStr = true; strCh = ch; continue }
-      if (ch === CH_LPAREN || ch === CH_LBRACE || ch === CH_LBRACKET || ch === CH_LANGLE) {
+      if (ch === CH_LPAREN || ch === CH_LBRACE || ch === CH_LBRACKET) {
         depth++
       }
-      else if (ch === CH_RPAREN || ch === CH_RBRACE || ch === CH_RBRACKET || (ch === CH_RANGLE && !(i > 0 && inner.charCodeAt(i - 1) === CH_EQUAL))) {
-        depth--
+      else if (ch === CH_RPAREN || ch === CH_RBRACE || ch === CH_RBRACKET) {
+        if (depth > 0) depth--
       }
-      else if (ch === CH_COMMA && depth === 0) {
+      else if (ch === CH_LANGLE) {
+        if (!inDefault) {
+          angleDepth++
+        }
+        else if (depth === 0) {
+          const close = findDefaultGenericClose(inner, i)
+          if (close !== -1) i = close
+        }
+      }
+      else if (ch === CH_RANGLE && !(i > 0 && inner.charCodeAt(i - 1) === CH_EQUAL)) {
+        if (!inDefault && angleDepth > 0) angleDepth--
+      }
+      else if (ch === CH_EQUAL && depth === 0 && angleDepth === 0 && !inDefault
+        && inner.charCodeAt(i + 1) !== CH_RANGLE && inner.charCodeAt(i + 1) !== CH_EQUAL) {
+        inDefault = true
+      }
+      else if (ch === CH_COMMA && depth === 0 && angleDepth === 0) {
         rawParamTexts.push(inner.slice(start, i))
         params.push(stripParamComments(inner.slice(start, i).trim()))
         start = i + 1
+        inDefault = false
       }
     }
 

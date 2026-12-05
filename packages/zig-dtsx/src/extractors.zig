@@ -948,6 +948,63 @@ pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Look ahead from `<` inside a parameter default value to distinguish a
+/// generic type argument list (`new Map<string, number>()`) from a comparison
+/// or shift operator (`a < b`). Returns the matching `>` index when followed
+/// by `(` or `` ` ``, or `null` otherwise.
+fn findDefaultGenericClose(text: []const u8, start: usize) ?usize {
+    var prev: isize = @as(isize, @intCast(start)) - 1;
+    while (prev >= 0 and text[@intCast(prev)] <= 32) prev -= 1;
+    if (prev < 0) return null;
+    const pc = text[@intCast(prev)];
+    if (!ch.isIdentChar(pc) and pc != ch.CH_RBRACKET and pc != ch.CH_RPAREN) return null;
+    var angle: usize = 1;
+    var paren: usize = 0;
+    var bracket: usize = 0;
+    var brace: usize = 0;
+    var j: usize = start + 1;
+    while (j < text.len) : (j += 1) {
+        const c = text[j];
+        if (c == '\'' or c == '"' or c == '`') {
+            j = quotedValueEnd(text, j, c) - 1;
+            continue;
+        }
+        if (c == ch.CH_LPAREN) {
+            paren += 1;
+        } else if (c == ch.CH_RPAREN) {
+            if (paren == 0) return null;
+            paren -= 1;
+        } else if (c == ch.CH_LBRACKET) {
+            bracket += 1;
+        } else if (c == ch.CH_RBRACKET) {
+            if (bracket == 0) return null;
+            bracket -= 1;
+        } else if (c == ch.CH_LBRACE) {
+            brace += 1;
+        } else if (c == ch.CH_RBRACE) {
+            if (brace == 0) return null;
+            brace -= 1;
+        } else if (paren == 0 and bracket == 0 and brace == 0) {
+            if (c == ch.CH_SEMI) return null;
+            if (c == ch.CH_EQUAL and (j + 1 >= text.len or text[j + 1] != ch.CH_RANGLE)) return null;
+            if (c == ch.CH_LANGLE) {
+                angle += 1;
+            } else if (c == ch.CH_RANGLE and (j == 0 or text[j - 1] != ch.CH_EQUAL)) {
+                angle -= 1;
+                if (angle == 0) {
+                    var after = j + 1;
+                    while (after < text.len and text[after] <= 32) after += 1;
+                    if (after < text.len and (text[after] == ch.CH_LPAREN or text[after] == ch.CH_BACKTICK)) {
+                        return j;
+                    }
+                    return null;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 /// Build DTS-safe parameter text from raw parameter text
 /// A parameter's text without its comments. The splitters keep a JSDoc block
 /// that precedes a parameter as part of it, and everything downstream reads the
@@ -1131,6 +1188,8 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     defer if (heap_params) |*hp| hp.deinit();
     var param_start: usize = 0;
     var depth: isize = 0;
+    var angle_depth: isize = 0;
+    var in_default = false;
     var in_str = false;
     var str_ch: u8 = 0;
     var skip_next = false;
@@ -1183,12 +1242,25 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
             str_ch = c;
             continue;
         }
-        if (c == ch.CH_LPAREN or c == ch.CH_LBRACE or c == ch.CH_LBRACKET or c == ch.CH_LANGLE) {
+        if (c == ch.CH_LPAREN or c == ch.CH_LBRACE or c == ch.CH_LBRACKET) {
             depth += 1;
-        } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACE or c == ch.CH_RBRACKET or (c == ch.CH_RANGLE and !(i > 0 and inner[i - 1] == ch.CH_EQUAL))) {
-            // The `>` of an arrow (`=>`) closes nothing.
-            depth -= 1;
-        } else if (c == ch.CH_COMMA and depth == 0) {
+        } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACE or c == ch.CH_RBRACKET) {
+            if (depth > 0) depth -= 1;
+        } else if (c == ch.CH_LANGLE) {
+            if (!in_default) {
+                angle_depth += 1;
+            } else if (depth == 0) {
+                if (findDefaultGenericClose(inner, i)) |close| {
+                    skip_until = close + 1;
+                }
+            }
+        } else if (c == ch.CH_RANGLE and !(i > 0 and inner[i - 1] == ch.CH_EQUAL)) {
+            if (!in_default and angle_depth > 0) angle_depth -= 1;
+        } else if (c == ch.CH_EQUAL and depth == 0 and angle_depth == 0 and !in_default and
+            (i + 1 >= inner.len or (inner[i + 1] != ch.CH_RANGLE and inner[i + 1] != ch.CH_EQUAL)))
+        {
+            in_default = true;
+        } else if (c == ch.CH_COMMA and depth == 0 and angle_depth == 0) {
             const item = stripParamComments(s, std.mem.trim(u8, inner[param_start..i], " \t\r\n"));
             if (heap_params) |*hp| {
                 hp.append(item) catch |err| {
@@ -1209,6 +1281,7 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
                 heap_params = hp;
             }
             param_start = i + 1;
+            in_default = false;
         }
     }
     const last_item = stripParamComments(s, std.mem.trim(u8, inner[param_start..], " \t\r\n"));
@@ -3335,12 +3408,16 @@ fn extractParamProperties(s: *Scanner, raw_params: []const u8, members: *std.arr
     defer raw_param_texts.deinit();
     var start: usize = 0;
     var depth: isize = 0;
+    var angle_depth: isize = 0;
+    var in_default = false;
     var in_str = false;
     var str_ch_val: u8 = 0;
     var skip_next3 = false;
     var in_block_comment = false;
     var skip_to_eol = false;
+    var skip_until3: usize = 0;
     for (inner, 0..) |c, i| {
+        if (i < skip_until3) continue;
         if (skip_next3) {
             skip_next3 = false;
             continue;
@@ -3378,15 +3455,29 @@ fn extractParamProperties(s: *Scanner, raw_params: []const u8, members: *std.arr
             str_ch_val = c;
             continue;
         }
-        if (c == ch.CH_LPAREN or c == ch.CH_LBRACE or c == ch.CH_LBRACKET or c == ch.CH_LANGLE) {
+        if (c == ch.CH_LPAREN or c == ch.CH_LBRACE or c == ch.CH_LBRACKET) {
             depth += 1;
-        } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACE or c == ch.CH_RBRACKET or (c == ch.CH_RANGLE and !(i > 0 and inner[i - 1] == ch.CH_EQUAL))) {
-            // The `>` of an arrow (`=>`) closes nothing.
-            depth -= 1;
-        } else if (c == ch.CH_COMMA and depth == 0) {
+        } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACE or c == ch.CH_RBRACKET) {
+            if (depth > 0) depth -= 1;
+        } else if (c == ch.CH_LANGLE) {
+            if (!in_default) {
+                angle_depth += 1;
+            } else if (depth == 0) {
+                if (findDefaultGenericClose(inner, i)) |close| {
+                    skip_until3 = close + 1;
+                }
+            }
+        } else if (c == ch.CH_RANGLE and !(i > 0 and inner[i - 1] == ch.CH_EQUAL)) {
+            if (!in_default and angle_depth > 0) angle_depth -= 1;
+        } else if (c == ch.CH_EQUAL and depth == 0 and angle_depth == 0 and !in_default and
+            (i + 1 >= inner.len or (inner[i + 1] != ch.CH_RANGLE and inner[i + 1] != ch.CH_EQUAL)))
+        {
+            in_default = true;
+        } else if (c == ch.CH_COMMA and depth == 0 and angle_depth == 0) {
             try raw_param_texts.append(inner[start..i]);
             try params.append(stripParamComments(s, std.mem.trim(u8, inner[start..i], " \t\r\n")));
             start = i + 1;
+            in_default = false;
         }
     }
     try raw_param_texts.append(inner[start..]);
