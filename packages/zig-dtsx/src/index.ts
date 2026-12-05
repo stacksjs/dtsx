@@ -230,22 +230,24 @@ export interface SourceEmissionContext {
  */
 export function processSourceWithContext(sourceCode: string, context: SourceEmissionContext, keepComments: boolean = true, isolatedDeclarations: boolean = false): string {
   if (!contextLib) throw new Error('Native contextual emission is unavailable in the selected zig-dtsx library; build a library with context ABI v1')
-  const encodedSource = encoder.encode(sourceCode)
-  const sourceBytes = encodedSource.length ? encodedSource : new Uint8Array(1)
+  const maxBytes = sourceCode.length * 3
+  if (maxBytes > inputBuf.length) {
+    inputBuf = new Uint8Array(maxBytes)
+    inputPtr = ptr(inputBuf)
+  }
+  const { written } = encoder.encodeInto(sourceCode, inputBuf)
   const serializedContext = JSON.stringify(context)
   if (typeof serializedContext !== 'string') throw new Error('Invalid native emission context')
   const contextBytes = encoder.encode(serializedContext)
-  const length = new BigUint64Array(1)
-  const status = new Uint32Array(1)
   const result = contextLib.symbols.process_source_with_context_v1(
-    ptr(sourceBytes), encodedSource.length, keepComments, isolatedDeclarations,
-    ptr(contextBytes), contextBytes.length, ptr(length), ptr(status),
+    inputPtr, written, keepComments, isolatedDeclarations,
+    ptr(contextBytes), contextBytes.length, checkedLenPtr, checkedStatusPtr,
   )
-  if (status[0] !== 0) {
-    if (result) free_result(result, Number(length[0]))
-    throw emissionError(status[0], true)
+  if (checkedStatus[0] !== 0) {
+    if (result) free_result(result, Number(checkedLength[0]))
+    throw emissionError(checkedStatus[0], true)
   }
-  return readResult(result, Number(length[0]))
+  return readResult(result, Number(checkedLength[0]))
 }
 
 export function processSource(sourceCode: string, keepComments: boolean = true, isolatedDeclarations: boolean = false): string {
@@ -337,29 +339,28 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
     throw new Error('Checked native batch emission is unavailable in the selected zig-dtsx library; build a library with checked batch ABI v1')
   }
 
-  // Encode all sources into separate buffers and collect pointers
-  const encodedBuffers: Uint8Array[] = new Array(count)
-  const encodedLens: number[] = new Array(count)
+  // Pack all UTF-8 sources contiguously into one buffer instead of N 3x buffers.
+  let totalMaxBytes = 1
   for (let i = 0; i < count; i++) {
     const src = sources[i]
-    if (!src || src.length === 0) {
-      encodedBuffers[i] = new Uint8Array(1)
-      encodedLens[i] = 0
-    }
-    else {
-      const buf = new Uint8Array(src.length * 3)
-      const { written } = encoder.encodeInto(src, buf)
-      encodedBuffers[i] = buf
-      encodedLens[i] = written
-    }
+    if (src && src.length > 0) totalMaxBytes += src.length * 3
   }
-
-  // Build pointer array (array of pointers to input buffers)
+  const packedBuf = new Uint8Array(totalMaxBytes)
+  const basePtr = BigInt(ptr(packedBuf))
   const inputPtrsArray = new BigUint64Array(count)
   const inputLensArray = new BigUint64Array(count)
+  let offset = 0
   for (let i = 0; i < count; i++) {
-    inputPtrsArray[i] = BigInt(ptr(encodedBuffers[i]))
-    inputLensArray[i] = BigInt(encodedLens[i])
+    const src = sources[i]
+    inputPtrsArray[i] = basePtr + BigInt(offset)
+    if (!src || src.length === 0) {
+      inputLensArray[i] = 0n
+    }
+    else {
+      const { written } = encoder.encodeInto(src, packedBuf.subarray(offset))
+      inputLensArray[i] = BigInt(written)
+      offset += written
+    }
   }
 
   // Allocate output arrays

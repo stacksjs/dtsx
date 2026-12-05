@@ -96,22 +96,123 @@ pub fn functionReturn(allocator: std.mem.Allocator, text: []const u8) ![]const u
     return "";
 }
 
+const NO_INDEX: usize = std.math.maxInt(usize);
+
+fn matchOperator(source: []const u8, start: usize, default_piece: []const u8) []const u8 {
+    const rest = source[start..];
+    if (rest.len == 0) return default_piece;
+    return switch (rest[0]) {
+        '=' => if (rest.len >= 3 and rest[1] == '=' and rest[2] == '=')
+            "==="
+        else if (rest.len >= 2 and rest[1] == '=')
+            "=="
+        else if (rest.len >= 2 and rest[1] == '>')
+            "=>"
+        else
+            "=",
+        '!' => if (rest.len >= 3 and rest[1] == '=' and rest[2] == '=')
+            "!=="
+        else if (rest.len >= 2 and rest[1] == '=')
+            "!="
+        else
+            default_piece,
+        '>' => if (rest.len >= 4 and rest[1] == '>' and rest[2] == '>' and rest[3] == '=')
+            ">>>="
+        else if (rest.len >= 3 and rest[1] == '>' and rest[2] == '>')
+            ">>>"
+        else if (rest.len >= 3 and rest[1] == '>' and rest[2] == '=')
+            ">>="
+        else if (rest.len >= 2 and rest[1] == '>')
+            ">>"
+        else if (rest.len >= 2 and rest[1] == '=')
+            ">="
+        else
+            default_piece,
+        '<' => if (rest.len >= 3 and rest[1] == '<' and rest[2] == '=')
+            "<<="
+        else if (rest.len >= 2 and rest[1] == '<')
+            "<<"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "<="
+        else
+            default_piece,
+        '*' => if (rest.len >= 3 and rest[1] == '*' and rest[2] == '=')
+            "**="
+        else if (rest.len >= 2 and rest[1] == '*')
+            "**"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "*="
+        else
+            default_piece,
+        '&' => if (rest.len >= 3 and rest[1] == '&' and rest[2] == '=')
+            "&&="
+        else if (rest.len >= 2 and rest[1] == '&')
+            "&&"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "&="
+        else
+            default_piece,
+        '|' => if (rest.len >= 3 and rest[1] == '|' and rest[2] == '=')
+            "||="
+        else if (rest.len >= 2 and rest[1] == '|')
+            "||"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "|="
+        else
+            default_piece,
+        '?' => if (rest.len >= 3 and rest[1] == '?' and rest[2] == '=')
+            "??="
+        else if (rest.len >= 2 and rest[1] == '?')
+            "??"
+        else
+            default_piece,
+        '+' => if (rest.len >= 2 and rest[1] == '+')
+            "++"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "+="
+        else
+            default_piece,
+        '-' => if (rest.len >= 2 and rest[1] == '-')
+            "--"
+        else if (rest.len >= 2 and rest[1] == '=')
+            "-="
+        else
+            default_piece,
+        '/' => if (rest.len >= 2 and rest[1] == '=') "/=" else default_piece,
+        '%' => if (rest.len >= 2 and rest[1] == '=') "%=" else default_piece,
+        '^' => if (rest.len >= 2 and rest[1] == '=') "^=" else default_piece,
+        else => default_piece,
+    };
+}
+
 const Context = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
     items: []const syntax.SyntaxToken,
     bindings: std.StringHashMap(Binding),
-    pairs: std.AutoHashMap(usize, usize),
-    parents: std.AutoHashMap(usize, usize),
+    pairs: []usize = &.{},
+    parents: []usize = &.{},
     object_literals: std.AutoHashMap(usize, void),
     class_bodies: std.AutoHashMap(usize, void),
     class_member_syntax: std.AutoHashMap(usize, void),
     instance_initializers: std.AutoHashMap(usize, usize),
-    operators: std.AutoHashMap(usize, []const u8),
+    operators: [][]const u8 = &.{},
     local_calls: std.StringHashMap(LocalCall),
     functions: std.StringHashMap(void),
     inferred_calls: std.AutoHashMap(*Declaration, []const u8),
     cursor: usize = 0,
+
+    inline fn pairOf(self: *const Context, index: usize) ?usize {
+        if (index >= self.pairs.len) return null;
+        const p = self.pairs[index];
+        return if (p == NO_INDEX) null else p;
+    }
+
+    inline fn parentOf(self: *const Context, index: usize) ?usize {
+        if (index >= self.parents.len) return null;
+        const p = self.parents[index];
+        return if (p == NO_INDEX) null else p;
+    }
 
     fn token(self: *const Context, index: usize) []const u8 {
         return if (index < self.items.len) self.source[self.items[index].start..self.items[index].end] else "";
@@ -129,8 +230,8 @@ const Context = struct {
         return .{ .type = if (std.mem.eql(u8, inferred, "unknown")) null else inferred };
     }
 
-    fn operator(self: *const Context, index: usize) []const u8 {
-        return self.operators.get(index) orelse "";
+    inline fn operator(self: *const Context, index: usize) []const u8 {
+        return if (index < self.operators.len) self.operators[index] else "";
     }
 
     fn write(self: *Context, index: usize) ?Write {
@@ -164,7 +265,7 @@ const Context = struct {
             if (std.mem.eql(u8, piece, "{") and angles == 0) return header;
             if (std.mem.eql(u8, piece, "class")) {
                 if (try self.findClassBody(header)) |nested| {
-                    header = (self.pairs.get(nested) orelse nested) + 1;
+                    header = (self.pairOf(nested) orelse nested) + 1;
                     continue;
                 }
             }
@@ -176,7 +277,7 @@ const Context = struct {
             }
             if (std.mem.eql(u8, piece, "<")) angles += 1 else if (std.mem.eql(u8, piece, ">") and !std.mem.eql(u8, self.operator(header -| 1), "=>") and angles > 0) angles -= 1;
             if (std.mem.eql(u8, piece, ";")) break;
-            header = (self.pairs.get(header) orelse header) + 1;
+            header = (self.pairOf(header) orelse header) + 1;
         }
         return null;
     }
@@ -195,7 +296,7 @@ const Context = struct {
         if (std.mem.eql(u8, self.token(key), "*")) key += 1;
         if (is_class and std.mem.eql(u8, self.token(key), "#")) key += 1;
         if (std.mem.eql(u8, self.token(key), "[")) {
-            const close = self.pairs.get(key) orelse return null;
+            const close = self.pairOf(key) orelse return null;
             return .{ .next = close + 1, .is_static = is_static };
         }
         if (key < self.items.len and (self.items[key].kind == .word or self.items[key].kind == .quoted)) return .{
@@ -217,7 +318,7 @@ const Context = struct {
             key += 1;
             while (key < limit and depth > 0) {
                 if (std.mem.eql(u8, self.token(key), "<")) depth += 1 else if (std.mem.eql(u8, self.token(key), ">") and !std.mem.eql(u8, self.operator(key -| 1), "=>")) depth -= 1;
-                key = (self.pairs.get(key) orelse key) + 1;
+                key = (self.pairOf(key) orelse key) + 1;
             }
             if (depth != 0) return null;
         }
@@ -233,7 +334,7 @@ const Context = struct {
         var depth: usize = 0;
         var opening: ?usize = null;
         var index = start;
-        while (index < end) : (index = (self.pairs.get(index) orelse index) + 1) {
+        while (index < end) : (index = (self.pairOf(index) orelse index) + 1) {
             if (std.mem.eql(u8, self.token(index), "<") and (depth > 0 or (index > start and
                 (self.items[index - 1].kind == .word or oneOf(self.token(index - 1), &.{ ")", "]" })))))
             {
@@ -254,11 +355,11 @@ const Context = struct {
     }
 
     fn classRangeEnd(self: *const Context, start: usize, container: usize, stop_at_equals: bool) syntax.SyntaxError!usize {
-        const close = self.pairs.get(container) orelse self.items.len;
+        const close = self.pairOf(container) orelse self.items.len;
         var index = start;
         while (index < close) {
             if (std.mem.eql(u8, self.token(index), ";") or (stop_at_equals and std.mem.eql(u8, self.operator(index), "="))) return index;
-            if (index > start and self.parents.get(index) == container and
+            if (index > start and self.parentOf(index) == container and
                 std.mem.indexOfAny(u8, self.source[self.items[index - 1].end..self.items[index].start], "\r\n") != null)
             {
                 // A closing type argument can complete an operand before a
@@ -268,7 +369,7 @@ const Context = struct {
                 const continuation = oneOf(self.token(index), &.{ ".", "?", ":", ")", "]", "}", ",", "+", "-", "*", "/", "%", "<", ">", "=", "&", "|", "^", "`", "(", "[", "as", "satisfies", "instanceof", "in" });
                 if (!incomplete and !continuation) return index;
             }
-            index = (self.pairs.get(index) orelse index) + 1;
+            index = (self.pairOf(index) orelse index) + 1;
         }
         return close;
     }
@@ -277,7 +378,7 @@ const Context = struct {
         var index = start;
         while (index < end) : (index += 1) {
             if (std.mem.eql(u8, self.token(index), "[")) {
-                if (self.pairs.get(index)) |close| {
+                if (self.pairOf(index)) |close| {
                     index = close;
                     continue;
                 }
@@ -287,7 +388,7 @@ const Context = struct {
     }
 
     fn classifyClassMembers(self: *Context, container: usize) syntax.SyntaxError!void {
-        const close = self.pairs.get(container) orelse self.items.len;
+        const close = self.pairOf(container) orelse self.items.len;
         var member = container + 1;
         while (member < close) {
             if (std.mem.eql(u8, self.token(member), ";")) {
@@ -295,7 +396,7 @@ const Context = struct {
                 continue;
             }
             if (std.mem.eql(u8, self.token(member), "static") and std.mem.eql(u8, self.token(member + 1), "{")) {
-                member = (self.pairs.get(member + 1) orelse (member + 1)) + 1;
+                member = (self.pairOf(member + 1) orelse (member + 1)) + 1;
                 continue;
             }
             const parsed = try self.memberKey(member, close, true) orelse {
@@ -308,10 +409,10 @@ const Context = struct {
             };
             try self.markClassHeader(member, after_key);
             if (std.mem.eql(u8, self.token(after_key), "(")) {
-                const parameters = self.pairs.get(after_key);
+                const parameters = self.pairOf(after_key);
                 const body = if (parameters) |parameter_end| try self.methodBody(parameter_end, close) else null;
                 if (body) |body_start| {
-                    member = (self.pairs.get(body_start) orelse body_start) + 1;
+                    member = (self.pairOf(body_start) orelse body_start) + 1;
                     continue;
                 }
             }
@@ -332,20 +433,25 @@ const Context = struct {
     }
 
     fn isMethodParameters(self: *const Context, index: usize) syntax.SyntaxError!bool {
-        const container = self.parents.get(index) orelse return false;
+        const container = self.parentOf(index) orelse return false;
         const is_class = self.class_bodies.contains(container);
         if (!is_class and !self.object_literals.contains(container)) return false;
-        if (try self.methodHeaderMatches(container + 1, index, is_class)) return true;
-        var previous = container + 1;
-        while (previous < index) : (previous += 1) {
-            const parent = self.parents.get(previous);
+        // Scan backward to the nearest member boundary so each lookup inspects
+        // only the current member header instead of O(K) prior members.
+        var previous = index;
+        while (previous > container + 1) {
+            previous -= 1;
+            const parent = self.parentOf(previous);
             const separator = parent == container and (std.mem.eql(u8, self.token(previous), ",") or (is_class and std.mem.eql(u8, self.token(previous), ";")));
-            const previous_body = is_class and std.mem.eql(u8, self.token(previous), "}") and parent != null and self.parents.get(parent.?) == container;
-            const line_boundary = is_class and self.parents.get(previous + 1) == container and
+            const previous_body = is_class and std.mem.eql(u8, self.token(previous), "}") and parent != null and self.parentOf(parent.?) == container;
+            if (separator or previous_body) {
+                return try self.methodHeaderMatches(previous + 1, index, is_class);
+            }
+            const line_boundary = is_class and self.parentOf(previous + 1) == container and
                 std.mem.indexOfAny(u8, self.source[self.items[previous].end..self.items[previous + 1].start], "\r\n") != null;
-            if ((separator or previous_body or line_boundary) and try self.methodHeaderMatches(previous + 1, index, is_class)) return true;
+            if (line_boundary and try self.methodHeaderMatches(previous + 1, index, is_class)) return true;
         }
-        return false;
+        return try self.methodHeaderMatches(container + 1, index, is_class);
     }
 
     fn methodBody(self: *const Context, close: usize, limit: usize) syntax.SyntaxError!?usize {
@@ -356,7 +462,7 @@ const Context = struct {
                 if (type_start == null or !try refs.returnTypeExpectsObject(self.allocator, self.source[self.items[type_start.?].start..self.items[body].start])) return body;
             }
             if (type_start == null) return null;
-            body = (self.pairs.get(body) orelse body) + 1;
+            body = (self.pairOf(body) orelse body) + 1;
         }
         return null;
     }
@@ -364,7 +470,7 @@ const Context = struct {
     fn deferredBody(self: *const Context, index: usize, limit: usize) syntax.SyntaxError!?Deferred {
         var body: ?usize = null;
         if (std.mem.eql(u8, self.token(index), "(")) {
-            if (self.pairs.get(index)) |close| {
+            if (self.pairOf(index)) |close| {
                 if (try self.isMethodParameters(index)) body = try self.methodBody(close, limit) else if (std.mem.eql(u8, self.operator(close + 1), "=>")) body = close + 3 else if (std.mem.eql(u8, self.token(close + 1), ":")) {
                     var result = close + 2;
                     while (result < limit and !std.mem.eql(u8, self.token(result), ";")) {
@@ -372,7 +478,7 @@ const Context = struct {
                             body = result + 2;
                             break;
                         }
-                        result = (self.pairs.get(result) orelse result) + 1;
+                        result = (self.pairOf(result) orelse result) + 1;
                     }
                 }
             }
@@ -380,23 +486,23 @@ const Context = struct {
             body = index + 3;
         } else if (std.mem.eql(u8, self.token(index), "function")) {
             var parameter = index + 1;
-            while (parameter < limit and !std.mem.eql(u8, self.token(parameter), "(")) parameter = (self.pairs.get(parameter) orelse parameter) + 1;
-            const close = self.pairs.get(parameter) orelse return null;
+            while (parameter < limit and !std.mem.eql(u8, self.token(parameter), "(")) parameter = (self.pairOf(parameter) orelse parameter) + 1;
+            const close = self.pairOf(parameter) orelse return null;
             var candidate = close + 1;
             const type_start: ?usize = if (std.mem.eql(u8, self.token(candidate), ":")) candidate + 1 else null;
             while (candidate < limit) {
                 if (std.mem.eql(u8, self.token(candidate), "{")) {
                     if (type_start == null or !try refs.returnTypeExpectsObject(self.allocator, self.source[self.items[type_start.?].start..self.items[candidate].start])) break;
                 }
-                candidate = (self.pairs.get(candidate) orelse candidate) + 1;
+                candidate = (self.pairOf(candidate) orelse candidate) + 1;
             }
             body = candidate;
         }
         const start = body orelse return null;
         if (start >= limit) return null;
-        if (std.mem.eql(u8, self.token(start), "{")) return .{ .start = index, .end = (self.pairs.get(start) orelse (limit - 1)) + 1 };
+        if (std.mem.eql(u8, self.token(start), "{")) return .{ .start = index, .end = (self.pairOf(start) orelse (limit - 1)) + 1 };
         var end = start;
-        while (end < limit and !oneOf(self.token(end), &.{ ",", ";", ")", "]", "}" })) end = (self.pairs.get(end) orelse end) + 1;
+        while (end < limit and !oneOf(self.token(end), &.{ ",", ";", ")", "]", "}" })) end = (self.pairOf(end) orelse end) + 1;
         return .{ .start = index, .end = end };
     }
 
@@ -435,7 +541,7 @@ const Context = struct {
             if (oneOf(piece, &.{ "if", "else", "for", "while", "do", "switch", "try", "catch", "finally", "with" })) structured = true;
             if (std.mem.eql(u8, piece, ";")) structured = false;
             if (oneOf(piece, &.{ "(", "{", "[" })) {
-                var end = self.pairs.get(self.cursor) orelse (self.cursor + 1);
+                var end = self.pairOf(self.cursor) orelse (self.cursor + 1);
                 while (end < self.items.len and self.items[end].start >= limit) end -= 1;
                 try self.invalidateWrites(self.cursor + 1, end, true);
                 self.cursor = end + 1;
@@ -560,8 +666,17 @@ pub fn inferDeclarationCallTypes(allocator: std.mem.Allocator, declarations: []D
 }
 
 fn inferDeclarationCallType(allocator: std.mem.Allocator, entry: *Declaration) !void {
-    if (entry.kind != .variable_decl or entry.type_annotation.len > 0) return;
-    const candidate = (try type_inf.inferObjectFreezeType(allocator, entry.value, 0, null)) orelse (try type_inf.inferCallType(allocator, entry.value)) orelse (try type_inf.inferInstantiationExpressionType(allocator, entry.value)) orelse (try type_inf.inferTaggedTemplateType(allocator, entry.value)) orelse (try type_inf.inferNonNullAssertionType(allocator, entry.value, false, 0, null));
+    if (entry.kind != .variable_decl or entry.type_annotation.len > 0 or entry.value.len == 0) return;
+    const trimmed = std.mem.trim(u8, entry.value, " \t\r\n");
+    if (trimmed.len < 2) return;
+    const last = trimmed[trimmed.len - 1];
+    // Calls, Object.freeze, instantiation expressions, tagged templates, and
+    // non-null assertions always end in ')', '>', '`', or '!'.
+    if (last != ')' and last != '>' and last != '`' and last != '!') return;
+    const candidate = (if (last == ')') (try type_inf.inferObjectFreezeType(allocator, entry.value, 0, null)) orelse (try type_inf.inferCallType(allocator, entry.value)) else null) orelse
+        (if (last == '>') try type_inf.inferInstantiationExpressionType(allocator, entry.value) else null) orelse
+        (if (last == '`') try type_inf.inferTaggedTemplateType(allocator, entry.value) else null) orelse
+        (if (last == '!') try type_inf.inferNonNullAssertionType(allocator, entry.value, false, 0, null) else null);
     if (candidate) |call| {
         const inferred = try type_inf.inferNarrowType(allocator, entry.value, false, false, 0);
         if (std.mem.eql(u8, call, inferred)) {
@@ -605,25 +720,19 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
         .source = source,
         .items = &.{},
         .bindings = std.StringHashMap(Binding).init(allocator),
-        .pairs = std.AutoHashMap(usize, usize).init(allocator),
-        .parents = std.AutoHashMap(usize, usize).init(allocator),
         .object_literals = std.AutoHashMap(usize, void).init(allocator),
         .class_bodies = std.AutoHashMap(usize, void).init(allocator),
         .class_member_syntax = std.AutoHashMap(usize, void).init(allocator),
         .instance_initializers = std.AutoHashMap(usize, usize).init(allocator),
-        .operators = std.AutoHashMap(usize, []const u8).init(allocator),
         .local_calls = std.StringHashMap(LocalCall).init(allocator),
         .functions = std.StringHashMap(void).init(allocator),
         .inferred_calls = std.AutoHashMap(*Declaration, []const u8).init(allocator),
     };
     defer context.bindings.deinit();
-    defer context.pairs.deinit();
-    defer context.parents.deinit();
     defer context.object_literals.deinit();
     defer context.class_bodies.deinit();
     defer context.class_member_syntax.deinit();
     defer context.instance_initializers.deinit();
-    defer context.operators.deinit();
     defer context.local_calls.deinit();
     defer context.functions.deinit();
     defer context.inferred_calls.deinit();
@@ -713,37 +822,49 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
     defer if (late_items) |tokens| allocator.free(tokens);
     const items = source_items orelse source_tokens orelse late_items.?;
     context.items = items;
+    const pairs = try allocator.alloc(usize, items.len);
+    defer allocator.free(pairs);
+    @memset(pairs, NO_INDEX);
+    const parents = try allocator.alloc(usize, items.len);
+    defer allocator.free(parents);
+    @memset(parents, NO_INDEX);
+    const operators = try allocator.alloc([]const u8, items.len);
+    defer allocator.free(operators);
+    @memset(operators, "");
+    context.pairs = pairs;
+    context.parents = parents;
+    context.operators = operators;
     var delimiters = std.array_list.Managed(usize).init(allocator);
     defer delimiters.deinit();
     for (items, 0..) |_, index| {
         const piece = context.token(index);
-        if (delimiters.items.len > 0) try context.parents.put(index, delimiters.items[delimiters.items.len - 1]);
-        if (std.mem.eql(u8, piece, "{") and index > 0 and oneOf(context.token(index - 1), &.{ "=", "(", "[", ",", ":", "?", "return", "yield" })) try context.object_literals.put(index, {});
-        if (oneOf(piece, &.{ "(", "[", "{" })) try delimiters.append(index) else if (oneOf(piece, &.{ ")", "]", "}" }) and delimiters.items.len > 0) {
-            const open = delimiters.items[delimiters.items.len - 1];
-            if (std.mem.eql(u8, Context.closing(context.token(open)), piece)) {
-                _ = delimiters.pop();
-                try context.pairs.put(open, index);
+        if (delimiters.items.len > 0) context.parents[index] = delimiters.items[delimiters.items.len - 1];
+        if (piece.len == 1) {
+            const b = piece[0];
+            if (b == '{' and index > 0 and oneOf(context.token(index - 1), &.{ "=", "(", "[", ",", ":", "?", "return", "yield" })) {
+                try context.object_literals.put(index, {});
+            }
+            if (b == '(' or b == '[' or b == '{') {
+                try delimiters.append(index);
+            } else if ((b == ')' or b == ']' or b == '}') and delimiters.items.len > 0) {
+                const open = delimiters.items[delimiters.items.len - 1];
+                if (std.mem.eql(u8, Context.closing(context.token(open)), piece)) {
+                    _ = delimiters.pop();
+                    context.pairs[open] = index;
+                }
             }
         }
     }
     // Consume longest operators once. Interior punctuation is never eligible
     // to start an overlapping prefix update on a later identifier.
-    const choices = [_][]const u8{ ">>>=", "**=", "&&=", "||=", "??=", "<<=", ">>=", "===", "!==", ">>>", "**", "&&", "||", "??", "<<", ">>", "=>", "==", "!=", "<=", ">=", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=" };
     var index: usize = 0;
     while (index < items.len) {
         if (items[index].kind != .punctuation) {
             index += 1;
             continue;
         }
-        var spelling = context.token(index);
-        for (choices) |choice| {
-            if (std.mem.startsWith(u8, source[items[index].start..], choice)) {
-                spelling = choice;
-                break;
-            }
-        }
-        try context.operators.put(index, spelling);
+        const spelling = matchOperator(source, items[index].start, context.token(index));
+        context.operators[index] = spelling;
         const end = items[index].start + spelling.len;
         index += 1;
         while (index < items.len and items[index].start < end) index += 1;
