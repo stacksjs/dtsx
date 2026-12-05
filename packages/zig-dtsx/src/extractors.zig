@@ -1062,6 +1062,47 @@ fn defaultedBindingParam(s: *Scanner, pattern: []const u8, initializer: []const 
     };
 }
 
+/// Strip leading parameter decorators (`@dec`, `@ns.dec("a)")`, `@dec()()`) from a parameter slice.
+fn stripLeadingParamDecorators(raw: []const u8) []const u8 {
+    var p = raw;
+    while (p.len > 0 and p[0] == '@') {
+        var di: usize = 1;
+        while (di < p.len and ch.isWhitespace(p[di])) di += 1;
+        if (di < p.len and p[di] == ch.CH_LPAREN) {
+            di = skipBalancedParensInSlice(p, di);
+        } else {
+            while (di < p.len and ch.isIdentChar(p[di])) di += 1;
+            while (di < p.len) {
+                while (di < p.len and ch.isWhitespace(p[di])) di += 1;
+                if (di < p.len and p[di] == ch.CH_DOT) {
+                    di += 1;
+                    while (di < p.len and ch.isWhitespace(p[di])) di += 1;
+                    while (di < p.len and ch.isIdentChar(p[di])) di += 1;
+                } else if (di < p.len and p[di] == ch.CH_LPAREN) {
+                    di = skipBalancedParensInSlice(p, di);
+                } else break;
+            }
+        }
+        p = std.mem.trim(u8, p[di..], " \t\r\n");
+    }
+    return p;
+}
+
+fn skipBalancedParensInSlice(p: []const u8, start: usize) usize {
+    var di = start + 1;
+    var depth: isize = 1;
+    while (di < p.len and depth > 0) {
+        const c = p[di];
+        if (c == '\'' or c == '"' or c == '`') {
+            di = quotedValueEnd(p, di, c);
+            continue;
+        }
+        if (c == ch.CH_LPAREN) depth += 1 else if (c == ch.CH_RPAREN) depth -= 1;
+        di += 1;
+    }
+    return di;
+}
+
 /// Build a single DTS parameter from raw source text
 pub fn buildSingleDtsParam(s: *Scanner, raw: []const u8) []const u8 {
     var p = std.mem.trim(u8, raw, " \t\r\n");
@@ -1071,19 +1112,7 @@ pub fn buildSingleDtsParam(s: *Scanner, raw: []const u8) []const u8 {
     if (is_rest) p = std.mem.trim(u8, p[3..], " \t\r\n");
 
     // Handle decorators (skip @... before param)
-    while (p.len > 0 and p[0] == '@') {
-        var di: usize = 1;
-        while (di < p.len and ch.isIdentChar(p[di])) di += 1;
-        if (di < p.len and p[di] == ch.CH_LPAREN) {
-            var dd: isize = 1;
-            di += 1;
-            while (di < p.len and dd > 0) {
-                if (p[di] == ch.CH_LPAREN) dd += 1 else if (p[di] == ch.CH_RPAREN) dd -= 1;
-                di += 1;
-            }
-        }
-        p = std.mem.trim(u8, p[di..], " \t\r\n");
-    }
+    if (p.len > 0 and p[0] == '@') p = stripLeadingParamDecorators(p);
 
     // Strip parameter modifiers — fast-fail by first byte. The 5 PARAM_MODIFIERS
     // ("public", "protected", "private", "readonly", "override") all start with
@@ -2247,6 +2276,34 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         // Record member start offset; only extract leading comments if a field needs @defaultValue.
         s.member_start_pos = s.pos;
 
+        // Skip leading class member decorators (single-line or multi-line: @dec, @a.b(...), @(expr))
+        while (s.pos < s.len and s.source[s.pos] == ch.CH_AT) {
+            s.pos += 1;
+            s.skipWhitespaceAndComments();
+            if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
+                _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+            } else {
+                _ = s.readIdent();
+                while (s.pos < s.len) {
+                    s.skipWhitespaceAndComments();
+                    if (s.pos < s.len and s.source[s.pos] == ch.CH_DOT) {
+                        s.pos += 1;
+                        s.skipWhitespaceAndComments();
+                        _ = s.readIdent();
+                    } else if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACKET) {
+                        _ = s.findMatchingClose(ch.CH_LBRACKET, ch.CH_RBRACKET);
+                    } else if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
+                        _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+                    } else break;
+                }
+            }
+            s.skipWhitespaceAndComments();
+        }
+        if (s.pos >= s.len or s.source[s.pos] == ch.CH_RBRACE) {
+            if (s.pos < s.len) s.pos += 1;
+            break;
+        }
+
         // Skip static blocks
         if (s.matchWord("static") and s.peekAfterWord("static") == ch.CH_LBRACE) {
             s.pos += 6;
@@ -2858,50 +2915,58 @@ fn extractParamProperties(s: *Scanner, raw_params: []const u8, members: *std.arr
 
     for (params.items, raw_param_texts.items) |param, raw_param| {
         if (param.len == 0) continue;
-        // First-byte fast-fail — only constructor params starting with 'p' or
-        // 'r' can carry an access modifier, so reject everything else without
-        // running the four startsWith / contains scans.
-        const first = param[0];
-        if (first != 'p' and first != 'r') continue;
+        var p = if (param[0] == '@') stripLeadingParamDecorators(param) else param;
+        if (p.len == 0) continue;
 
-        const has_public = first == 'p' and (ch.startsWith(param, "public ") or ch.startsWith(param, "public\t"));
-        const has_protected = first == 'p' and (ch.startsWith(param, "protected ") or ch.startsWith(param, "protected\t"));
-        const has_private = first == 'p' and (ch.startsWith(param, "private ") or ch.startsWith(param, "private\t"));
-        const has_readonly = (first == 'r' and (ch.startsWith(param, "readonly ") or ch.startsWith(param, "readonly\t"))) or ch.contains(param, " readonly ");
+        // First-byte fast-fail — only constructor params starting with 'p', 'r',
+        // or 'o' can carry a parameter property modifier.
+        const first = p[0];
+        if (first != 'p' and first != 'r' and first != 'o') continue;
 
-        if (!has_public and !has_protected and !has_private and !has_readonly) continue;
-        if (has_private) {
-            var private_param = std.mem.trimStart(u8, param[7..], " \t\r\n");
-            if (ch.startsWith(private_param, "readonly ") or ch.startsWith(private_param, "readonly\t")) private_param = std.mem.trimStart(u8, private_param[8..], " \t\r\n");
-            var name_end: usize = 0;
-            while (name_end < private_param.len and ch.isIdentChar(private_param[name_end])) name_end += 1;
-            try members.append(try std.fmt.allocPrint(s.allocator, "  private {s};", .{private_param[0..name_end]}));
-            continue;
-        }
+        var has_public = false;
+        var has_protected = false;
+        var has_private = false;
+        var has_readonly = false;
+        var has_override = false;
 
-        var p = param;
-        if (has_public) {
-            var si: usize = 6;
-            while (si < p.len and ch.isWhitespace(p[si])) si += 1;
-            p = p[si..];
-        }
-        if (has_protected) {
-            var si: usize = 9;
-            while (si < p.len and ch.isWhitespace(p[si])) si += 1;
-            p = p[si..];
-        }
-        if (has_readonly) {
-            if (ch.indexOf(p, "readonly ", 0)) |ri| {
-                var si = ri + 8;
-                while (si < p.len and ch.isWhitespace(p[si])) si += 1;
-                // Reconstruct without 'readonly '
-                const before = p[0..ri];
-                const after = p[si..];
-                const new_p = try s.allocator.alloc(u8, before.len + after.len);
-                @memcpy(new_p[0..before.len], before);
-                @memcpy(new_p[before.len..], after);
-                p = new_p;
+        while (p.len > 0) {
+            const c0 = p[0];
+            if (c0 != 'p' and c0 != 'r' and c0 != 'o') break;
+            const mod_len: usize = if (ch.startsWith(p, "public") and p.len > 6 and !ch.isIdentChar(p[6]))
+                6
+            else if (ch.startsWith(p, "protected") and p.len > 9 and !ch.isIdentChar(p[9]))
+                9
+            else if (ch.startsWith(p, "private") and p.len > 7 and !ch.isIdentChar(p[7]))
+                7
+            else if (ch.startsWith(p, "readonly") and p.len > 8 and !ch.isIdentChar(p[8]))
+                8
+            else if (ch.startsWith(p, "override") and p.len > 8 and !ch.isIdentChar(p[8]))
+                8
+            else
+                break;
+            const rest = std.mem.trimStart(u8, p[mod_len..], " \t\r\n");
+            // Parameter named `public`, `readonly`, etc. is not a modifier.
+            if (rest.len == 0 or rest[0] == ':' or rest[0] == '=' or rest[0] == ',' or rest[0] == '?') break;
+            switch (mod_len) {
+                6 => has_public = true,
+                9 => has_protected = true,
+                7 => has_private = true,
+                8 => if (c0 == 'r') {
+                    has_readonly = true;
+                } else {
+                    has_override = true;
+                },
+                else => unreachable,
             }
+            p = rest;
+        }
+
+        if (!has_public and !has_protected and !has_private and !has_readonly and !has_override) continue;
+        if (has_private) {
+            var name_end: usize = 0;
+            while (name_end < p.len and ch.isIdentChar(p[name_end])) name_end += 1;
+            try members.append(try std.fmt.allocPrint(s.allocator, "  private {s};", .{p[0..name_end]}));
+            continue;
         }
 
         // Compute total mod_text length up front — at most 3 modifier tokens

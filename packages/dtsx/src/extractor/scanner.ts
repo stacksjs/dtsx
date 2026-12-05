@@ -1795,6 +1795,50 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return result
   }
 
+  function skipBalancedParensInText(text: string, start: number): number {
+    let di = start + 1
+    let dd = 1
+    while (di < text.length && dd > 0) {
+      const code = text.charCodeAt(di)
+      if (code === CH_SQUOTE || code === CH_DQUOTE || code === CH_BACKTICK) {
+        di = findQuotedValueEnd(text, di, code)
+        continue
+      }
+      if (code === CH_LPAREN) dd++
+      else if (code === CH_RPAREN) dd--
+      di++
+    }
+    return di
+  }
+
+  function stripLeadingParamDecorators(raw: string): string {
+    let p = raw
+    while (p.startsWith('@')) {
+      let di = 1
+      while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
+      if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
+        di = skipBalancedParensInText(p, di)
+      }
+      else {
+        while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
+        while (di < p.length) {
+          while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
+          if (di < p.length && p.charCodeAt(di) === CH_DOT) {
+            di++
+            while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
+            while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
+          }
+          else if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
+            di = skipBalancedParensInText(p, di)
+          }
+          else break
+        }
+      }
+      p = p.slice(di).trim()
+    }
+    return p
+  }
+
   /** Build a single DTS parameter from raw source text */
   function buildSingleDtsParam(raw: string): string {
     let p = raw.trim()
@@ -1805,23 +1849,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       p = p.slice(3).trim()
 
     // Handle decorators (skip @... before param)
-    while (p.startsWith('@')) {
-      // Skip decorator and its argument
-      let di = 1
-      while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
-      if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
-        let dd = 1
-        di++
-        while (di < p.length && dd > 0) {
-          if (p.charCodeAt(di) === CH_LPAREN)
-            dd++
-          else if (p.charCodeAt(di) === CH_RPAREN)
-            dd--
-          di++
-        }
-      }
-      p = p.slice(di).trim()
-    }
+    if (p.startsWith('@'))
+      p = stripLeadingParamDecorators(p)
 
     // Strip TypeScript constructor parameter modifiers (these only appear in constructor params)
     // Loop to handle stacked modifiers like `public readonly x: number`
@@ -2744,6 +2773,39 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       // A field's doc comment carries its @defaultValue.
       memberLeadingComments = extractLeadingComments(pos)
 
+      // Skip leading class member decorators (single-line or multi-line: @dec, @a.b(...), @(expr))
+      while (pos < len && source.charCodeAt(pos) === CH_AT) {
+        pos++
+        skipWhitespaceAndComments()
+        if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
+          findMatchingClose(CH_LPAREN, CH_RPAREN)
+        }
+        else {
+          readIdent()
+          while (pos < len) {
+            skipWhitespaceAndComments()
+            const dc = source.charCodeAt(pos)
+            if (dc === CH_DOT) {
+              pos++
+              skipWhitespaceAndComments()
+              readIdent()
+            }
+            else if (dc === CH_LBRACKET) {
+              findMatchingClose(CH_LBRACKET, CH_RBRACKET)
+            }
+            else if (dc === CH_LPAREN) {
+              findMatchingClose(CH_LPAREN, CH_RPAREN)
+            }
+            else break
+          }
+        }
+        skipWhitespaceAndComments()
+      }
+      if (pos >= len || source.charCodeAt(pos) === CH_RBRACE) {
+        if (pos < len) pos++
+        break
+      }
+
       // Skip static blocks
       if (matchWord('static') && peekAfterWord('static') === CH_LBRACE) {
         pos += 6
@@ -2960,7 +3022,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
     for (const infer of frame.pending) infer()
     classFrames.pop()
-    return `{\n${members.join('\n')}\n}`
+    return members.length === 0 ? '{}' : `{\n${members.join('\n')}\n}`
   }
 
   function isMemberNameStart(ch: number): boolean {
@@ -3307,45 +3369,39 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     }
 
     for (const [paramIndex, param] of params.entries()) {
-      // Check for access modifier keywords
-      const hasPublic = param.startsWith('public ') || param.startsWith('public\t')
-      const hasProtected = param.startsWith('protected ') || param.startsWith('protected\t')
-      const hasPrivate = param.startsWith('private ') || param.startsWith('private\t')
-      const hasReadonly = param.includes('readonly ')
+      let p = param.startsWith('@') ? stripLeadingParamDecorators(param) : param
+      let hasPublic = false
+      let hasProtected = false
+      let hasPrivate = false
+      let hasReadonly = false
+      let hasOverride = false
 
-      if (!hasPublic && !hasProtected && !hasPrivate && !hasReadonly)
+      while (p.length > 0) {
+        let modLen = 0
+        if (p.startsWith('public') && p.length > 6 && !isIdentChar(p.charCodeAt(6))) modLen = 6
+        else if (p.startsWith('protected') && p.length > 9 && !isIdentChar(p.charCodeAt(9))) modLen = 9
+        else if (p.startsWith('private') && p.length > 7 && !isIdentChar(p.charCodeAt(7))) modLen = 7
+        else if (p.startsWith('readonly') && p.length > 8 && !isIdentChar(p.charCodeAt(8))) modLen = 8
+        else if (p.startsWith('override') && p.length > 8 && !isIdentChar(p.charCodeAt(8))) modLen = 8
+        else break
+        const rest = p.slice(modLen).trimStart()
+        if (!rest || rest[0] === ':' || rest[0] === '=' || rest[0] === ',' || rest[0] === '?') break
+        if (modLen === 6) hasPublic = true
+        else if (modLen === 9) hasProtected = true
+        else if (modLen === 7) hasPrivate = true
+        else if (p[0] === 'r') hasReadonly = true
+        else hasOverride = true
+        p = rest
+      }
+
+      if (!hasPublic && !hasProtected && !hasPrivate && !hasReadonly && !hasOverride)
         continue
 
-      // Extract the modifiers text and parameter info (no regex — use indexOf)
-      let p = param
       const mods: string[] = []
-      if (hasPrivate) {
-        let si = 7
-        while (si < p.length && isWhitespace(p.charCodeAt(si))) si++
-        p = p.slice(si)
-        mods.push('private')
-      }
-      if (hasPublic) {
-        let si = 6 // 'public'.length
-        while (si < p.length && isWhitespace(p.charCodeAt(si))) si++
-        p = p.slice(si)
-        mods.push('public')
-      }
-      if (hasProtected) {
-        let si = 9 // 'protected'.length
-        while (si < p.length && isWhitespace(p.charCodeAt(si))) si++
-        p = p.slice(si)
-        mods.push('protected')
-      }
-      if (hasReadonly) {
-        const ri = p.indexOf('readonly ')
-        if (ri !== -1) {
-          let si = ri + 8 // 'readonly'.length
-          while (si < p.length && isWhitespace(p.charCodeAt(si))) si++
-          p = p.slice(0, ri) + p.slice(si)
-        }
-        mods.push('readonly')
-      }
+      if (hasPrivate) mods.push('private')
+      if (hasPublic) mods.push('public')
+      if (hasProtected) mods.push('protected')
+      if (hasReadonly) mods.push('readonly')
 
       const modText = mods.length > 0 ? `${mods.join(' ')} ` : ''
 
