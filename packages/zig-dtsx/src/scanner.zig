@@ -67,6 +67,8 @@ pub const Scanner = struct {
     constructor_namespace: ?usize = null,
     occupied_constructor_markers: std.StringHashMapUnmanaged(void) = .empty,
     constructor_marker_names_loaded: bool = false,
+    member_return_marker_checked: bool = false,
+    has_member_return_marker: bool = false,
     /// Start offset of the class member being read, for lazy `@defaultValue` doc extraction.
     member_start_pos: ?usize = null,
     class_receiver_static: bool = false,
@@ -1357,8 +1359,8 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
     var to_insert = std.array_list.Managed(Declaration).init(declarations.allocator);
     defer to_insert.deinit();
 
-    var merged = std.array_list.Managed(Declaration).init(declarations.allocator);
-    defer merged.deinit();
+    var all_inserted = std.array_list.Managed(Declaration).init(declarations.allocator);
+    defer all_inserted.deinit();
 
     while (true) {
         to_insert.clearRetainingCapacity();
@@ -1407,31 +1409,7 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
 
         if (to_insert.items.len == 0) break;
 
-        // Sort by start position
-        std.mem.sort(Declaration, to_insert.items, {}, struct {
-            fn cmp(_: void, a: Declaration, b: Declaration) bool {
-                return a.start < b.start;
-            }
-        }.cmp);
-
-        // Merge at correct source positions
-        merged.clearRetainingCapacity();
-        try merged.ensureTotalCapacity(declarations.items.len + to_insert.items.len);
-        var ti: usize = 0;
-        for (declarations.items) |d| {
-            while (ti < to_insert.items.len and to_insert.items[ti].start <= d.start) {
-                try merged.append(to_insert.items[ti]);
-                ti += 1;
-            }
-            try merged.append(d);
-        }
-        while (ti < to_insert.items.len) {
-            try merged.append(to_insert.items[ti]);
-            ti += 1;
-        }
-
-        declarations.clearRetainingCapacity();
-        try declarations.appendSlice(merged.items);
+        try all_inserted.appendSlice(to_insert.items);
 
         // Add new texts to search
         for (to_insert.items) |d| {
@@ -1441,6 +1419,34 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
                     try declaration_refs.collectReferences(declarations.allocator, d, &value_references, type_capture);
             }
         }
+    }
+
+    if (all_inserted.items.len > 0) {
+        // Sort once by start position and merge once into declarations.
+        std.mem.sort(Declaration, all_inserted.items, {}, struct {
+            fn cmp(_: void, a: Declaration, b: Declaration) bool {
+                return a.start < b.start;
+            }
+        }.cmp);
+
+        var merged = std.array_list.Managed(Declaration).init(declarations.allocator);
+        defer merged.deinit();
+        try merged.ensureTotalCapacity(declarations.items.len + all_inserted.items.len);
+        var ti: usize = 0;
+        for (declarations.items) |d| {
+            while (ti < all_inserted.items.len and all_inserted.items[ti].start <= d.start) {
+                merged.appendAssumeCapacity(all_inserted.items[ti]);
+                ti += 1;
+            }
+            merged.appendAssumeCapacity(d);
+        }
+        while (ti < all_inserted.items.len) {
+            merged.appendAssumeCapacity(all_inserted.items[ti]);
+            ti += 1;
+        }
+
+        declarations.clearRetainingCapacity();
+        try declarations.appendSlice(merged.items);
     }
 }
 

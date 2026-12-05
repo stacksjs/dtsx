@@ -227,8 +227,14 @@ pub fn expressionType(s: *Scanner, value: []const u8) inference.InferError!?[]co
 
 pub fn deferReturn(s: *Scanner, body: []const u8, parameters: []const u8, generics: []const u8, is_async: bool) !?[]const u8 {
     const pending = s.class_returns orelse return null;
+    if (!s.member_return_marker_checked) {
+        s.member_return_marker_checked = true;
+        s.has_member_return_marker = std.mem.indexOf(u8, s.source, "__dtsx_member_return_") != null;
+    }
     var marker = try std.fmt.allocPrint(s.allocator, "__dtsx_member_return_{d}__", .{pending.items.len});
-    while (std.mem.indexOf(u8, s.source, marker) != null) marker = try std.fmt.allocPrint(s.allocator, "{s}_", .{marker});
+    if (s.has_member_return_marker) {
+        while (std.mem.indexOf(u8, s.source, marker) != null) marker = try std.fmt.allocPrint(s.allocator, "{s}_", .{marker});
+    }
     try pending.append(.{ .marker = marker, .body = body, .parameters = parameters, .generics = generics, .is_async = is_async, .is_static = s.class_receiver_static });
     return marker;
 }

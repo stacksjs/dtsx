@@ -112,19 +112,29 @@ fn sourceOrder(_: void, left: *types.Declaration, right: *types.Declaration) boo
 }
 
 pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidates: *std.StringHashMap(types.Declaration)) Error!void {
-    var ordered = std.array_list.Managed(*types.Declaration).init(allocator);
-    defer ordered.deinit();
     var needed = false;
     for (declarations) |*entry| {
-        try ordered.append(entry);
-        if (entry.kind == .enum_decl) needed = true;
+        if (entry.kind == .enum_decl) {
+            needed = true;
+            break;
+        }
     }
-    var iterator = candidates.valueIterator();
-    while (iterator.next()) |entry| {
-        try ordered.append(entry);
-        if (entry.kind == .enum_decl) needed = true;
+    if (!needed) {
+        var check_it = candidates.valueIterator();
+        while (check_it.next()) |entry| {
+            if (entry.kind == .enum_decl) {
+                needed = true;
+                break;
+            }
+        }
     }
     if (!needed) return;
+    var ordered = std.array_list.Managed(*types.Declaration).init(allocator);
+    defer ordered.deinit();
+    try ordered.ensureTotalCapacity(declarations.len + candidates.count());
+    for (declarations) |*entry| ordered.appendAssumeCapacity(entry);
+    var iterator = candidates.valueIterator();
+    while (iterator.next()) |entry| ordered.appendAssumeCapacity(entry);
     std.mem.sort(*types.Declaration, ordered.items, {}, sourceOrder);
     var constants = Constants.init(allocator);
     defer constants.deinit();

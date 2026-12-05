@@ -483,9 +483,13 @@ fn decodeLiteral(allocator: std.mem.Allocator, literal: []const u8) ![]u8 {
 /// Decode JavaScript string/template text. Lone UTF-16 surrogates use WTF-8
 /// internally and are escaped again by quoteStringLiteral, never written raw.
 pub fn decodeStringLiteral(allocator: std.mem.Allocator, literal: []const u8) ![]u8 {
+    const body = literal[1 .. literal.len - 1];
+    if (std.mem.indexOfScalar(u8, body, '\\') == null) {
+        return allocator.dupe(u8, body);
+    }
     var decoded = std.array_list.Managed(u8).init(allocator);
     errdefer decoded.deinit();
-    const body = literal[1 .. literal.len - 1];
+    try decoded.ensureTotalCapacity(body.len);
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
         if (body[i] != '\\') {
@@ -552,6 +556,20 @@ pub fn decodeStringLiteral(allocator: std.mem.Allocator, literal: []const u8) ![
 }
 
 fn appendLiteral(result: *std.array_list.Managed(u8), value: []const u8, quote: u8) !void {
+    try result.ensureUnusedCapacity(value.len + 2);
+    var needs_escape = false;
+    for (value) |byte| {
+        if (byte == quote or byte == '\\' or byte < 32 or byte == 0xed) {
+            needs_escape = true;
+            break;
+        }
+    }
+    if (!needs_escape) {
+        result.appendAssumeCapacity(quote);
+        result.appendSliceAssumeCapacity(value);
+        result.appendAssumeCapacity(quote);
+        return;
+    }
     const hex = "0123456789abcdef";
     try result.append(quote);
     var index: usize = 0;

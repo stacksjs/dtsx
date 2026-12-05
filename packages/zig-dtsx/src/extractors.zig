@@ -2590,7 +2590,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             @as(usize, if (is_static) "static ".len else 0) +
             @as(usize, if (is_abstract) "abstract ".len else 0) +
             @as(usize, if (is_readonly) "readonly ".len else 0);
-        const prefix = blk: {
+        const prefix: []const u8 = if (proto_len == 2) "  " else blk: {
             const pbuf = try s.allocator.alloc(u8, proto_len);
             pbuf[0] = ' ';
             pbuf[1] = ' ';
@@ -2745,7 +2745,10 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         var inferred = try type_inf.inferFunctionBodyReturnTypeGeneric(s.allocator, item.body, item.parameters, 0, s, item.generics);
         if (item.is_async and !ch.startsWith(inferred, "Promise<")) inferred = try std.fmt.allocPrint(s.allocator, "Promise<{s}>", .{inferred});
         for (members.items) |*member| {
-            if (std.mem.indexOf(u8, member.*, item.marker) != null) member.* = try std.mem.replaceOwned(u8, s.allocator, member.*, item.marker, try type_inf.indentNestedType(s.allocator, inferred));
+            if (std.mem.indexOf(u8, member.*, item.marker) != null) {
+                member.* = try std.mem.replaceOwned(u8, s.allocator, member.*, item.marker, try type_inf.indentNestedType(s.allocator, inferred));
+                break;
+            }
         }
     }
     if (members.items.len == 0) return "{}";

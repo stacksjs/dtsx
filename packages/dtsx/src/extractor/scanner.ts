@@ -4695,14 +4695,20 @@ function isWordInText(name: string, text: string): boolean {
  */
 class CandidateNames {
   private readonly lengths = new Uint8Array(65)
-  private readonly firstUnits = new Uint8Array(65536)
+  private readonly asciiFirstUnits = new Uint8Array(128)
+  private nonAsciiFirstUnits: Set<number> | null = null
   readonly size: number
 
   constructor(private readonly names: ReadonlyMap<string, Declaration>) {
     for (const name of names.keys()) {
       if (!name) continue
       this.lengths[Math.min(name.length, 64)] = 1
-      this.firstUnits[name.charCodeAt(0)] = 1
+      const first = name.charCodeAt(0)
+      if (first < 128) this.asciiFirstUnits[first] = 1
+      else {
+        if (!this.nonAsciiFirstUnits) this.nonAsciiFirstUnits = new Set()
+        this.nonAsciiFirstUnits.add(first)
+      }
     }
     this.size = names.size
   }
@@ -4726,7 +4732,8 @@ class CandidateNames {
           if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 95 || ch === 36 || ch > 127) i++
           else break
         }
-        if (this.firstUnits[c] === 1 && this.lengths[Math.min(i - start, 64)] === 1) {
+        const matchesFirst = c < 128 ? this.asciiFirstUnits[c] === 1 : this.nonAsciiFirstUnits?.has(c) === true
+        if (matchesFirst && this.lengths[Math.min(i - start, 64)] === 1) {
           const word = text.substring(start, i)
           const candidate = this.names.get(word)
           if (candidate !== undefined) {

@@ -37,7 +37,7 @@ const ImportWordFilter = struct {
 /// Scan declaration code for imported identifiers, skipping comments, quoted
 /// string literals, and non-interpolation template literal text.
 fn collectUsedImportWords(
-    candidates: *const std.StringHashMap(Declaration),
+    candidates: *const std.StringHashMap(void),
     filter: ImportWordFilter,
     used: *std.StringHashMap(void),
     text: []const u8,
@@ -955,11 +955,15 @@ fn processDeclarationsInternal(
     var value_export_stmts = std.array_list.Managed([]const u8).init(alloc);
     try value_export_stmts.ensureTotalCapacity(@max(exports_len / 2, 2));
     var default_exports = std.array_list.Managed([]const u8).init(alloc);
-    // Use linear array for small export counts (faster than HashMap for <32 entries)
+    // Use linear array for small export counts (faster than HashMap for <=16 entries),
+    // and HashMap for large barrel files to avoid O(E^2) dedup.
+    const use_export_map = exports_len > 16;
     var seen_exports_arr = std.array_list.Managed([]const u8).init(alloc);
-    try seen_exports_arr.ensureTotalCapacity(@max(exports_len, 4));
+    if (!use_export_map) try seen_exports_arr.ensureTotalCapacity(@max(exports_len, 4));
+    var seen_exports_map = std.StringHashMap(void).init(alloc);
+    if (use_export_map) try seen_exports_map.ensureTotalCapacity(@intCast(exports_len));
 
-    // Reusable buffer for building export statements (avoids per-iteration alloc)
+    // Reusable buffer for building export statements (kept warm via alloc.dupe).
     var stmt_buf = std.array_list.Managed(u8).init(alloc);
     try stmt_buf.ensureTotalCapacity(256);
 
@@ -972,7 +976,7 @@ fn processDeclarationsInternal(
             try stmt_buf.appendSlice(comments);
             try stmt_buf.appendSlice(decl.text);
             if (!ch.endsWith(decl.text, ";")) try stmt_buf.append(';');
-            try default_exports.append(try stmt_buf.toOwnedSlice());
+            try default_exports.append(try alloc.dupe(u8, stmt_buf.items));
         } else {
             var export_text = ch.sliceTrimmed(decl.text, 0, decl.text.len);
             // Ensure semicolon
@@ -980,7 +984,7 @@ fn processDeclarationsInternal(
                 stmt_buf.clearRetainingCapacity();
                 try stmt_buf.appendSlice(export_text);
                 try stmt_buf.append(';');
-                export_text = try stmt_buf.toOwnedSlice();
+                export_text = try alloc.dupe(u8, stmt_buf.items);
             }
 
             // Extract exported items for tracking
@@ -1007,21 +1011,23 @@ fn processDeclarationsInternal(
             stmt_buf.clearRetainingCapacity();
             try stmt_buf.appendSlice(comments);
             try stmt_buf.appendSlice(export_text);
-            const full_text = try stmt_buf.toOwnedSlice();
+            const full_text = try alloc.dupe(u8, stmt_buf.items);
 
-            // Linear dedup: faster than HashMap for typical export counts (<32).
-            // Length pre-check rejects most non-matches without invoking
-            // std.mem.eql, which compares byte-by-byte even on length mismatch.
             var is_dup = false;
-            const ft_len = full_text.len;
-            for (seen_exports_arr.items) |seen| {
-                if (seen.len == ft_len and std.mem.eql(u8, seen, full_text)) {
-                    is_dup = true;
-                    break;
+            if (use_export_map) {
+                const gop = try seen_exports_map.getOrPut(full_text);
+                is_dup = gop.found_existing;
+            } else {
+                const ft_len = full_text.len;
+                for (seen_exports_arr.items) |seen| {
+                    if (seen.len == ft_len and std.mem.eql(u8, seen, full_text)) {
+                        is_dup = true;
+                        break;
+                    }
                 }
+                if (!is_dup) try seen_exports_arr.append(full_text);
             }
             if (!is_dup) {
-                try seen_exports_arr.append(full_text);
                 if (is_type_export) {
                     try type_export_stmts.append(full_text);
                 } else {
@@ -1040,16 +1046,15 @@ fn processDeclarationsInternal(
     var variable_inferences: []?VariableInference = &.{};
 
     if (imports_idx.len > 0) {
-        // Build import-item-to-declaration map (only when imports exist)
-        const ImportDeclMap = std.StringHashMap(Declaration);
-        var all_imported_items_map = ImportDeclMap.init(alloc);
+        // Build set of imported identifier names (void values avoid storing ~350B Declaration structs).
+        var all_imported_items_map = std.StringHashMap(void).init(alloc);
         try all_imported_items_map.ensureTotalCapacity(@intCast(@max(imports_idx.len * 4, 8)));
         var import_filter = ImportWordFilter{};
         for (imports_idx) |iidx| {
             const imp = declarations[iidx];
             const items = extractAllImportedItems(imp);
             for (items) |item| {
-                try all_imported_items_map.put(item, imp);
+                try all_imported_items_map.put(item, {});
                 import_filter.add(item);
             }
         }
@@ -1107,7 +1112,7 @@ fn processDeclarationsInternal(
                 import_buf.clearRetainingCapacity();
                 try import_buf.appendSlice(trimmed_imp);
                 if (!ch.endsWith(trimmed_imp, ";")) try import_buf.append(';');
-                try processed_imports.append(try import_buf.toOwnedSlice());
+                try processed_imports.append(try alloc.dupe(u8, import_buf.items));
                 continue;
             }
 
@@ -1121,13 +1126,13 @@ fn processDeclarationsInternal(
                     import_buf.clearRetainingCapacity();
                     try import_buf.appendSlice(original);
                     if (!ch.endsWith(original, ";")) try import_buf.append(';');
-                    try processed_imports.append(try import_buf.toOwnedSlice());
+                    try processed_imports.append(try alloc.dupe(u8, import_buf.items));
                 } else if (context != null and context.?.requiresImport(parsed.source)) {
                     import_buf.clearRetainingCapacity();
                     try import_buf.appendSlice("import ");
                     try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
                     try import_buf.append(';');
-                    try processed_imports.append(try import_buf.toOwnedSlice());
+                    try processed_imports.append(try alloc.dupe(u8, import_buf.items));
                 }
                 continue;
             }
@@ -1192,7 +1197,7 @@ fn processDeclarationsInternal(
                 }
                 try import_buf.append(';');
 
-                try processed_imports.append(try import_buf.toOwnedSlice());
+                try processed_imports.append(try alloc.dupe(u8, import_buf.items));
             } else if (context != null and context.?.requiresImport(parsed.source)) {
                 import_buf.clearRetainingCapacity();
                 try import_buf.appendSlice("import ");
@@ -1202,7 +1207,7 @@ fn processDeclarationsInternal(
                     try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
                 }
                 try import_buf.append(';');
-                try processed_imports.append(try import_buf.toOwnedSlice());
+                try processed_imports.append(try alloc.dupe(u8, import_buf.items));
             }
         }
 

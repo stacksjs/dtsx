@@ -277,19 +277,29 @@ fn sourceOrder(_: void, left: *types.Declaration, right: *types.Declaration) boo
 }
 
 pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidates: *std.StringHashMap(types.Declaration)) Error!void {
-    var ordered = std.array_list.Managed(*types.Declaration).init(allocator);
-    defer ordered.deinit();
-    for (declarations) |*entry| try ordered.append(entry);
-    var values = candidates.valueIterator();
-    while (values.next()) |entry| try ordered.append(entry);
     var needed = false;
-    for (ordered.items) |entry| {
+    for (declarations) |*entry| {
         if (entry.kind == .variable_decl and (std.mem.indexOfScalar(u8, entry.value, '{') != null or std.mem.indexOfScalar(u8, entry.value, '[') != null)) {
             needed = true;
             break;
         }
     }
+    if (!needed) {
+        var check_values = candidates.valueIterator();
+        while (check_values.next()) |entry| {
+            if (entry.kind == .variable_decl and (std.mem.indexOfScalar(u8, entry.value, '{') != null or std.mem.indexOfScalar(u8, entry.value, '[') != null)) {
+                needed = true;
+                break;
+            }
+        }
+    }
     if (!needed) return;
+    var ordered = std.array_list.Managed(*types.Declaration).init(allocator);
+    defer ordered.deinit();
+    try ordered.ensureTotalCapacity(declarations.len + candidates.count());
+    for (declarations) |*entry| ordered.appendAssumeCapacity(entry);
+    var values = candidates.valueIterator();
+    while (values.next()) |entry| ordered.appendAssumeCapacity(entry);
     std.mem.sort(*types.Declaration, ordered.items, {}, sourceOrder);
     var constants = Constants.init(allocator);
     defer constants.deinit();
@@ -297,17 +307,24 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
     for (ordered.items) |entry| {
         if (std.mem.eql(u8, entry.name, "Symbol")) shadows_symbol = true;
     }
+    var current_snapshot: ?*const Constants = null;
+    var snapshot_dirty = true;
     for (ordered.items) |entry| {
         if (entry.kind != .variable_decl or entry.value.len == 0) continue;
         if (std.mem.indexOfScalar(u8, entry.value, '{') != null or std.mem.indexOfScalar(u8, entry.value, '[') != null) {
             if (constants.values.count() > 0 or constants.mutable_binding_types.count() > 0) {
-                const snapshot = try allocator.create(Constants);
-                snapshot.* = try constants.clone();
-                entry.computed_key_constants = snapshot;
+                if (snapshot_dirty or current_snapshot == null) {
+                    const snapshot = try allocator.create(Constants);
+                    snapshot.* = try constants.clone();
+                    current_snapshot = snapshot;
+                    snapshot_dirty = false;
+                }
+                entry.computed_key_constants = current_snapshot;
             }
         }
         if (std.mem.eql(u8, entry.type_annotation, "unique symbol") or std.mem.eql(u8, entry.type_annotation, "symbol")) {
             try constants.put(entry.name, .symbol);
+            snapshot_dirty = true;
             continue;
         }
         const trimmed_val = trim(entry.value);
@@ -316,6 +333,7 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
         // Fast path for `Symbol(...)` / `Symbol.for(...)` without tokenizing.
         if (!shadows_symbol and std.mem.startsWith(u8, trimmed_val, "Symbol") and trimmed_val.len > 6 and (trimmed_val[6] == '(' or trimmed_val[6] == '.')) {
             try constants.put(entry.name, .symbol);
+            snapshot_dirty = true;
             continue;
         }
         const is_const_unannotated = blk: {
@@ -327,18 +345,22 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
             if (constants.get(trimmed_val)) |alias_val| {
                 if (alias_val == .symbol) {
                     try constants.put(entry.name, .symbol);
+                    snapshot_dirty = true;
                     continue;
                 }
                 if (is_const_unannotated) {
                     try constants.put(entry.name, alias_val);
                     if (constants.mutable_binding_types.contains(trimmed_val))
                         try constants.mutable_binding_types.put(entry.name, if (alias_val == .text) "string" else "number");
+                    snapshot_dirty = true;
                 }
             } else if (is_const_unannotated) {
                 if (std.mem.eql(u8, trimmed_val, "true") or std.mem.eql(u8, trimmed_val, "false")) {
                     try constants.mutable_binding_types.put(entry.name, "boolean");
+                    snapshot_dirty = true;
                 } else if (constants.mutable_binding_types.get(trimmed_val)) |value_type| {
                     try constants.mutable_binding_types.put(entry.name, value_type);
+                    snapshot_dirty = true;
                 }
             }
             continue;
@@ -349,6 +371,7 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
                 if (try decoded(allocator, trimmed_val)) |value| {
                     try constants.put(entry.name, value);
                     try constants.mutable_binding_types.put(entry.name, "string");
+                    snapshot_dirty = true;
                 }
                 continue;
             }
@@ -356,6 +379,7 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
                 if (try parseNumber(allocator, trimmed_val)) |number| {
                     try constants.put(entry.name, .{ .number = number });
                     try constants.mutable_binding_types.put(entry.name, "number");
+                    snapshot_dirty = true;
                 }
                 continue;
             }
@@ -379,6 +403,7 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
         const symbol_call = !shadows_symbol and tokens.len > 1 and tokens[0].kind == .word and std.mem.eql(u8, trimmed_val[tokens[0].start..tokens[0].end], "Symbol") and (std.mem.eql(u8, trimmed_val[tokens[1].start..tokens[1].end], "(") or std.mem.eql(u8, trimmed_val[tokens[1].start..tokens[1].end], "."));
         if ((alias != null and alias.? == .symbol) or symbol_call) {
             try constants.put(entry.name, .symbol);
+            snapshot_dirty = true;
             continue;
         }
         if (!is_const_unannotated) continue;
@@ -387,12 +412,15 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
             const identifier = tokens.len == 1 and tokens[0].kind == .word;
             if (!identifier or constants.mutable_binding_types.contains(trimmed_val))
                 try constants.mutable_binding_types.put(entry.name, if (value == .text) "string" else "number");
+            snapshot_dirty = true;
         } else if (tokens.len == 1 and tokens[0].kind == .word) {
             const word = trimmed_val[tokens[0].start..tokens[0].end];
             if (std.mem.eql(u8, word, "true") or std.mem.eql(u8, word, "false")) {
                 try constants.mutable_binding_types.put(entry.name, "boolean");
+                snapshot_dirty = true;
             } else if (constants.mutable_binding_types.get(word)) |value_type| {
                 try constants.mutable_binding_types.put(entry.name, value_type);
+                snapshot_dirty = true;
             }
         }
     }
