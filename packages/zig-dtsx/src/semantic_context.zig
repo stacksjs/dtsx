@@ -100,10 +100,36 @@ pub fn resolveConstructorFields(s: *Scanner) !void {
             if (scope.exports.contains(name.*)) try qualified_annotated.put(try std.fmt.allocPrint(s.allocator, "{s}.{s}", .{ scope.path, name.* }), {});
         }
     }
+    var shadowed_builtins: u8 = 0;
+    for (s.declarations.items) |declaration| {
+        if (declaration.kind == .import_decl) {
+            if (declaration.parsed_import) |imp| {
+                if (imp.default_name) |n| {
+                    if (std.mem.eql(u8, n, "Set")) shadowed_builtins |= 1 else if (std.mem.eql(u8, n, "Map")) shadowed_builtins |= 2;
+                }
+                if (imp.namespace_name) |n| {
+                    if (std.mem.eql(u8, n, "Set")) shadowed_builtins |= 1 else if (std.mem.eql(u8, n, "Map")) shadowed_builtins |= 2;
+                }
+                for (imp.named_items) |raw| {
+                    const item = std.mem.trim(u8, raw, " \t\r\n");
+                    const local = if (std.mem.indexOf(u8, item, " as ")) |at| std.mem.trim(u8, item[at + 4 ..], " \t\r\n") else if (std.mem.startsWith(u8, item, "type ")) std.mem.trim(u8, item[5..], " \t\r\n") else item;
+                    if (std.mem.eql(u8, local, "Set")) shadowed_builtins |= 1 else if (std.mem.eql(u8, local, "Map")) shadowed_builtins |= 2;
+                }
+            }
+        } else if (declaration.kind != .type_decl and declaration.kind != .interface_decl and declaration.kind != .export_decl) {
+            if (std.mem.eql(u8, declaration.name, "Set")) shadowed_builtins |= 1 else if (std.mem.eql(u8, declaration.name, "Map")) shadowed_builtins |= 2;
+        }
+    }
+    candidates = s.non_exported_types.valueIterator();
+    while (candidates.next()) |declaration| {
+        if (declaration.kind != .type_decl and declaration.kind != .interface_decl and declaration.kind != .export_decl) {
+            if (std.mem.eql(u8, declaration.name, "Set")) shadowed_builtins |= 1 else if (std.mem.eql(u8, declaration.name, "Map")) shadowed_builtins |= 2;
+        }
+    }
     var types = std.StringHashMap([]const u8).init(s.allocator);
     defer types.deinit();
     for (s.constructor_fields.items) |field| {
-        try types.put(field.marker, if (field.binding) try annotatedBindingField(s, field, &annotated_bindings, &qualified_bindings, &qualified_annotated) else try inference.inferNewExpressionType(s.allocator, field.initializer, .{ .names = &names, .class_name = field.class_name, .namespaces = s.constructor_namespaces.items, .namespace = field.namespace, .qualified_bindings = &qualified_bindings }));
+        try types.put(field.marker, if (field.binding) try annotatedBindingField(s, field, &annotated_bindings, &qualified_bindings, &qualified_annotated) else try inference.inferNewExpressionType(s.allocator, field.initializer, .{ .names = &names, .class_name = field.class_name, .namespaces = s.constructor_namespaces.items, .namespace = field.namespace, .qualified_bindings = &qualified_bindings, .shadowed_builtins = shadowed_builtins }));
     }
     for (s.declarations.items) |*declaration| try resolveConstructorField(s, declaration, &types);
     candidates = s.non_exported_types.valueIterator();

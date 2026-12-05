@@ -3536,7 +3536,27 @@ fn inferBodySpreadType(alloc: std.mem.Allocator, expression: []const u8, paramet
 }
 
 /// Infer type from new expression
-pub const ConstructorScope = struct { names: *const std.StringHashMap(void), class_name: []const u8, namespaces: []const @import("semantic_context.zig").ConstructorNamespace, namespace: ?usize, qualified_bindings: *const std.StringHashMap(@import("semantic_context.zig").ConstructorBinding) };
+pub const ConstructorScope = struct {
+    names: *const std.StringHashMap(void),
+    class_name: []const u8,
+    namespaces: []const @import("semantic_context.zig").ConstructorNamespace,
+    namespace: ?usize,
+    qualified_bindings: *const std.StringHashMap(@import("semantic_context.zig").ConstructorBinding),
+    shadowed_builtins: u8 = 0,
+
+    pub fn isBuiltinShadowed(self: ConstructorScope, name: []const u8) bool {
+        const bit: u8 = if (std.mem.eql(u8, name, "Set")) 1 else if (std.mem.eql(u8, name, "Map")) 2 else 0;
+        if ((self.shadowed_builtins & bit) != 0) return true;
+        if (std.mem.eql(u8, self.class_name, name)) return true;
+        var current = self.namespace;
+        while (current) |index| {
+            const ns = self.namespaces[index];
+            if (ns.bindings.contains(name)) return true;
+            current = ns.parent;
+        }
+        return false;
+    }
+};
 
 fn nominalConstructor(alloc: std.mem.Allocator, scope: ConstructorScope, name: []const u8) InferError!bool {
     if (std.mem.eql(u8, scope.class_name, name)) return true;
@@ -3626,6 +3646,13 @@ pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope
     // Class bindings preserve private constructors and generic defaults;
     // value-only bindings require a projection from the constructor value.
     if (scope) |context| {
+        if (arguments.len == 0 and call_args.len >= 2) {
+            if (std.mem.eql(u8, constructor, "Map") and !context.isBuiltinShadowed("Map")) {
+                if (try inferMapLiteralArgs(alloc, call_args)) |inferred| return inferred;
+            } else if (std.mem.eql(u8, constructor, "Set") and !context.isBuiltinShadowed("Set")) {
+                if (try inferSetLiteralArgs(alloc, call_args)) |inferred| return inferred;
+            }
+        }
         const nominal = try nominalConstructor(alloc, context, constructor);
         return if (nominal) std.fmt.allocPrint(alloc, "{s}{s}", .{ constructor, arguments }) else std.fmt.allocPrint(alloc, "InstanceType<typeof {s}{s}>", .{ constructor, arguments });
     }

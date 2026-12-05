@@ -1672,7 +1672,7 @@ function inferTemplateLiteralType(value: string, isConst: boolean): string {
 /**
  * Infer type from new expression
  */
-export function inferNewExpressionType(value: string, nominal?: (name: string) => boolean): string {
+export function inferNewExpressionType(value: string, nominal?: (name: string) => boolean, isShadowed?: (name: string) => boolean): string {
   const tokens = tokenizeDeclarationSyntax(value)
   const text = (index: number): string => tokens[index] ? value.slice(tokens[index].start, tokens[index].end) : ''
   if (text(0) !== 'new' || tokens[1]?.kind !== 'word' || ['class', 'function', 'new', 'super'].includes(text(1))) return 'unknown'
@@ -1710,7 +1710,19 @@ export function inferNewExpressionType(value: string, nominal?: (name: string) =
   }
   // Class bindings have an instance name, including inaccessible constructors
   // and defaulted generics. Value-only bindings need an instance projection.
-  if (nominal) return nominal(constructor) ? constructor + argumentsText : `InstanceType<typeof ${constructor}${argumentsText}>`
+  if (nominal) {
+    if (!argumentsText && callArgs.length >= 2) {
+      if (constructor === 'Map' && !isShadowed?.('Map')) {
+        const inferred = inferMapLiteralArgs(callArgs)
+        if (inferred) return inferred
+      }
+      else if (constructor === 'Set' && !isShadowed?.('Set')) {
+        const inferred = inferSetLiteralArgs(callArgs)
+        if (inferred) return inferred
+      }
+    }
+    return nominal(constructor) ? constructor + argumentsText : `InstanceType<typeof ${constructor}${argumentsText}>`
+  }
   if (argumentsText) return constructor + argumentsText
   switch (constructor) {
     case 'Map': return inferMapLiteralArgs(callArgs) ?? 'Map<any, any>'

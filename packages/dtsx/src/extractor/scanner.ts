@@ -15,6 +15,7 @@ import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexStar
 import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyntaxTokens, tokenizeDeclarationSyntax } from '../module-references'
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
+import { extractAllImportedItems } from '../processor/imports'
 import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
@@ -4416,6 +4417,17 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         if (scope.exports.has(name) && scope.annotatedValues.has(name)) qualifiedAnnotatedBindings.add(qualified)
       }
     }
+    const shadowedBuiltins = new Set<string>()
+    for (const declaration of candidates) {
+      if (declaration.kind === 'import') {
+        for (const item of extractAllImportedItems(declaration.text)) {
+          if (item === 'Set' || item === 'Map') shadowedBuiltins.add(item)
+        }
+      }
+      else if (declaration.kind !== 'type' && declaration.kind !== 'interface' && declaration.kind !== 'export') {
+        if (declaration.name === 'Set' || declaration.name === 'Map') shadowedBuiltins.add(declaration.name)
+      }
+    }
     const types = new Map<string, string>()
     for (const field of constructorFields) {
       if (field.binding) {
@@ -4448,6 +4460,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           if (qualifiedBindings.has(qualifiedRoot)) return qualifiedBindings.get(qualified) === 'class'
         }
         return qualifiedBindings.has(name) ? qualifiedBindings.get(name) === 'class' : nominal.has(name)
+      }, (name) => {
+        if (shadowedBuiltins.has(name) || field.classes.includes(name)) return true
+        for (let index = field.namespaces.length - 1; index >= 0; index--) {
+          if (field.namespaces[index].bindings.has(name)) return true
+        }
+        return false
       }))
     }
     const resolve = (text: string): string => {
