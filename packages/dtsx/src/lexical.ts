@@ -92,7 +92,7 @@ function lineCommentStart(source: string, lineStart: number, upTo: number): numb
 }
 
 /** Punctuation after which an expression, including a regex, may start. */
-function isRegexPrefixCharacter(ch: number): boolean {
+export function isRegexPrefixCharacter(ch: number): boolean {
   return ch === CH_EQUAL || ch === CH_LPAREN || ch === CH_LBRACKET
     || ch === 33 /* ! */ || ch === 38 /* & */ || ch === 124 /* | */
     || ch === CH_QUESTION || ch === CH_COLON || ch === CH_COMMA
@@ -102,7 +102,7 @@ function isRegexPrefixCharacter(ch: number): boolean {
     || ch === 37 /* % */ || ch === CH_LANGLE || ch === CH_RANGLE
 }
 
-function isRegexPrefixWord(word: string): boolean {
+export function isRegexPrefixWord(word: string): boolean {
   return word === 'return' || word === 'typeof' || word === 'void'
     || word === 'delete' || word === 'throw' || word === 'new'
     || word === 'in' || word === 'of' || word === 'case'
@@ -110,118 +110,165 @@ function isRegexPrefixWord(word: string): boolean {
     || word === 'else' || word === 'do'
 }
 
+interface RegexScanResult {
+  regexAllowed: boolean
+  closesControlHeader: boolean
+  lineCommentStart?: number
+}
+
+let cachedRegexSource: string | undefined
+let cachedParentheses: boolean[] = []
+let cachedTemplateExpressions: number[] = []
+let cachedBraceDepth = 0
+let cachedInTemplate = false
+let cachedPrevious = ''
+let cachedBeforePrevious = ''
+let cachedRegexAllowed = true
+let cachedPos = 0
+let cachedLastEnd = -1
+let cachedLastResult: RegexScanResult = { regexAllowed: true, closesControlHeader: false }
+
+function resetRegexCursor(source: string): void {
+  cachedRegexSource = source
+  cachedParentheses = []
+  cachedTemplateExpressions = []
+  cachedBraceDepth = 0
+  cachedInTemplate = false
+  cachedPrevious = ''
+  cachedBeforePrevious = ''
+  cachedRegexAllowed = true
+  cachedPos = 0
+  cachedLastEnd = -1
+}
+
 /**
  * A control header's closing parenthesis starts a statement, whereas a call's
  * closing parenthesis ends an expression. Balance lexical tokens to distinguish
  * them, ignoring delimiters inside comments, strings, templates and regexes.
  * Closing parentheses and line-leading slashes need this contextual pass.
+ *
+ * Advances monotonically on the same source string to avoid O(N^2) rescans.
  */
-function scanRegexContext(source: string, end: number): { regexAllowed: boolean, closesControlHeader: boolean, lineCommentStart?: number } {
-  const parentheses: boolean[] = []
-  const templateExpressions: number[] = []
-  let braceDepth = 0
-  let inTemplate = false
-  let previous = ''
-  let beforePrevious = ''
-  let regexAllowed = true
-  let pos = 0
-  const token = (value: string, allowsRegex: boolean = false): void => {
-    beforePrevious = previous
-    previous = value
-    regexAllowed = allowsRegex
+function scanRegexContext(source: string, end: number): RegexScanResult {
+  if (cachedRegexSource !== source) {
+    resetRegexCursor(source)
   }
-  while (pos <= end) {
-    const ch = source.charCodeAt(pos)
-    if (inTemplate) {
-      if (ch === CH_BACKSLASH) { pos += 2; continue }
+  else if (cachedLastEnd === end) {
+    return cachedLastResult
+  }
+  else if (end < cachedPos) {
+    resetRegexCursor(source)
+  }
+  const token = (value: string, allowsRegex: boolean = false): void => {
+    cachedBeforePrevious = cachedPrevious
+    cachedPrevious = value
+    cachedRegexAllowed = allowsRegex
+  }
+  while (cachedPos <= end && cachedPos < source.length) {
+    const ch = source.charCodeAt(cachedPos)
+    if (cachedInTemplate) {
+      if (ch === CH_BACKSLASH) { cachedPos += 2; continue }
       if (ch === CH_BACKTICK) {
-        inTemplate = false
+        cachedInTemplate = false
         token('literal')
       }
-      else if (ch === CH_DOLLAR && source.charCodeAt(pos + 1) === CH_LBRACE) {
-        templateExpressions.push(braceDepth++)
-        inTemplate = false
+      else if (ch === CH_DOLLAR && source.charCodeAt(cachedPos + 1) === CH_LBRACE) {
+        cachedTemplateExpressions.push(cachedBraceDepth++)
+        cachedInTemplate = false
         token('{', true)
-        pos++
+        cachedPos++
       }
-      pos++
+      cachedPos++
       continue
     }
-    if (ch === CH_SPACE || ch === CH_TAB || ch === CH_LF || ch === CH_CR) { pos++; continue }
-    if (ch === CH_SLASH && source.charCodeAt(pos + 1) === CH_SLASH) {
-      const newline = source.indexOf('\n', pos + 2)
-      if (newline === -1 || newline > end) return { regexAllowed, closesControlHeader: false, lineCommentStart: pos }
-      pos = newline === -1 ? source.length : newline + 1
+    if (ch === CH_SPACE || ch === CH_TAB || ch === CH_LF || ch === CH_CR) { cachedPos++; continue }
+    if (ch === CH_SLASH && source.charCodeAt(cachedPos + 1) === CH_SLASH) {
+      const newline = source.indexOf('\n', cachedPos + 2)
+      if (newline === -1 || newline > end) {
+        cachedLastEnd = end
+        cachedLastResult = { regexAllowed: cachedRegexAllowed, closesControlHeader: false, lineCommentStart: cachedPos }
+        return cachedLastResult
+      }
+      cachedPos = newline + 1
       continue
     }
-    if (ch === CH_SLASH && source.charCodeAt(pos + 1) === CH_STAR) {
-      const close = source.indexOf('*/', pos + 2)
-      pos = close === -1 ? source.length : close + 2
+    if (ch === CH_SLASH && source.charCodeAt(cachedPos + 1) === CH_STAR) {
+      const close = source.indexOf('*/', cachedPos + 2)
+      cachedPos = close === -1 ? source.length : close + 2
       continue
     }
     if (ch === CH_SQUOTE || ch === CH_DQUOTE) {
       const quote = ch
-      pos++
-      while (pos < source.length) {
-        const next = source.charCodeAt(pos++)
-        if (next === CH_BACKSLASH) pos++
+      cachedPos++
+      while (cachedPos < source.length) {
+        const next = source.charCodeAt(cachedPos++)
+        if (next === CH_BACKSLASH) cachedPos++
         else if (next === quote) break
       }
       token('literal')
       continue
     }
-    if (ch === CH_BACKTICK) { inTemplate = true; pos++; continue }
+    if (ch === CH_BACKTICK) { cachedInTemplate = true; cachedPos++; continue }
     // Private identifiers are one value token, even when their name is a keyword.
-    if (isIdentStart(ch) || (ch === CH_HASH && isIdentStart(source.charCodeAt(pos + 1)))) {
-      const start = pos++
-      while (isIdentChar(source.charCodeAt(pos))) pos++
-      const word = source.slice(start, pos)
-      token(word, previous !== '.' && isRegexPrefixWord(word))
+    if (isIdentStart(ch) || (ch === CH_HASH && isIdentStart(source.charCodeAt(cachedPos + 1)))) {
+      const start = cachedPos++
+      while (isIdentChar(source.charCodeAt(cachedPos))) cachedPos++
+      const word = source.slice(start, cachedPos)
+      token(word, cachedPrevious !== '.' && isRegexPrefixWord(word))
       continue
     }
-    if ((ch === 43 /* + */ || ch === 45 /* - */) && source.charCodeAt(pos + 1) === ch) {
+    if ((ch === 43 /* + */ || ch === 45 /* - */) && source.charCodeAt(cachedPos + 1) === ch) {
       // Prefix operators still require a value; postfix operators finish one.
-      token(source.slice(pos, pos + 2), regexAllowed)
-      pos += 2
+      token(source.slice(cachedPos, cachedPos + 2), cachedRegexAllowed)
+      cachedPos += 2
       continue
     }
-    if (ch === 33 /* ! */ && source.charCodeAt(pos + 1) !== 61 /* = */) {
+    if (ch === 33 /* ! */ && source.charCodeAt(cachedPos + 1) !== 61 /* = */) {
       // Unary negation needs an operand; a TS non-null assertion follows one.
-      token('!', regexAllowed)
-      pos++
+      token('!', cachedRegexAllowed)
+      cachedPos++
       continue
     }
     if (ch === CH_LPAREN) {
-      const control = beforePrevious !== '.' && (previous === 'if' || previous === 'while'
-        || previous === 'for' || previous === 'with' || previous === 'switch'
-        || previous === 'catch' || (previous === 'await' && beforePrevious === 'for'))
-      parentheses.push(control)
+      const control = cachedBeforePrevious !== '.' && (cachedPrevious === 'if' || cachedPrevious === 'while'
+        || cachedPrevious === 'for' || cachedPrevious === 'with' || cachedPrevious === 'switch'
+        || cachedPrevious === 'catch' || (cachedPrevious === 'await' && cachedBeforePrevious === 'for'))
+      cachedParentheses.push(control)
       token('(', true)
+      cachedPos++
+      continue
     }
-    else if (ch === 41 /* ) */) {
-      const control = parentheses.pop() ?? false
-      if (pos === end) return { regexAllowed: control, closesControlHeader: control }
+    if (ch === 41 /* ) */) {
+      const control = cachedParentheses.pop() ?? false
+      const at = cachedPos
       token(')', control)
+      cachedPos++
+      if (at === end) {
+        cachedLastEnd = end
+        cachedLastResult = { regexAllowed: control, closesControlHeader: control }
+        return cachedLastResult
+      }
+      continue
     }
-    else if (ch === CH_SLASH && regexAllowed) {
-      pos = skipRegexLiteral(source, pos)
+    if (ch === CH_SLASH && cachedRegexAllowed) {
+      cachedPos = skipRegexLiteral(source, cachedPos)
       token('literal')
       continue
     }
-    else {
-      if (ch === CH_LBRACE) braceDepth++
-      else if (ch === CH_RBRACE) {
-        braceDepth--
-        if (templateExpressions.at(-1) === braceDepth) {
-          templateExpressions.pop()
-          inTemplate = true
-        }
+    if (ch === CH_LBRACE) cachedBraceDepth++
+    else if (ch === CH_RBRACE) {
+      cachedBraceDepth--
+      if (cachedTemplateExpressions.at(-1) === cachedBraceDepth) {
+        cachedTemplateExpressions.pop()
+        cachedInTemplate = true
       }
-      token(source[pos], ch === CH_SLASH || isRegexPrefixCharacter(ch))
     }
-    pos++
+    token(source[cachedPos], ch === CH_SLASH || isRegexPrefixCharacter(ch))
+    cachedPos++
   }
-  return { regexAllowed, closesControlHeader: false }
+  cachedLastEnd = end
+  cachedLastResult = { regexAllowed: cachedRegexAllowed, closesControlHeader: false }
+  return cachedLastResult
 }
 
 /** Check if `/` at current pos is the start of a regex literal (not division). */

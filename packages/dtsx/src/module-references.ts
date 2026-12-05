@@ -1,5 +1,5 @@
 /** Shared grammatical module literals for graph discovery and declaration rewriting. */
-import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexStart, skipRegexLiteral } from './lexical'
+import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexPrefixCharacter, isRegexPrefixWord, skipRegexLiteral } from './lexical'
 
 export interface SyntaxToken {
   start: number
@@ -51,6 +51,16 @@ export function tokenizeDeclarationSyntax(source: string): SyntaxToken[] {
   function code_(substitution = false): void {
     let braces = 0
     let jsxDepth = 0
+    const parentheses: boolean[] = []
+    let previous = substitution ? '{' : ''
+    let beforePrevious = ''
+    let regexAllowed = true
+    let skipDoubleAt = -1
+    const onLiteral = (): void => {
+      beforePrevious = previous
+      previous = 'literal'
+      regexAllowed = false
+    }
     while (position < length) {
       const start = position
       const code = source.charCodeAt(position)
@@ -61,6 +71,7 @@ export function tokenizeDeclarationSyntax(source: string): SyntaxToken[] {
           if (tag.delta < 0) {
             position = tag.end + 1
             tokens.push({ start, end: position, kind: 'literal' })
+            onLiteral()
             continue
           }
         }
@@ -79,14 +90,16 @@ export function tokenizeDeclarationSyntax(source: string): SyntaxToken[] {
           position = end === -1 ? length : end + 2
           continue
         }
-        if (!jsxSyntaxSlashes.has(position) && isRegexStart(source, position, tokens.at(-1)?.end ?? 0)) {
+        if (!jsxSyntaxSlashes.has(position) && regexAllowed) {
           position = skipRegexLiteral(source, position)
           tokens.push({ start, end: position, kind: 'literal' })
+          onLiteral()
           continue
         }
       }
       else if (code === 96) {
         template()
+        onLiteral()
         continue
       }
       else if (code === 34 || code === 39) {
@@ -98,14 +111,55 @@ export function tokenizeDeclarationSyntax(source: string): SyntaxToken[] {
           else if (next === code) { closed = true; break }
         }
         tokens.push({ start, end: Math.min(position, length), kind: closed ? 'quoted' : 'literal' })
+        onLiteral()
         continue
       }
       else if (isIdentStart(code)) {
         while (isIdentChar(source.charCodeAt(++position))) {}
+        const word = source.slice(start, position)
         tokens.push({ start, end: position, kind: 'word' })
+        const allows = previous !== '.' && previous !== '#' && isRegexPrefixWord(word)
+        beforePrevious = previous
+        previous = word
+        regexAllowed = allows
         continue
       }
       tokens.push({ start, end: ++position, kind: 'punctuation' })
+      if (skipDoubleAt === start) {
+        skipDoubleAt = -1
+      }
+      else {
+        skipDoubleAt = -1
+        if ((code === 43 /* + */ || code === 45 /* - */) && start + 1 < length && source.charCodeAt(start + 1) === code) {
+          beforePrevious = previous
+          previous = source.slice(start, start + 2)
+          skipDoubleAt = start + 1
+        }
+        else if (code === 33 /* ! */ && (start + 1 >= length || source.charCodeAt(start + 1) !== 61 /* = */)) {
+          beforePrevious = previous
+          previous = '!'
+        }
+        else if (code === 40 /* ( */) {
+          const control = beforePrevious !== '.' && beforePrevious !== '#' && (previous === 'if' || previous === 'while'
+            || previous === 'for' || previous === 'with' || previous === 'switch'
+            || previous === 'catch' || (previous === 'await' && beforePrevious === 'for'))
+          parentheses.push(control)
+          beforePrevious = previous
+          previous = '('
+          regexAllowed = true
+        }
+        else if (code === 41 /* ) */) {
+          const control = parentheses.pop() ?? false
+          beforePrevious = previous
+          previous = ')'
+          regexAllowed = control
+        }
+        else {
+          beforePrevious = previous
+          previous = source[start]
+          regexAllowed = code === 47 /* / */ || isRegexPrefixCharacter(code)
+        }
+      }
       if (substitution) {
         if (code === 123) braces++
         else if (code === 125) {

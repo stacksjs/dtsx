@@ -6,6 +6,10 @@ const ch = @import("char_utils.zig");
 /// block comments and line comments (a `//` inside a quoted string on the
 /// same line is not a comment). Mirrors the TypeScript emitter.
 fn previousCodeIndex(source: []const u8, from: isize) isize {
+    return previousCodeIndexWithCursor(source, from, null);
+}
+
+fn previousCodeIndexWithCursor(source: []const u8, from: isize, cursor: ?*RegexCursor) isize {
     var p = from;
     while (true) {
         while (p >= 0 and ch.isWhitespace(source[@intCast(p)])) p -= 1;
@@ -19,7 +23,7 @@ fn previousCodeIndex(source: []const u8, from: isize) isize {
         }
         // Inside a line comment: its line has a `//` before `at`.
         const line_start = if (std.mem.lastIndexOfAny(u8, source[0..at], "\r\n")) |nl| nl + 1 else 0;
-        if (lineCommentStart(source, line_start, at)) |comment| {
+        if (lineCommentStart(source, line_start, at, cursor)) |comment| {
             p = @as(isize, @intCast(comment)) - 1;
             continue;
         }
@@ -27,15 +31,28 @@ fn previousCodeIndex(source: []const u8, from: isize) isize {
     }
 }
 
-fn lineCommentStart(source: []const u8, line_start: usize, up_to: usize) ?usize {
+fn lineCommentStart(source: []const u8, line_start: usize, up_to: usize, cursor: ?*RegexCursor) ?usize {
     if (std.mem.indexOf(u8, source[line_start .. up_to + 1], "//") == null) return null;
+    if (cursor) |c| return c.advanceTo(source, up_to).line_comment_start;
     return scanRegexContext(source, up_to).line_comment_start;
 }
 
 fn isRegexPrefixWord(word: []const u8) bool {
-    const words = [_][]const u8{ "return", "typeof", "void", "delete", "throw", "new", "in", "of", "case", "instanceof", "yield", "await", "else", "do" };
-    for (words) |candidate| if (std.mem.eql(u8, word, candidate)) return true;
-    return false;
+    if (word.len < 2 or word.len > 10) return false;
+    return switch (word[0]) {
+        'r' => std.mem.eql(u8, word, "return"),
+        't' => std.mem.eql(u8, word, "typeof") or std.mem.eql(u8, word, "throw"),
+        'v' => std.mem.eql(u8, word, "void"),
+        'd' => std.mem.eql(u8, word, "delete") or std.mem.eql(u8, word, "do"),
+        'n' => std.mem.eql(u8, word, "new"),
+        'i' => std.mem.eql(u8, word, "in") or std.mem.eql(u8, word, "instanceof"),
+        'o' => std.mem.eql(u8, word, "of"),
+        'c' => std.mem.eql(u8, word, "case"),
+        'y' => std.mem.eql(u8, word, "yield"),
+        'a' => std.mem.eql(u8, word, "await"),
+        'e' => std.mem.eql(u8, word, "else"),
+        else => false,
+    };
 }
 
 fn isRegexPrefixByte(c: u8) bool {
@@ -90,156 +107,287 @@ const RegexContext = struct {
     line_comment_start: ?usize = null,
 };
 
-fn scanRegexContext(source: []const u8, end: usize) RegexContext {
-    var parentheses: ContextStack(bool, 256) = .{};
-    defer parentheses.deinit();
-    var template_expressions: ContextStack(i64, 64) = .{};
-    defer template_expressions.deinit();
-    var brace_depth: i64 = 0;
-    var in_template = false;
-    var previous: []const u8 = "";
-    var before_previous: []const u8 = "";
-    var regex_allowed = true;
-    var pos: usize = 0;
-    while (pos <= end and pos < source.len) {
-        const c = source[pos];
-        if (in_template) {
-            if (c == '\\') {
-                pos += 2;
+/// O(1)-per-token regex context tracker for forward tokenizers (such as
+/// `module_specifiers.scanCode`), avoiding O(N^2) rescans from byte 0 on
+/// division after `)`, `!`, `++`, or `--`.
+pub const RegexTracker = struct {
+    parentheses: ContextStack(bool, 256) = .{},
+    previous: []const u8 = "",
+    before_previous: []const u8 = "",
+    regex_allowed: bool = true,
+    skip_double_at: ?usize = null,
+
+    pub fn deinit(self: *RegexTracker) void {
+        self.parentheses.deinit();
+    }
+
+    pub inline fn onLiteral(self: *RegexTracker) void {
+        self.before_previous = self.previous;
+        self.previous = "literal";
+        self.regex_allowed = false;
+    }
+
+    pub inline fn onWord(self: *RegexTracker, word: []const u8) void {
+        const allows = !std.mem.eql(u8, self.previous, ".") and !std.mem.eql(u8, self.previous, "#") and isRegexPrefixWord(word);
+        self.before_previous = self.previous;
+        self.previous = word;
+        self.regex_allowed = allows;
+    }
+
+    pub inline fn onPunctuation(self: *RegexTracker, source: []const u8, start: usize) void {
+        if (self.skip_double_at) |skip_at| {
+            if (skip_at == start) {
+                self.skip_double_at = null;
+                return;
+            }
+            self.skip_double_at = null;
+        }
+        const c = source[start];
+        if ((c == '+' or c == '-') and start + 1 < source.len and source[start + 1] == c) {
+            self.before_previous = self.previous;
+            self.previous = source[start .. start + 2];
+            self.skip_double_at = start + 1;
+            return;
+        }
+        if (c == '!' and (start + 1 == source.len or source[start + 1] != '=')) {
+            self.before_previous = self.previous;
+            self.previous = "!";
+            return;
+        }
+        if (c == '(') {
+            const control = !std.mem.eql(u8, self.before_previous, ".") and !std.mem.eql(u8, self.before_previous, "#") and (std.mem.eql(u8, self.previous, "if") or
+                std.mem.eql(u8, self.previous, "while") or std.mem.eql(u8, self.previous, "for") or
+                std.mem.eql(u8, self.previous, "with") or std.mem.eql(u8, self.previous, "switch") or
+                std.mem.eql(u8, self.previous, "catch") or
+                (std.mem.eql(u8, self.previous, "await") and std.mem.eql(u8, self.before_previous, "for")));
+            self.parentheses.push(control);
+            self.before_previous = self.previous;
+            self.previous = "(";
+            self.regex_allowed = true;
+            return;
+        }
+        if (c == ')') {
+            const control = self.parentheses.pop() orelse false;
+            self.before_previous = self.previous;
+            self.previous = ")";
+            self.regex_allowed = control;
+            return;
+        }
+        self.before_previous = self.previous;
+        self.previous = source[start .. start + 1];
+        self.regex_allowed = c == '/' or isRegexPrefixByte(c);
+    }
+};
+
+/// Resumable regex context scanner so repeated monotonic `isRegexStart` queries
+/// advance from the last scanned offset instead of re-lexing from byte 0.
+pub const RegexCursor = struct {
+    parentheses: ContextStack(bool, 256) = .{},
+    template_expressions: ContextStack(i64, 64) = .{},
+    brace_depth: i64 = 0,
+    in_template: bool = false,
+    previous: []const u8 = "",
+    before_previous: []const u8 = "",
+    regex_allowed: bool = true,
+    pos: usize = 0,
+    last_end: ?usize = null,
+    last_result: RegexContext = .{},
+
+    pub fn deinit(self: *RegexCursor) void {
+        self.parentheses.deinit();
+        self.template_expressions.deinit();
+    }
+
+    fn reset(self: *RegexCursor) void {
+        self.parentheses.count = 0;
+        self.parentheses.overflow.clearRetainingCapacity();
+        self.template_expressions.count = 0;
+        self.template_expressions.overflow.clearRetainingCapacity();
+        self.brace_depth = 0;
+        self.in_template = false;
+        self.previous = "";
+        self.before_previous = "";
+        self.regex_allowed = true;
+        self.pos = 0;
+        self.last_end = null;
+    }
+
+    pub fn advanceTo(self: *RegexCursor, source: []const u8, end: usize) RegexContext {
+        if (self.last_end) |le| {
+            if (le == end) return self.last_result;
+        }
+        if (end < self.pos) self.reset();
+        while (self.pos <= end and self.pos < source.len) {
+            const c = source[self.pos];
+            if (self.in_template) {
+                if (c == '\\') {
+                    self.pos += 2;
+                    continue;
+                }
+                if (c == '`') {
+                    self.in_template = false;
+                    self.before_previous = self.previous;
+                    self.previous = "literal";
+                    self.regex_allowed = false;
+                } else if (c == '$' and self.pos + 1 < source.len and source[self.pos + 1] == '{') {
+                    self.template_expressions.push(self.brace_depth);
+                    self.brace_depth += 1;
+                    self.in_template = false;
+                    self.before_previous = self.previous;
+                    self.previous = "{";
+                    self.regex_allowed = true;
+                    self.pos += 1;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if (ch.isWhitespace(c)) {
+                self.pos += 1;
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < source.len and source[self.pos + 1] == '/') {
+                const newline = ch.lineCommentEnd(source, self.pos + 2);
+                if (newline > end) {
+                    const res = RegexContext{ .regex_allowed = self.regex_allowed, .line_comment_start = self.pos };
+                    self.last_end = end;
+                    self.last_result = res;
+                    return res;
+                }
+                self.pos = @min(newline + 1, source.len);
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < source.len and source[self.pos + 1] == '*') {
+                self.pos = if (std.mem.indexOfPos(u8, source, self.pos + 2, "*/")) |close| close + 2 else source.len;
+                continue;
+            }
+            if (c == '\'' or c == '"') {
+                self.pos += 1;
+                while (self.pos < source.len) {
+                    const next = source[self.pos];
+                    self.pos += 1;
+                    if (next == '\\') {
+                        self.pos += 1;
+                    } else if (next == c) break;
+                }
+                self.before_previous = self.previous;
+                self.previous = "literal";
+                self.regex_allowed = false;
                 continue;
             }
             if (c == '`') {
-                in_template = false;
-                before_previous = previous;
-                previous = "literal";
-                regex_allowed = false;
-            } else if (c == '$' and pos + 1 < source.len and source[pos + 1] == '{') {
-                template_expressions.push(brace_depth);
-                brace_depth += 1;
-                in_template = false;
-                before_previous = previous;
-                previous = "{";
-                regex_allowed = true;
-                pos += 1;
+                self.in_template = true;
+                self.pos += 1;
+                continue;
             }
-            pos += 1;
-            continue;
-        }
-        if (ch.isWhitespace(c)) {
-            pos += 1;
-            continue;
-        }
-        if (c == '/' and pos + 1 < source.len and source[pos + 1] == '/') {
-            const newline = ch.lineCommentEnd(source, pos + 2);
-            if (newline > end) return .{ .regex_allowed = regex_allowed, .line_comment_start = pos };
-            pos = @min(newline + 1, source.len);
-            continue;
-        }
-        if (c == '/' and pos + 1 < source.len and source[pos + 1] == '*') {
-            pos = if (std.mem.indexOfPos(u8, source, pos + 2, "*/")) |close| close + 2 else source.len;
-            continue;
-        }
-        if (c == '\'' or c == '"') {
-            pos += 1;
-            while (pos < source.len) {
-                const next = source[pos];
-                pos += 1;
-                if (next == '\\') {
-                    pos += 1;
-                } else if (next == c) break;
+            if (ch.isIdentStart(c) or (c == '#' and self.pos + 1 < source.len and ch.isIdentStart(source[self.pos + 1]))) {
+                const start = self.pos;
+                self.pos += 1;
+                while (self.pos < source.len and ch.isIdentChar(source[self.pos])) self.pos += 1;
+                const word = source[start..self.pos];
+                const allows = !std.mem.eql(u8, self.previous, ".") and isRegexPrefixWord(word);
+                self.before_previous = self.previous;
+                self.previous = word;
+                self.regex_allowed = allows;
+                continue;
             }
-            before_previous = previous;
-            previous = "literal";
-            regex_allowed = false;
-            continue;
-        }
-        if (c == '`') {
-            in_template = true;
-            pos += 1;
-            continue;
-        }
-        // Private identifiers are one value token, even when named like a keyword.
-        if (ch.isIdentStart(c) or (c == '#' and pos + 1 < source.len and ch.isIdentStart(source[pos + 1]))) {
-            const start = pos;
-            pos += 1;
-            while (pos < source.len and ch.isIdentChar(source[pos])) pos += 1;
-            const word = source[start..pos];
-            const allows = !std.mem.eql(u8, previous, ".") and isRegexPrefixWord(word);
-            before_previous = previous;
-            previous = word;
-            regex_allowed = allows;
-            continue;
-        }
-        if ((c == '+' or c == '-') and pos + 1 < source.len and source[pos + 1] == c) {
-            before_previous = previous;
-            previous = source[pos .. pos + 2];
-            pos += 2;
-            continue;
-        }
-        if (c == '!' and (pos + 1 == source.len or source[pos + 1] != '=')) {
-            before_previous = previous;
-            previous = "!";
-            pos += 1;
-            continue;
-        }
-        if (c == '(') {
-            const control = !std.mem.eql(u8, before_previous, ".") and (std.mem.eql(u8, previous, "if") or
-                std.mem.eql(u8, previous, "while") or std.mem.eql(u8, previous, "for") or
-                std.mem.eql(u8, previous, "with") or std.mem.eql(u8, previous, "switch") or
-                std.mem.eql(u8, previous, "catch") or
-                (std.mem.eql(u8, previous, "await") and std.mem.eql(u8, before_previous, "for")));
-            parentheses.push(control);
-            before_previous = previous;
-            previous = "(";
-            regex_allowed = true;
-        } else if (c == ')') {
-            const control = parentheses.pop() orelse false;
-            if (pos == end) return .{ .regex_allowed = control, .closes_control_header = control };
-            before_previous = previous;
-            previous = ")";
-            regex_allowed = control;
-        } else if (c == '/' and regex_allowed) {
-            pos = skipRegex(source, pos);
-            before_previous = previous;
-            previous = "literal";
-            regex_allowed = false;
-            continue;
-        } else {
+            if ((c == '+' or c == '-') and self.pos + 1 < source.len and source[self.pos + 1] == c) {
+                self.before_previous = self.previous;
+                self.previous = source[self.pos .. self.pos + 2];
+                self.pos += 2;
+                continue;
+            }
+            if (c == '!' and (self.pos + 1 == source.len or source[self.pos + 1] != '=')) {
+                self.before_previous = self.previous;
+                self.previous = "!";
+                self.pos += 1;
+                continue;
+            }
+            if (c == '(') {
+                const control = !std.mem.eql(u8, self.before_previous, ".") and (std.mem.eql(u8, self.previous, "if") or
+                    std.mem.eql(u8, self.previous, "while") or std.mem.eql(u8, self.previous, "for") or
+                    std.mem.eql(u8, self.previous, "with") or std.mem.eql(u8, self.previous, "switch") or
+                    std.mem.eql(u8, self.previous, "catch") or
+                    (std.mem.eql(u8, self.previous, "await") and std.mem.eql(u8, self.before_previous, "for")));
+                self.parentheses.push(control);
+                self.before_previous = self.previous;
+                self.previous = "(";
+                self.regex_allowed = true;
+                self.pos += 1;
+                continue;
+            }
+            if (c == ')') {
+                const control = self.parentheses.pop() orelse false;
+                const at = self.pos;
+                self.before_previous = self.previous;
+                self.previous = ")";
+                self.regex_allowed = control;
+                self.pos += 1;
+                if (at == end) {
+                    const res = RegexContext{ .regex_allowed = control, .closes_control_header = control };
+                    self.last_end = end;
+                    self.last_result = res;
+                    return res;
+                }
+                continue;
+            }
+            if (c == '/' and self.regex_allowed) {
+                self.pos = skipRegex(source, self.pos);
+                self.before_previous = self.previous;
+                self.previous = "literal";
+                self.regex_allowed = false;
+                continue;
+            }
             if (c == '{') {
-                brace_depth += 1;
+                self.brace_depth += 1;
             } else if (c == '}') {
-                brace_depth -= 1;
-                if (template_expressions.last()) |template_depth| {
-                    if (template_depth == brace_depth) {
-                        _ = template_expressions.pop();
-                        in_template = true;
+                self.brace_depth -= 1;
+                if (self.template_expressions.last()) |template_depth| {
+                    if (template_depth == self.brace_depth) {
+                        _ = self.template_expressions.pop();
+                        self.in_template = true;
                     }
                 }
             }
-            before_previous = previous;
-            previous = source[pos .. pos + 1];
-            regex_allowed = c == '/' or isRegexPrefixByte(c);
+            self.before_previous = self.previous;
+            self.previous = source[self.pos .. self.pos + 1];
+            self.regex_allowed = c == '/' or isRegexPrefixByte(c);
+            self.pos += 1;
         }
-        pos += 1;
+        const res = RegexContext{ .regex_allowed = self.regex_allowed };
+        self.last_end = end;
+        self.last_result = res;
+        return res;
     }
-    return .{ .regex_allowed = regex_allowed };
+};
+
+fn scanRegexContext(source: []const u8, end: usize) RegexContext {
+    var cursor: RegexCursor = .{};
+    defer cursor.deinit();
+    return cursor.advanceTo(source, end);
 }
 
 pub fn isRegexStart(source: []const u8, position: usize) bool {
-    return isRegexAfter(source, previousCodeIndex(source, @as(isize, @intCast(position)) - 1));
+    return isRegexAfter(source, previousCodeIndex(source, @as(isize, @intCast(position)) - 1), null);
+}
+
+pub fn isRegexStartWithCursor(source: []const u8, position: usize, cursor: *RegexCursor) bool {
+    return isRegexAfter(source, previousCodeIndexWithCursor(source, @as(isize, @intCast(position)) - 1, cursor), cursor);
 }
 
 pub fn isRegexStartAfterToken(source: []const u8, token_end: usize) bool {
-    return isRegexAfter(source, @as(isize, @intCast(token_end)) - 1);
+    return isRegexAfter(source, @as(isize, @intCast(token_end)) - 1, null);
 }
 
-fn isRegexAfter(source: []const u8, p: isize) bool {
+fn isRegexAfter(source: []const u8, p: isize, cursor: ?*RegexCursor) bool {
     if (p < 0) return true; // start of file
     const prev = source[@intCast(p)];
     const at: usize = @intCast(p);
-    if (prev == '!' or ((prev == '+' or prev == '-') and at > 0 and source[at - 1] == prev))
-        return scanRegexContext(source, at).regex_allowed;
-    if (prev == ')') return scanRegexContext(source, at).closes_control_header;
+    if (prev == '!' or ((prev == '+' or prev == '-') and at > 0 and source[at - 1] == prev)) {
+        return if (cursor) |c| c.advanceTo(source, at).regex_allowed else scanRegexContext(source, at).regex_allowed;
+    }
+    if (prev == ')') {
+        return if (cursor) |c| c.advanceTo(source, at).closes_control_header else scanRegexContext(source, at).closes_control_header;
+    }
     // After these chars, `/` starts a regex
     if (prev == ch.CH_EQUAL or prev == ch.CH_LPAREN or prev == ch.CH_LBRACKET or
         prev == ch.CH_EXCL or prev == ch.CH_AMP or prev == ch.CH_PIPE or
@@ -259,7 +407,7 @@ fn isRegexAfter(source: []const u8, p: isize) bool {
         const word_end: usize = @intCast(p + 1);
         const word = source[word_start..word_end];
         // Member names and private identifiers end value expressions.
-        const before = previousCodeIndex(source, wp);
+        const before = previousCodeIndexWithCursor(source, wp, cursor);
         if (before >= 0 and (source[@intCast(before)] == '.' or source[@intCast(before)] == '#')) return false;
         // First-char dispatch to avoid many std.mem.eql calls per slash.
         if (word.len < 2 or word.len > 10) return false;

@@ -219,9 +219,11 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
     var jsx_depth: usize = 0;
     var i = position.*;
     defer position.* = i;
-    // End of the last real token. Regex detection looks back from here, so a
-    // comment between a token and `/` is not mistaken for preceding code.
+    // End of the last real token. JSX detection looks back from here, so a
+    // comment between a token and `<` is not mistaken for preceding code.
     var code_end = i;
+    var regex_tracker: lexical.RegexTracker = if (substitution) .{ .previous = "{", .regex_allowed = true } else .{};
+    defer regex_tracker.deinit();
     while (i < content.len) {
         const c = content[i];
         if (c == '<' and (jsx_depth > 0 or ((i + 1 >= content.len or content[i + 1] != '/') and lexical.canStartJsxAfterToken(content, code_end)))) {
@@ -232,6 +234,7 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                     i = tag.end + 1;
                     try sink.push(tok(start, i, .template));
                     code_end = i;
+                    regex_tracker.onLiteral();
                     continue;
                 }
             }
@@ -254,11 +257,12 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                     i = (blockCommentEnd(content, i + 2) orelse return error.InvalidContext) + 2;
                     continue;
                 }
-                if (!jsx_reader.isTagSlash(i) and lexical.isRegexStartAfterToken(content, code_end)) {
+                if (!jsx_reader.isTagSlash(i) and regex_tracker.regex_allowed) {
                     const start = i;
                     i = lexical.skipRegex(content, i);
                     try sink.push(tok(start, i, .template));
                     code_end = i;
+                    regex_tracker.onLiteral();
                     continue;
                 }
             },
@@ -267,6 +271,7 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                 try scanTemplate(sink, content, position, jsx_reader);
                 i = position.*;
                 code_end = i;
+                regex_tracker.onLiteral();
                 continue;
             },
             '\'', '"' => {
@@ -282,6 +287,7 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                 i = p + 1;
                 try sink.push(tok(start, i, .quoted));
                 code_end = i;
+                regex_tracker.onLiteral();
                 continue;
             },
             else => if (ident_start_table[c]) {
@@ -291,6 +297,7 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                 i = p;
                 try sink.push(tok(start, p, .word));
                 code_end = p;
+                regex_tracker.onWord(content[start..p]);
                 continue;
             },
         }
@@ -298,6 +305,7 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
         i += 1;
         try sink.push(tok(start, i, .punctuation));
         code_end = i;
+        regex_tracker.onPunctuation(content, start);
         if (substitution) {
             if (c == '{') braces += 1;
             if (c == '}') {

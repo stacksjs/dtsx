@@ -79,6 +79,7 @@ pub const Scanner = struct {
     initializer_type_reader: ?initializer_types.Reader = null,
     jsx_reader: ?lexical.JsxReader = null,
     jsx_syntax: ?bool = null,
+    regex_cursor: ?lexical.RegexCursor = null,
 
     pub fn init(allocator: Allocator, source: []const u8, keep_comments: bool, isolated_declarations: bool) Scanner {
         // Pre-size declarations: typical TS file has ~1 declaration per 200 bytes
@@ -102,6 +103,7 @@ pub const Scanner = struct {
     }
 
     pub fn deinit(self: *Scanner) void {
+        if (self.regex_cursor) |*cursor| cursor.deinit();
         if (self.jsx_reader) |*reader| reader.deinit();
         if (self.initializer_type_reader) |*reader| reader.deinit();
         if (self.source_tokens) |tokens| self.allocator.free(tokens);
@@ -367,8 +369,9 @@ pub const Scanner = struct {
     }
 
     /// Check if `/` at current pos starts a regex literal (not division).
-    pub fn isRegexStart(self: *const Scanner) bool {
-        return lexical.isRegexStart(self.source, self.pos);
+    pub fn isRegexStart(self: *Scanner) bool {
+        if (self.regex_cursor == null) self.regex_cursor = .{};
+        return lexical.isRegexStartWithCursor(self.source, self.pos, &self.regex_cursor.?);
     }
 
     /// Skip a regex literal /.../ including flags.
