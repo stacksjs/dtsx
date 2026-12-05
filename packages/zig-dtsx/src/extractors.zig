@@ -20,14 +20,27 @@ const Allocator = std.mem.Allocator;
 
 /// Extract leading JSDoc/block/single-line comments before position
 pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u8 {
-    if (!s.keep_comments) return null;
+    if (!s.keep_comments or decl_start == 0) return null;
 
     var p: isize = @as(isize, @intCast(decl_start)) - 1;
     while (p >= 0 and ch.isWhitespace(s.source[@intCast(p)])) p -= 1;
     if (p < 0) return null;
 
-    var comments = std.array_list.Managed([]const u8).init(s.allocator);
-    comments.ensureTotalCapacity(4) catch {};
+    // Fast-fail before touching any buffer: check if there's even a comment before decl_start.
+    {
+        const pu0: usize = @intCast(p);
+        const is_block_end = p >= 1 and s.source[pu0] == ch.CH_SLASH and s.source[pu0 - 1] == ch.CH_STAR;
+        if (!is_block_end) {
+            var ls0: usize = pu0;
+            while (ls0 > 0 and s.source[ls0 - 1] != ch.CH_LF) ls0 -= 1;
+            while (ls0 <= pu0 and (s.source[ls0] == ' ' or s.source[ls0] == '\t' or s.source[ls0] == '\r')) ls0 += 1;
+            if (ls0 + 1 > pu0 or s.source[ls0] != '/' or s.source[ls0 + 1] != '/') return null;
+        }
+    }
+
+    var inline_comments: [8][]const u8 = undefined;
+    var inline_len: usize = 0;
+    var overflow: ?std.array_list.Managed([]const u8) = null;
     var has_block_comment = false;
 
     while (p >= 0) {
@@ -35,12 +48,22 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
         // Check for block comment ending with */
         if (p >= 1 and s.source[pu] == ch.CH_SLASH and s.source[pu - 1] == ch.CH_STAR) {
             // Find matching `/*` opener — std.mem.lastIndexOf walks bytes via
-            // the optimized scanner path. Was a manual byte-by-byte loop walking
-            // backwards, which is O(N) for long block comments.
+            // the optimized scanner path.
             const search_end = pu - 1;
             const found = std.mem.lastIndexOf(u8, s.source[0..search_end], "/*");
             if (found) |su| {
-                comments.append(s.source[su .. pu + 1]) catch {};
+                const slice = s.source[su .. pu + 1];
+                if (overflow) |*ov| {
+                    ov.append(slice) catch {};
+                } else if (inline_len < inline_comments.len) {
+                    inline_comments[inline_len] = slice;
+                    inline_len += 1;
+                } else {
+                    var ov = std.array_list.Managed([]const u8).init(s.allocator);
+                    ov.appendSlice(&inline_comments) catch {};
+                    ov.append(slice) catch {};
+                    overflow = ov;
+                }
                 has_block_comment = true;
                 p = @as(isize, @intCast(su)) - 1;
                 while (p >= 0 and ch.isWhitespace(s.source[@intCast(p)])) p -= 1;
@@ -57,8 +80,10 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
         if (line_text.len >= 2 and line_text[0] == '/' and line_text[1] == '/') {
             if (has_block_comment) break;
 
-            var single_lines = std.array_list.Managed([]const u8).init(s.allocator);
-            single_lines.append(line_text) catch {};
+            var single_inline: [8][]const u8 = undefined;
+            var single_len: usize = 1;
+            single_inline[0] = line_text;
+            var single_overflow: ?std.array_list.Managed([]const u8) = null;
             p = @as(isize, @intCast(line_start)) - 1;
             while (p >= 0 and (s.source[@intCast(p)] == ch.CH_LF or s.source[@intCast(p)] == ch.CH_CR)) p -= 1;
 
@@ -67,7 +92,17 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
                 while (ls > 0 and s.source[ls - 1] != ch.CH_LF) ls -= 1;
                 const lt = ch.sliceTrimmed(s.source, ls, @as(usize, @intCast(p)) + 1);
                 if (lt.len >= 2 and lt[0] == '/' and lt[1] == '/') {
-                    single_lines.append(lt) catch {};
+                    if (single_overflow) |*so| {
+                        so.append(lt) catch {};
+                    } else if (single_len < single_inline.len) {
+                        single_inline[single_len] = lt;
+                        single_len += 1;
+                    } else {
+                        var so = std.array_list.Managed([]const u8).init(s.allocator);
+                        so.appendSlice(&single_inline) catch {};
+                        so.append(lt) catch {};
+                        single_overflow = so;
+                    }
                     p = @as(isize, @intCast(ls)) - 1;
                     while (p >= 0 and (s.source[@intCast(p)] == ch.CH_LF or s.source[@intCast(p)] == ch.CH_CR)) p -= 1;
                 } else if (lt.len == 0) {
@@ -78,36 +113,52 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
                 }
             }
 
-            // Single-line short-circuit: skip reverse + join when there's only one comment.
-            if (single_lines.items.len == 1) {
-                comments.append(single_lines.items[0]) catch {};
-                continue;
-            }
-
-            // Reverse and join with newlines
-            std.mem.reverse([]const u8, single_lines.items);
-            var total_len: usize = single_lines.items.len - 1; // newlines between
-            for (single_lines.items) |line| total_len += line.len;
-            const joined = s.allocator.alloc(u8, total_len) catch break;
-            var offset: usize = 0;
-            const last_idx = single_lines.items.len - 1;
-            for (single_lines.items, 0..) |line, i| {
-                @memcpy(joined[offset .. offset + line.len], line);
-                offset += line.len;
-                if (i < last_idx) {
-                    joined[offset] = '\n';
-                    offset += 1;
+            const lines_slice: []const []const u8 = if (single_overflow) |*so| so.items else single_inline[0..single_len];
+            const entry_text: []const u8 = if (lines_slice.len == 1) lines_slice[0] else blk: {
+                var total_len: usize = lines_slice.len - 1;
+                for (lines_slice) |line| total_len += line.len;
+                const joined = s.allocator.alloc(u8, total_len) catch break;
+                var offset: usize = 0;
+                var li: usize = lines_slice.len;
+                while (li > 0) {
+                    li -= 1;
+                    const line = lines_slice[li];
+                    @memcpy(joined[offset .. offset + line.len], line);
+                    offset += line.len;
+                    if (li > 0) {
+                        joined[offset] = '\n';
+                        offset += 1;
+                    }
                 }
+                break :blk joined;
+            };
+            if (overflow) |*ov| {
+                ov.append(entry_text) catch {};
+            } else if (inline_len < inline_comments.len) {
+                inline_comments[inline_len] = entry_text;
+                inline_len += 1;
+            } else {
+                var ov = std.array_list.Managed([]const u8).init(s.allocator);
+                ov.appendSlice(&inline_comments) catch {};
+                ov.append(entry_text) catch {};
+                overflow = ov;
             }
-            comments.append(joined) catch {};
             continue;
         }
         break;
     }
 
-    if (comments.items.len == 0) return null;
-    std.mem.reverse([]const u8, comments.items);
-    return comments.toOwnedSlice() catch null;
+    if (overflow) |*ov| {
+        if (ov.items.len == 0) return null;
+        std.mem.reverse([]const u8, ov.items);
+        return ov.toOwnedSlice() catch null;
+    }
+    if (inline_len == 0) return null;
+    const out = s.allocator.alloc([]const u8, inline_len) catch return null;
+    for (0..inline_len) |idx| {
+        out[idx] = inline_comments[inline_len - 1 - idx];
+    }
+    return out;
 }
 
 // ========================================================================
@@ -2176,8 +2227,8 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             continue;
         }
 
-        // A field's doc comment carries its @defaultValue.
-        s.member_leading_comments = extractLeadingComments(s, s.pos);
+        // Record member start offset; only extract leading comments if a field needs @defaultValue.
+        s.member_start_pos = s.pos;
 
         // Skip static blocks
         if (s.matchWord("static") and s.peekAfterWord("static") == ch.CH_LBRACE) {
@@ -2499,8 +2550,8 @@ fn skipAccessorBody(s: *Scanner) void {
 
 /// Handle method or property after reading member name
 fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_prefix: []const u8, is_static: bool, is_readonly: bool, is_generator: bool, is_abstract: bool, is_async: bool, members: *std.array_list.Managed([]const u8)) !void {
-    const leading_comments = s.member_leading_comments;
-    s.member_leading_comments = null;
+    const member_start_pos = s.member_start_pos;
+    s.member_start_pos = null;
     _ = is_abstract;
     s.skipWhitespaceAndComments();
     if (s.pos >= s.len) return;
@@ -2672,7 +2723,10 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
             try fields.put(key, field_type);
         }
         const opt_mark: []const u8 = if (is_optional) "?" else "";
-        const doc: []const u8 = if (s.keep_comments and !annotated and init_text.len > 0) try type_inf.classFieldDefaultDoc(s.allocator, leading_comments, init_text, prop_type) else "";
+        const doc: []const u8 = if (s.keep_comments and !annotated and init_text.len > 0) blk: {
+            const leading_comments = if (member_start_pos) |start_pos| extractLeadingComments(s, start_pos) else null;
+            break :blk try type_inf.classFieldDefaultDoc(s.allocator, leading_comments, init_text, prop_type);
+        } else "";
         // Direct alloc — fixed shape "<doc><prefix><name>[?]: <type>;".
         const prop_total = doc.len + mod_prefix.len + member_name.len + opt_mark.len + 2 + prop_type.len + 1;
         const prop_buf = try s.allocator.alloc(u8, prop_total);

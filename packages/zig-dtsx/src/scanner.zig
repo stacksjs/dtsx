@@ -66,8 +66,8 @@ pub const Scanner = struct {
     constructor_namespace: ?usize = null,
     occupied_constructor_markers: std.StringHashMapUnmanaged(void) = .empty,
     constructor_marker_names_loaded: bool = false,
-    /// Comments before the class member being read, for its `@defaultValue` doc.
-    member_leading_comments: ?[]const []const u8 = null,
+    /// Start offset of the class member being read, for lazy `@defaultValue` doc extraction.
+    member_start_pos: ?usize = null,
     class_receiver_static: bool = false,
     class_returns: ?*std.array_list.Managed(@import("semantic_context.zig").PendingReturn) = null,
     /// Whole-source declaration-syntax tokens, lexed once and shared by every
