@@ -185,7 +185,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
 fn readStdin(alloc: std.mem.Allocator) ![]const u8 {
     var buf = std.array_list.Managed(u8).init(alloc);
     errdefer buf.deinit();
-    var read_buf: [4096]u8 = undefined;
+    var read_buf: [64 * 1024]u8 = undefined;
     while (true) {
         const n = c.fread(&read_buf, 1, read_buf.len, getStdin());
         if (n == 0) {
@@ -786,14 +786,74 @@ fn optionValue(args: []const []const u8, index: *usize) ![]const u8 {
     return value;
 }
 
+const BatchFileItem = struct {
+    source: []const u8,
+    context: module_specifiers.WireContext,
+};
+
 const BatchRequest = struct {
     protocol: []const u8,
     version: u32,
-    files: []const struct {
-        source: []const u8,
-        context: module_specifiers.WireContext,
-    },
+    files: []const BatchFileItem,
 };
+
+const BatchFailureStage = enum { none, wire, emit };
+
+const BatchWorkerCtx = struct {
+    files: []const BatchFileItem,
+    results: [][]const u8,
+    failures: []?anyerror,
+    failure_stages: []BatchFailureStage,
+    delivered: *const std.StringHashMap([]const u8),
+    keep_comments: bool,
+    isolated_declarations: bool,
+};
+
+fn batchWorkerFn(ctx: BatchWorkerCtx) void {
+    const import_order = [_][]const u8{"bun"};
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer scratch.deinit();
+
+    for (ctx.files, 0..) |file, index| {
+        var context = module_specifiers.fromWire(file.context, file.source) catch |err| {
+            ctx.failures[index] = err;
+            ctx.failure_stages[index] = .wire;
+            continue;
+        };
+        defer context.deinit();
+        context.delivered_sources = ctx.delivered;
+
+        const a = scratch.allocator();
+        var scanner = Scanner.init(a, file.source, ctx.keep_comments, ctx.isolated_declarations);
+        scanner.inference_sources = context.wire.inferenceSources;
+        scanner.setSourceFilename(context.wire.sourceFile);
+        _ = scanner.scan() catch |err| {
+            ctx.failures[index] = err;
+            ctx.failure_stages[index] = .emit;
+            _ = scratch.reset(.retain_capacity);
+            continue;
+        };
+        const output = emitter.processScannedDeclarations(a, a, scanner.declarations.items, file.source, ctx.keep_comments, &import_order, &context, .{ .external_module = scanner.external_module }) catch |err| {
+            ctx.failures[index] = err;
+            ctx.failure_stages[index] = .emit;
+            _ = scratch.reset(.retain_capacity);
+            continue;
+        };
+        const json = std.json.Stringify.valueAlloc(std.heap.c_allocator, .{
+            .sourceFile = file.context.sourceFile,
+            .outputFile = file.context.outputFile,
+            .sourceHash = file.context.sourceHash,
+            .content = output,
+        }, .{}) catch |err| {
+            ctx.failures[index] = err;
+            ctx.failure_stages[index] = .emit;
+            _ = scratch.reset(.retain_capacity);
+            continue;
+        };
+        ctx.results[index] = json;
+        _ = scratch.reset(.retain_capacity);
+    }
+}
 
 fn batchPathIdentity(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
     if (builtin.os.tag != .windows) return path;
@@ -817,57 +877,82 @@ fn processBatchRequest(alloc: std.mem.Allocator, keep_comments: bool, isolated_d
     if (!std.mem.eql(u8, request.protocol, "zig-dtsx-project") or request.version != 1) return error.UnsupportedProjectProtocol;
     var delivered = std.StringHashMap([]const u8).init(alloc);
     defer delivered.deinit();
+    try delivered.ensureTotalCapacity(@intCast(request.files.len));
     var identities = std.heap.ArenaAllocator.init(alloc);
     defer identities.deinit();
     var source_ids = std.StringHashMap(void).init(identities.allocator());
     var output_ids = std.StringHashMap(void).init(identities.allocator());
-    // Validate all identities before emitting a response prefix.
+    try source_ids.ensureTotalCapacity(@intCast(request.files.len));
+    try output_ids.ensureTotalCapacity(@intCast(request.files.len));
+    // Validate unique source/output identities before starting workers.
     for (request.files) |file| {
-        var context = try module_specifiers.fromWire(file.context, file.source);
-        context.deinit();
         const source_id = try batchPathIdentity(identities.allocator(), file.context.sourceFile);
         const output_id = try batchPathIdentity(identities.allocator(), file.context.outputFile);
         if ((try source_ids.getOrPut(source_id)).found_existing or (try output_ids.getOrPut(output_id)).found_existing) return error.InvalidProjectRequest;
         try delivered.put(file.context.sourceFile, file.context.outputFile);
     }
-    try writeAll("{\"protocol\":\"zig-dtsx-project\",\"version\":1,\"files\":[");
-    for (request.files, 0..) |file, index| {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var context = try module_specifiers.fromWire(file.context, file.source);
-        defer context.deinit();
-        context.delivered_sources = &delivered;
-        var scanner = Scanner.init(a, file.source, keep_comments, isolated_declarations);
-        scanner.inference_sources = context.wire.inferenceSources;
-        scanner.setSourceFilename(context.wire.sourceFile);
-        _ = scanner.scan() catch |err| {
-            writeErr("error: ");
-            writeErr(file.context.sourceFile);
-            writeErr(": ");
-            writeErr(@errorName(err));
-            writeErr("\n");
-            return err;
-        };
-        const import_order = [_][]const u8{"bun"};
-        const output = emitter.processScannedDeclarations(a, a, scanner.declarations.items, file.source, keep_comments, &import_order, &context, .{ .external_module = scanner.external_module }) catch |err| {
-            writeErr("error: ");
-            writeErr(file.context.sourceFile);
-            writeErr(": ");
-            writeErr(@errorName(err));
-            writeErr("\n");
-            return err;
-        };
-        const json = try std.json.Stringify.valueAlloc(a, .{
-            .sourceFile = file.context.sourceFile,
-            .outputFile = file.context.outputFile,
-            .sourceHash = file.context.sourceHash,
-            .content = output,
-        }, .{});
-        if (index > 0) try writeAll(",");
-        try writeAll(json);
+
+    const results = try alloc.alloc([]const u8, request.files.len);
+    defer {
+        for (results) |item| {
+            if (item.len > 0) std.heap.c_allocator.free(item);
+        }
+        alloc.free(results);
     }
-    try writeAll("]}\n");
+    @memset(results, "");
+    const failures = try alloc.alloc(?anyerror, request.files.len);
+    defer alloc.free(failures);
+    @memset(failures, null);
+    const failure_stages = try alloc.alloc(BatchFailureStage, request.files.len);
+    defer alloc.free(failure_stages);
+    @memset(failure_stages, .none);
+
+    if (request.files.len > 0) {
+        const thread_count = projectThreadCount(request.files.len);
+        const contexts = try alloc.alloc(BatchWorkerCtx, thread_count);
+        defer alloc.free(contexts);
+        for (contexts, 0..) |*ctx, part| {
+            const range = partitionRange(request.files.len, thread_count, part);
+            ctx.* = .{
+                .files = request.files[range.start..range.end],
+                .results = results[range.start..range.end],
+                .failures = failures[range.start..range.end],
+                .failure_stages = failure_stages[range.start..range.end],
+                .delivered = &delivered,
+                .keep_comments = keep_comments,
+                .isolated_declarations = isolated_declarations,
+            };
+        }
+        try platform.runOnThreads(BatchWorkerCtx, batchWorkerFn, alloc, contexts);
+
+        // Preserve wire-validation precedence over scan/emit failures.
+        for (failures, failure_stages) |failure, stage| {
+            if (stage == .wire) {
+                if (failure) |err| return err;
+            }
+        }
+        for (request.files, failures, failure_stages) |file, failure, stage| {
+            if (stage == .emit) {
+                if (failure) |err| {
+                    writeErr("error: ");
+                    writeErr(file.context.sourceFile);
+                    writeErr(": ");
+                    writeErr(@errorName(err));
+                    writeErr("\n");
+                    return err;
+                }
+            }
+        }
+    }
+
+    const stdout = getStdout();
+    try writeStream(stdout, "{\"protocol\":\"zig-dtsx-project\",\"version\":1,\"files\":[");
+    for (results, 0..) |json, index| {
+        if (index > 0) try writeStream(stdout, ",");
+        try writeStream(stdout, json);
+    }
+    try writeStream(stdout, "]}\n");
+    if (c.fflush(stdout) != 0) return error.OutputWriteFailure;
 }
 
 fn run(alloc: std.mem.Allocator, args: []const []const u8) !void {

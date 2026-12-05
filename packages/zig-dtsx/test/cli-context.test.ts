@@ -118,7 +118,7 @@ for (const duplicate of ['sourceFile', 'outputFile'] as const) {
   }))
 }
 
-test('native batch failure after an emitted prefix has a nonzero status and identifies the failing source', () => directory(async (root) => {
+test('native batch failure aborts atomically with nonzero status and identifies the failing source', () => directory(async (root) => {
   const healthy = 'export interface Public { value: number }'
   const failed = 'let privateValue: number | undefined = 7; if (Math.random() > 0.5) { privateValue = undefined; } export const value = privateValue;'
   const first = { ...contextFor(root, healthy), augmentationImports: [], rewrites: [] }
@@ -127,8 +127,30 @@ test('native batch failure after an emitted prefix has a nonzero status and iden
   expect(result.exitCode).not.toBe(0)
   expect(result.stderr.toString()).toContain('DTSX_UNSUPPORTED_VALUE_FLOW')
   expect(result.stderr.toString()).toContain(second.sourceFile)
-  expect(result.stdout.toString()).toContain('"content"')
-  expect(() => JSON.parse(result.stdout.toString())).toThrow()
+  expect(result.stdout.byteLength).toBe(0)
+}))
+
+test('native batch emits 24 files in parallel in deterministic input order', () => directory(async (root) => {
+  const files = Array.from({ length: 24 }, (_, idx) => {
+    const source = `export const item${idx} = ${idx}\nexport function get${idx}(): number { return item${idx} }\n`
+    const context = {
+      ...contextFor(root, source),
+      sourceFile: join(root, `src/file-${idx}.ts`),
+      outputFile: join(root, `dist/file-${idx}.d.ts`),
+      augmentationImports: [],
+      rewrites: [],
+    }
+    return { source, context }
+  })
+  const result = invoke(root, ['--batch'], JSON.stringify({ protocol: 'zig-dtsx-project', version: 1, files }))
+  expect(result.exitCode, result.stderr.toString()).toBe(0)
+  const response = JSON.parse(result.stdout.toString()) as { files: Array<{ sourceFile: string, outputFile: string, content: string }> }
+  expect(response.files).toHaveLength(24)
+  for (let idx = 0; idx < 24; idx++) {
+    expect(response.files[idx].sourceFile).toBe(files[idx].context.sourceFile)
+    expect(response.files[idx].content).toContain(`export declare const item${idx}: ${idx};`)
+    expect(response.files[idx].content).toContain(`export declare function get${idx}(): number;`)
+  }
 }))
 
 for (const request of ['{', JSON.stringify({ protocol: 'other', version: 1, files: [] }), JSON.stringify({ protocol: 'zig-dtsx-project', version: 2, files: [] })]) {
