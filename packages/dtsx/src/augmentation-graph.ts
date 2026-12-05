@@ -83,22 +83,23 @@ export async function planAugmentationImports(
   let changed = true
   while (changed) {
     changed = false
-    for (const [file, node] of nodes) {
+    for (const [file] of nodes) {
       const visible = closure(file, current => nodes.get(current)?.declarations ?? [])
+      let parents: Map<string, { from: string, edge: Edge }> | undefined
       for (const [provider, augmentation] of nodes) {
         if (visible.has(provider) || !augmentation.augmentations.size || ![...augmentation.augmentations].some(target => visible.has(target))) continue
-        // Find a shortest original route. A cycle through an unrelated import
-        // must not retain that import merely because it can return here.
-        const pending = [file]
-        const parents = new Map<string, { from: string, edge: Edge }>()
-        const visited = new Set([file])
-        for (const current of pending) {
-          if (current === provider) break
-          for (const edge of nodes.get(current)!.edges) {
-            if (visited.has(edge.target)) continue
-            visited.add(edge.target)
-            parents.set(edge.target, { from: current, edge })
-            pending.push(edge.target)
+        // Find shortest original routes once per `file`, reused across all relevant providers.
+        if (!parents) {
+          parents = new Map<string, { from: string, edge: Edge }>()
+          const pending = [file]
+          const visited = new Set([file])
+          for (const current of pending) {
+            for (const edge of nodes.get(current)!.edges) {
+              if (visited.has(edge.target)) continue
+              visited.add(edge.target)
+              parents.set(edge.target, { from: current, edge })
+              pending.push(edge.target)
+            }
           }
         }
         if (!parents.has(provider)) continue

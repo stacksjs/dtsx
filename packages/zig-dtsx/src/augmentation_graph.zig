@@ -41,18 +41,25 @@ fn key(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
     return value;
 }
 
+fn normalizedResolvedKey(allocator: std.mem.Allocator, already_resolved: []const u8) ![]const u8 {
+    if (builtin.os.tag != .windows) return already_resolved;
+    const lowered = try allocator.dupe(u8, already_resolved);
+    for (lowered) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return lowered;
+}
+
 fn resolve(allocator: std.mem.Allocator, paths: *const std.StringHashMap(usize), from: []const u8, specifier: []const u8) !?usize {
     if (!std.mem.startsWith(u8, specifier, ".") and !std.fs.path.isAbsolute(specifier)) return null;
     const end = std.mem.indexOfAny(u8, specifier, "?#") orelse specifier.len;
     const candidate = try std.fs.path.resolveAlloc(allocator, &.{ std.fs.path.dirname(from) orelse "", specifier[0..end] });
-    if (paths.get(try key(allocator, candidate))) |index| return index;
+    if (paths.get(try normalizedResolvedKey(allocator, candidate))) |index| return index;
     if (std.mem.endsWith(u8, candidate, ".js")) {
         const source = try std.fmt.allocPrint(allocator, "{s}.ts", .{candidate[0 .. candidate.len - 3]});
-        if (paths.get(try key(allocator, source))) |index| return index;
+        if (paths.get(try normalizedResolvedKey(allocator, source))) |index| return index;
     }
     for ([_][]const u8{ ".ts", "/index.ts" }) |suffix| {
         const source = try std.fmt.allocPrint(allocator, "{s}{s}", .{ candidate, suffix });
-        if (paths.get(try key(allocator, source))) |index| return index;
+        if (paths.get(try normalizedResolvedKey(allocator, source))) |index| return index;
     }
     return null;
 }
@@ -201,6 +208,8 @@ pub fn plan(allocator: std.mem.Allocator, files: []const File, options: Options)
                         try pending.append(target);
                     }
                 }
+                // Run at most one shortest-path BFS from `start` per iteration, reused across all relevant providers.
+                var bfs_computed = false;
                 for (nodes, 0..) |provider, provider_index| {
                     if (visible[provider_index]) continue;
                     var relevant = false;
@@ -209,17 +218,20 @@ pub fn plan(allocator: std.mem.Allocator, files: []const File, options: Options)
                         break;
                     };
                     if (!relevant) continue;
-                    @memset(parents, null);
-                    parents[start] = .{ .from = start, .edge = 0 };
-                    pending.clearRetainingCapacity();
-                    try pending.append(start);
-                    cursor = 0;
-                    while (cursor < pending.items.len and parents[provider_index] == null) : (cursor += 1) {
-                        const current = pending.items[cursor];
-                        for (nodes[current].edges.items, 0..) |edge, edge_index| {
-                            if (parents[edge.target] != null) continue;
-                            parents[edge.target] = .{ .from = current, .edge = edge_index };
-                            try pending.append(edge.target);
+                    if (!bfs_computed) {
+                        bfs_computed = true;
+                        @memset(parents, null);
+                        parents[start] = .{ .from = start, .edge = 0 };
+                        pending.clearRetainingCapacity();
+                        try pending.append(start);
+                        cursor = 0;
+                        while (cursor < pending.items.len) : (cursor += 1) {
+                            const current = pending.items[cursor];
+                            for (nodes[current].edges.items, 0..) |edge, edge_index| {
+                                if (parents[edge.target] != null) continue;
+                                parents[edge.target] = .{ .from = current, .edge = edge_index };
+                                try pending.append(edge.target);
+                            }
                         }
                     }
                     if (parents[provider_index] == null) continue;

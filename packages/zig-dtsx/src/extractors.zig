@@ -1788,6 +1788,85 @@ pub fn extractVariable(s: *Scanner, decl_start: usize, kind: []const u8, is_expo
     };
 }
 
+/// Fast-path for simple callable variable initializers (`(...) =>`, `async (...) =>`,
+/// `function(...) {`, `async function(...) {`, or parenthesized non-callable `(expr)`).
+/// Returns `true` when handled without needing `s.readInitializerType()` (which triggers
+/// whole-file `sourceTokens()` lexing).
+fn trySkipSimpleCallableHeader(s: *Scanner) bool {
+    const saved = s.pos;
+    if (s.pos >= s.len) return true;
+    const c = s.source[s.pos];
+    if (c == ch.CH_LPAREN) {
+        _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+        s.skipWhitespaceAndComments();
+        if (s.pos + 1 < s.len and s.source[s.pos] == '=' and s.source[s.pos + 1] == '>') return true;
+        if (s.pos < s.len and s.source[s.pos] == ':') {
+            s.pos = saved;
+            return false;
+        }
+        // Not an arrow signature (e.g. parenthesized expression `(a + b)`): restore and skip readInitializerType.
+        s.pos = saved;
+        return true;
+    }
+    if (c == 'a' and s.matchWord("async")) {
+        s.pos += 5;
+        s.skipWhitespaceAndComments();
+        if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
+            _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+            s.skipWhitespaceAndComments();
+            if (s.pos + 1 < s.len and s.source[s.pos] == '=' and s.source[s.pos + 1] == '>') return true;
+            if (s.pos < s.len and s.source[s.pos] == ':') {
+                s.pos = saved;
+                return false;
+            }
+            s.pos = saved;
+            return true;
+        }
+        if (s.matchWord("function")) {
+            s.pos += 8;
+            s.skipWhitespaceAndComments();
+            if (s.pos < s.len and s.source[s.pos] == ch.CH_STAR) {
+                s.pos += 1;
+                s.skipWhitespaceAndComments();
+            }
+            if (s.pos < s.len and ch.isIdentStart(s.source[s.pos])) {
+                _ = s.readIdent();
+                s.skipWhitespaceAndComments();
+            }
+            if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
+                _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+                s.skipWhitespaceAndComments();
+                if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) return true;
+            }
+            s.pos = saved;
+            return false;
+        }
+        // `async x => ...` or identifier `async`
+        s.pos = saved;
+        return true;
+    }
+    if (c == 'f' and s.matchWord("function")) {
+        s.pos += 8;
+        s.skipWhitespaceAndComments();
+        if (s.pos < s.len and s.source[s.pos] == ch.CH_STAR) {
+            s.pos += 1;
+            s.skipWhitespaceAndComments();
+        }
+        if (s.pos < s.len and ch.isIdentStart(s.source[s.pos])) {
+            _ = s.readIdent();
+            s.skipWhitespaceAndComments();
+        }
+        if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
+            _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+            s.skipWhitespaceAndComments();
+            if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) return true;
+        }
+        s.pos = saved;
+        return false;
+    }
+    return false;
+}
+
 fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_exported: bool) ![]const Declaration {
     s.pos += kind.len; // skip const/let/var
     s.skipWhitespaceAndComments();
@@ -1861,8 +1940,10 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
                     // Only a parsed runtime signature can hide its type's line
                     // breaks; contextual type words may also be value names.
                     if (s.pos < s.len and (s.source[s.pos] == ch.CH_LPAREN or s.source[s.pos] == ch.CH_LANGLE or s.matchWord("function") or s.matchWord("async"))) {
-                        if (try s.readInitializerType(s.pos, init_start, null)) |signature| {
-                            if (signature.parameters) s.pos = signature.end;
+                        if (!trySkipSimpleCallableHeader(s)) {
+                            if (try s.readInitializerType(s.pos, init_start, null)) |signature| {
+                                if (signature.parameters) s.pos = signature.end;
+                            }
                         }
                     }
                     while (s.pos < s.len) {
@@ -1923,6 +2004,12 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
                         if (s.skipNonCode()) continue;
                         const ic = s.source[s.pos];
                         if (ic == ch.CH_LANGLE) {
+                            // `<=`, `<<`, or `< ` (comparison operator with space) cannot start type arguments or a JSX tag.
+                            const next_lt = if (s.pos + 1 < s.len) s.source[s.pos + 1] else 0;
+                            if (next_lt == '=' or next_lt == '<' or next_lt == ' ' or next_lt == '\t') {
+                                s.pos += 1;
+                                continue;
+                            }
                             const span = if (depth == 0 and jsx_depth == 0) try s.readInitializerType(s.pos, init_start, completed_operand_end) else null;
                             if (span != null and (span.?.parameters or span.?.complete_operand or s.jsx_syntax == false)) {
                                 s.pos = span.?.end;
