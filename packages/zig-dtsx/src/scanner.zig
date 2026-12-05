@@ -689,22 +689,29 @@ pub const Scanner = struct {
         var depth: usize = 1;
         self.pos += 1; // skip opening
 
+        const open_vec: @Vector(16, u8) = @splat(open);
+        const close_vec: @Vector(16, u8) = @splat(close);
+        const squote_vec: @Vector(16, u8) = @splat(ch.CH_SQUOTE);
+        const dquote_vec: @Vector(16, u8) = @splat(ch.CH_DQUOTE);
+        const btick_vec: @Vector(16, u8) = @splat(ch.CH_BACKTICK);
+        const slash_vec: @Vector(16, u8) = @splat(ch.CH_SLASH);
+
         while (self.pos < self.len) {
-            // SIMD fast-skip: skip 16 bytes at a time when none are structural chars.
-            // Structural chars: open/close brackets, quotes, slash, backtick.
-            // Most bytes in TS source are alphanumeric/spaces — skip them in bulk.
+            // SIMD fast-skip: skip 16 bytes at a time, jumping directly to the
+            // first structural byte via @ctz when one is found.
             while (self.pos + 16 <= self.len) {
                 const chunk: @Vector(16, u8) = self.source[self.pos..][0..16].*;
-                const is_open = chunk == @as(@Vector(16, u8), @splat(open));
-                const is_close = chunk == @as(@Vector(16, u8), @splat(close));
-                const is_squote = chunk == @as(@Vector(16, u8), @splat(ch.CH_SQUOTE));
-                const is_dquote = chunk == @as(@Vector(16, u8), @splat(ch.CH_DQUOTE));
-                const is_btick = chunk == @as(@Vector(16, u8), @splat(ch.CH_BACKTICK));
-                const is_slash = chunk == @as(@Vector(16, u8), @splat(ch.CH_SLASH));
-                const interesting = is_open | is_close | is_squote | is_dquote | is_btick | is_slash;
-                if (!@reduce(.Or, interesting)) {
+                const interesting = (chunk == open_vec) |
+                    (chunk == close_vec) |
+                    (chunk == squote_vec) |
+                    (chunk == dquote_vec) |
+                    (chunk == btick_vec) |
+                    (chunk == slash_vec);
+                const mask: u16 = @bitCast(interesting);
+                if (mask == 0) {
                     self.pos += 16;
                 } else {
+                    self.pos += @ctz(mask);
                     break;
                 }
             }
@@ -859,9 +866,11 @@ pub const Scanner = struct {
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_DQUOTE))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_BACKTICK))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_SLASH)));
-                    if (!@reduce(.Or, interesting)) {
+                    const mask: u16 = @bitCast(interesting);
+                    if (mask == 0) {
                         self.pos += 16;
                     } else {
+                        self.pos += @ctz(mask);
                         break;
                     }
                 }
@@ -883,9 +892,11 @@ pub const Scanner = struct {
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_SEMI))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_LF))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_CR)));
-                    if (!@reduce(.Or, interesting)) {
+                    const mask: u16 = @bitCast(interesting);
+                    if (mask == 0) {
                         self.pos += 16;
                     } else {
+                        self.pos += @ctz(mask);
                         break;
                     }
                 }
