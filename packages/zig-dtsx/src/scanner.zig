@@ -1238,10 +1238,12 @@ pub const Scanner = struct {
         try @import("computed_keys.zig").attach(self.allocator, self.declarations.items, &self.non_exported_types);
         if (self.isolated_declarations) {
             try value_inference.inferDeclarationCallTypes(self.allocator, self.declarations.items, &self.non_exported_types);
-        } else {
+        } else if (value_inference.hasCandidateVar(self.declarations.items, &self.non_exported_types)) {
             var imports = try @import("semantic_context.zig").importedFunctions(self);
             defer imports.deinit();
             try value_inference.inferDeclarationValueAliasesWithImports(self.allocator, self.source, self.source_tokens, self.declarations.items, &self.non_exported_types, &imports);
+        } else {
+            try value_inference.inferDeclarationCallTypes(self.allocator, self.declarations.items, &self.non_exported_types);
         }
 
         // Resolve referenced non-exported types from the surviving public signatures.

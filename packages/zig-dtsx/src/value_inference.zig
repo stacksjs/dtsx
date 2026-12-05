@@ -583,29 +583,23 @@ fn mayNeedValueAliasOrCall(entry: Declaration) bool {
     return true;
 }
 
+/// Quick pre-check: whether any unannotated variable could need alias or call inference.
+pub fn hasCandidateVar(declarations: []const Declaration, candidates: *const std.StringHashMap(Declaration)) bool {
+    for (declarations) |entry| {
+        if (mayNeedValueAliasOrCall(entry)) return true;
+    }
+    var it = candidates.valueIterator();
+    while (it.next()) |entry| {
+        if (mayNeedValueAliasOrCall(entry.*)) return true;
+    }
+    return false;
+}
+
 /// `source_tokens`, when supplied, must be the declaration-syntax tokens of
 /// `source`; they are borrowed and never freed here.
 pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, source: []const u8, source_tokens: ?[]const syntax.SyntaxToken, declarations: []Declaration, candidates: *std.StringHashMap(Declaration), imports: ?*const std.StringHashMap(void)) !void {
     try inferDeclarationCallTypes(allocator, declarations, candidates);
-    // Quick pre-check: avoid allocating 11 HashMaps and formatting `typeof` bindings
-    // when no unannotated variable can possibly be a direct alias or call.
-    var has_candidate_var = false;
-    for (declarations) |entry| {
-        if (mayNeedValueAliasOrCall(entry)) {
-            has_candidate_var = true;
-            break;
-        }
-    }
-    if (!has_candidate_var) {
-        var it = candidates.valueIterator();
-        while (it.next()) |entry| {
-            if (mayNeedValueAliasOrCall(entry.*)) {
-                has_candidate_var = true;
-                break;
-            }
-        }
-    }
-    if (!has_candidate_var) return;
+    if (!hasCandidateVar(declarations, candidates)) return;
     var context = Context{
         .allocator = allocator,
         .source = source,

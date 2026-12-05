@@ -70,7 +70,10 @@ export async function planNativeDeclarationProject(options?: Partial<DtsGenerati
       sourceHash: createHash('sha256').update(bytes).digest('hex'), rewrites,
     }
     if (!config.isolatedDeclarations && rewrites.length) {
-      context.inferenceSources = await Promise.all(rewrites.map(async entry => ({ specifier: entry.specifier, source: await readFile(entry.resolvedSource, 'utf8') })))
+      context.inferenceSources = await Promise.all(rewrites.map(async entry => ({
+        specifier: entry.specifier,
+        source: plan.sources.get(entry.resolvedSource) ?? await readFile(entry.resolvedSource, 'utf8'),
+      })))
     }
     const augmentationImports = plan.augmentationImports.get(sourceFile)
     if (augmentationImports?.size) context.augmentationImports = [...augmentationImports]

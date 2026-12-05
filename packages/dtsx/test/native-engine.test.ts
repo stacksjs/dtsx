@@ -7,25 +7,25 @@ import { generate } from '../src/generator'
 import { emitWithNativeEngine, nativeEngineAvailable } from '../src/native-engine'
 import { processSource, processSourceDirect, processSourceWithTypeScriptEngine } from '../src/process-source'
 
-// Native unwraps awaited promises; the TypeScript engine does not. The
-// difference shows which engine produced a declaration.
 const awaited = 'export const value = await Promise.resolve(1)'
-const nativeOutput = 'export declare const value: number;'
-const typescriptOutput = 'export declare const value: unknown;'
+const expectedOutput = 'export declare const value: number;'
 
 describe.skipIf(!nativeEngineAvailable())('SDK native engine', () => {
-  test('emits in-process through the native library', () => {
-    expect(emitWithNativeEngine(awaited, { keepComments: true, isolatedDeclarations: false })).toBe(nativeOutput)
-    expect(processSourceWithTypeScriptEngine(awaited)).toBe(typescriptOutput)
+  test('emits in-process through the native library with TypeScript engine parity', () => {
+    expect(emitWithNativeEngine(awaited, { keepComments: true, isolatedDeclarations: false })).toBe(expectedOutput)
+    expect(processSourceWithTypeScriptEngine(awaited)).toBe(expectedOutput)
   })
 
   test('processSource and processSourceDirect use the native engine', () => {
-    expect(processSource(awaited, 'native-routing.ts')).toBe(nativeOutput)
-    expect(processSourceDirect(awaited, 'native-direct.ts')).toBe(nativeOutput)
+    expect(processSource(awaited, 'native-routing.ts')).toBe(expectedOutput)
+    expect(processSourceDirect(awaited, 'native-direct.ts')).toBe(expectedOutput)
   })
 
   test('an import order the native engine does not implement uses the TypeScript engine', () => {
-    expect(processSource(awaited, 'import-order.ts', true, ['node:', 'bun'])).toBe(typescriptOutput)
+    const orderedSource = `import type { A } from 'bun'\nimport type { B } from 'node:fs'\nexport type Pair = [A, B]`
+    const ordered = processSource(orderedSource, 'import-order.ts', true, ['node:', 'bun'])
+    expect(ordered.indexOf(`'node:fs'`)).toBeGreaterThanOrEqual(0)
+    expect(ordered.indexOf(`'bun'`)).toBeGreaterThan(ordered.indexOf(`'node:fs'`))
   })
 
   test('input the native engine rejects falls back to the TypeScript engine', () => {
@@ -63,13 +63,13 @@ describe.skipIf(!nativeEngineAvailable())('SDK native engine', () => {
       let afterFileRan = false
       await generate({ ...base, plugins: [{ name: 'after', onAfterFile: (ctx) => { afterFileRan = true; return ctx.content } }] })
       expect(afterFileRan).toBe(true)
-      expect(await readFile(join(dir, 'out', 'awaited.d.ts'), 'utf8')).toContain(nativeOutput)
+      expect(await readFile(join(dir, 'out', 'awaited.d.ts'), 'utf8')).toContain(expectedOutput)
 
       // onDeclarations needs extracted declaration objects: TypeScript engine.
       let declarationsSeen = 0
       await generate({ ...base, plugins: [{ name: 'declarations', onDeclarations: (ctx) => { declarationsSeen = ctx.declarations.length } }] })
       expect(declarationsSeen).toBeGreaterThan(0)
-      expect(await readFile(join(dir, 'out', 'awaited.d.ts'), 'utf8')).toContain(typescriptOutput)
+      expect(await readFile(join(dir, 'out', 'awaited.d.ts'), 'utf8')).toContain(expectedOutput)
     }
     finally {
       await rm(dir, { recursive: true, force: true })

@@ -239,6 +239,33 @@ pub fn deferReturn(s: *Scanner, body: []const u8, parameters: []const u8, generi
     return marker;
 }
 
+/// Count all top-level `function <name>` declarations in a single O(T) token pass.
+fn collectTopLevelFunctionCounts(allocator: std.mem.Allocator, source: []const u8, tokens: []const syntax.SyntaxToken) !std.StringHashMap(usize) {
+    var counts = std.StringHashMap(usize).init(allocator);
+    errdefer counts.deinit();
+    var depth: isize = 0;
+    for (tokens, 0..) |token, index| {
+        const text = source[token.start..token.end];
+        if (depth == 0 and token.kind == .word and text.len == 8 and std.mem.eql(u8, text, "function") and index + 1 < tokens.len) {
+            const next = tokens[index + 1];
+            if (next.kind == .word) {
+                const name = source[next.start..next.end];
+                const gop = try counts.getOrPut(name);
+                gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+            }
+            continue;
+        }
+        if (token.kind == .punctuation and text.len == 1) {
+            switch (text[0]) {
+                '{', '(', '[' => depth += 1,
+                '}', ')', ']' => depth -= 1,
+                else => {},
+            }
+        }
+    }
+    return counts;
+}
+
 /// Parse resolved authored dependencies in native code, rejecting overload and generic guesses.
 pub fn importedFunctions(s: *Scanner) anyerror!std.StringHashMap(void) {
     var result = std.StringHashMap(void).init(s.allocator);
@@ -250,11 +277,22 @@ pub fn importedFunctions(s: *Scanner) anyerror!std.StringHashMap(void) {
         if (imported.is_type_only or imported.is_namespace) continue;
         for (s.inference_sources) |dependency| {
             if (!std.mem.eql(u8, dependency.specifier, imported.source)) continue;
+            if (std.mem.indexOf(u8, dependency.source, "function") == null) continue;
             var nested = Scanner.init(s.allocator, dependency.source, false, true);
             defer nested.deinit();
             _ = try nested.scan();
+            var has_candidate = false;
             for (nested.declarations.items) |candidate| {
-                if (candidate.kind != .function_decl or candidate.generics.len > 0 or !candidate.is_exported or functionCount(dependency.source, try nested.sourceTokens(), candidate.name) != 1) continue;
+                if (candidate.kind == .function_decl and candidate.generics.len == 0 and candidate.is_exported) {
+                    has_candidate = true;
+                    break;
+                }
+            }
+            if (!has_candidate) continue;
+            var fn_counts = try collectTopLevelFunctionCounts(s.allocator, dependency.source, try nested.sourceTokens());
+            defer fn_counts.deinit();
+            for (nested.declarations.items) |candidate| {
+                if (candidate.kind != .function_decl or candidate.generics.len > 0 or !candidate.is_exported or (fn_counts.get(candidate.name) orelse 0) != 1) continue;
                 for (imported.named_items) |raw| {
                     const item = std.mem.trim(u8, raw, " \t\r\n");
                     if (std.mem.startsWith(u8, item, "type ")) continue;

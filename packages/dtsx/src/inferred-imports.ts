@@ -1,6 +1,11 @@
-import { functionCount } from './call-signatures'
+import { functionCounts } from './call-signatures'
 import { scanIsolatedDeclarations } from './extractor/scanner'
 import { parseImportDetailed } from './processor/imports'
+
+export interface MonomorphicExportedFunction {
+  name: string
+  isDefault: boolean
+}
 
 /** Verify callable identities from resolved authored sources, never from names alone. */
 export function monomorphicImportFunctions(source: string, imports: ReadonlyMap<string, string>): Set<string> {
@@ -20,9 +25,23 @@ export function monomorphicImportFunctions(source: string, imports: ReadonlyMap<
 }
 
 /** The identities whose call results can safely be represented by ReturnType. */
-export function monomorphicExportedFunctions(source: string): Array<{ name: string, isDefault: boolean }> {
+export function monomorphicExportedFunctions(source: string): MonomorphicExportedFunction[] {
+  if (!source.includes('function')) return []
   const functions = scanIsolatedDeclarations(source, 'dependency.ts', false).filter(item => item.kind === 'function')
-  return functions.filter(item => item.isExported && !item.generics && functions.filter(other => other.name === item.name).length === 1 && functionCount(source, item.name) === 1)
-    .map(item => ({ name: item.name, isDefault: Boolean(item.isDefault) }))
-    .sort((left, right) => left.name.localeCompare(right.name))
+  if (functions.length === 0) return []
+  const declCounts = new Map<string, number>()
+  let hasExportedNonGeneric = false
+  for (const fn of functions) {
+    declCounts.set(fn.name, (declCounts.get(fn.name) ?? 0) + 1)
+    if (fn.isExported && !fn.generics) hasExportedNonGeneric = true
+  }
+  if (!hasExportedNonGeneric) return []
+  const tokenCounts = functionCounts(source)
+  const result: MonomorphicExportedFunction[] = []
+  for (const item of functions) {
+    if (item.isExported && !item.generics && declCounts.get(item.name) === 1 && tokenCounts.get(item.name) === 1) {
+      result.push({ name: item.name, isDefault: Boolean(item.isDefault) })
+    }
+  }
+  return result.sort((left, right) => left.name.localeCompare(right.name))
 }
