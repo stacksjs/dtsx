@@ -3176,10 +3176,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       const getterIdx = getterIndices.get(setter.key)
       if (getterIdx === undefined) continue
       const getterLine = members[getterIdx]
-      const sep = getterLine.indexOf('): ')
-      if (sep === -1) continue
-      const end = getterLine.endsWith(';') ? getterLine.length - 1 : getterLine.length
-      const gtype = getterLine.slice(sep + 3, end).trim()
+      const gtype = extractGetterReturnType(getterLine)
       if (gtype && gtype !== 'unknown') {
         members[setter.memberIndex] = `${setter.modPrefix}set ${setter.memberName}(${setter.paramName}: ${gtype});`
       }
@@ -3188,12 +3185,54 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return members.length === 0 ? '{}' : `{\n${members.join('\n')}\n}`
   }
 
+  function extractGetterReturnType(getterLine: string): string {
+    // Locate the getter's parameter `(` outside any computed `[...]` or quoted member name.
+    let i = 0
+    let bracketDepth = 0
+    while (i < getterLine.length) {
+      const c = getterLine.charCodeAt(i)
+      if (c === CH_SQUOTE || c === CH_DQUOTE) {
+        i++
+        while (i < getterLine.length && getterLine.charCodeAt(i) !== c) {
+          if (getterLine.charCodeAt(i) === 92) i++
+          i++
+        }
+      }
+      else if (c === CH_LBRACKET) bracketDepth++
+      else if (c === CH_RBRACKET && bracketDepth > 0) bracketDepth--
+      else if (c === CH_LPAREN && bracketDepth === 0) break
+      i++
+    }
+    if (i >= getterLine.length) return ''
+    let depth = 0
+    let close = -1
+    for (; i < getterLine.length; i++) {
+      const c = getterLine.charCodeAt(i)
+      if (c === CH_SQUOTE || c === CH_DQUOTE) {
+        i++
+        while (i < getterLine.length && getterLine.charCodeAt(i) !== c) {
+          if (getterLine.charCodeAt(i) === 92) i++
+          i++
+        }
+        continue
+      }
+      if (c === CH_LPAREN) depth++
+      else if (c === CH_RPAREN && --depth === 0) { close = i; break }
+    }
+    if (close === -1) return ''
+    let after = close + 1
+    while (after < getterLine.length && isWhitespace(getterLine.charCodeAt(after))) after++
+    if (getterLine.charCodeAt(after) !== CH_COLON) return ''
+    const end = getterLine.endsWith(';') ? getterLine.length - 1 : getterLine.length
+    return getterLine.slice(after + 1, end).trim()
+  }
+
   function isMemberNameStart(ch: number): boolean {
-    return isIdentStart(ch) || ch === CH_LBRACKET || ch === CH_HASH
+    return isIdentStart(ch) || (ch >= 48 && ch <= 57) || ch === CH_LBRACKET || ch === CH_HASH
       || ch === CH_SQUOTE || ch === CH_DQUOTE
   }
 
-  /** Read an identifier, computed property, quoted name or private identifier. */
+  /** Read an identifier, numeric literal, computed property, quoted name or private identifier. */
   function readMemberName(): string {
     if (pos >= len)
       return ''
@@ -3210,6 +3249,17 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (ch === CH_SQUOTE || ch === CH_DQUOTE) {
       const start = pos
       skipString(ch)
+      return source.slice(start, pos)
+    }
+    if (ch >= 48 && ch <= 57) {
+      const start = pos
+      while (pos < len) {
+        const c = source.charCodeAt(pos)
+        if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c === 46 || c === 95 || c === 120 || c === 88 || c === 111 || c === 79 || c === 98 || c === 66 || c === 110) {
+          pos++
+        }
+        else break
+      }
       return source.slice(start, pos)
     }
     return readIdent()
@@ -4166,11 +4216,51 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     else if (ch0 === 101 /* e */ && matchWord('export')) {
       pos += 6 // skip 'export'
       skipWhitespaceAndComments()
+      while (pos < len && source.charCodeAt(pos) === CH_AT) {
+        pos++
+        skipWhitespaceAndComments()
+        if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
+          findMatchingClose(CH_LPAREN, CH_RPAREN)
+        }
+        else {
+          readIdent()
+          while (pos < len) {
+            skipWhitespaceAndComments()
+            if (pos >= len) break
+            const dc = source.charCodeAt(pos)
+            if (dc === CH_DOT) { pos++; skipWhitespaceAndComments(); readIdent() }
+            else if (dc === CH_LBRACKET) findMatchingClose(CH_LBRACKET, CH_RBRACKET)
+            else if (dc === CH_LPAREN) findMatchingClose(CH_LPAREN, CH_RPAREN)
+            else break
+          }
+        }
+        skipWhitespaceAndComments()
+      }
       const ech = source.charCodeAt(pos)
 
       if (ech === 100 /* d */ && matchWord('default')) {
         pos += 7
         skipWhitespaceAndComments()
+        while (pos < len && source.charCodeAt(pos) === CH_AT) {
+          pos++
+          skipWhitespaceAndComments()
+          if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
+            findMatchingClose(CH_LPAREN, CH_RPAREN)
+          }
+          else {
+            readIdent()
+            while (pos < len) {
+              skipWhitespaceAndComments()
+              if (pos >= len) break
+              const dc = source.charCodeAt(pos)
+              if (dc === CH_DOT) { pos++; skipWhitespaceAndComments(); readIdent() }
+              else if (dc === CH_LBRACKET) findMatchingClose(CH_LBRACKET, CH_RBRACKET)
+              else if (dc === CH_LPAREN) findMatchingClose(CH_LPAREN, CH_RPAREN)
+              else break
+            }
+          }
+          skipWhitespaceAndComments()
+        }
         const defaultExpressionStart = pos
         const dch = source.charCodeAt(pos)
 

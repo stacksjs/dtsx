@@ -8,9 +8,9 @@ export function attachFunctionProperties(source: string, declarations: Declarati
   const functions = new Map<string, Declaration>()
   for (const declaration of [...declarations, ...candidates.values(), ...[...groups.values()].flat()]) {
     bindings.set(declaration.name, declaration)
-    if (declaration.kind === 'function' && !functions.has(declaration.name)) functions.set(declaration.name, declaration)
+    if (declaration.kind === 'function') functions.set(declaration.name, declaration)
   }
-  for (const [name, group] of groups) if (group.length) functions.set(name, group[0])
+  for (const [name, group] of groups) if (group.length) functions.set(name, group[group.length - 1])
   if (!functions.size) return
   const overloaded = new Set<string>()
   for (const [name, group] of groups) if (group.length > 1) overloaded.add(name)

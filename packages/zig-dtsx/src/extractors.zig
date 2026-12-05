@@ -2821,9 +2821,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     for (pending_setters.items) |setter| {
         if (getter_indices.get(setter.key)) |getter_idx| {
             const getter_line = members.items[getter_idx];
-            if (std.mem.indexOf(u8, getter_line, "): ")) |sep| {
-                const end = if (getter_line.len > 0 and getter_line[getter_line.len - 1] == ';') getter_line.len - 1 else getter_line.len;
-                const gtype = std.mem.trim(u8, getter_line[sep + 3 .. end], " \t\r\n");
+            if (extractGetterReturnType(getter_line)) |gtype| {
                 if (gtype.len > 0 and !std.mem.eql(u8, gtype, "unknown")) {
                     members.items[setter.member_index] = try std.fmt.allocPrint(s.allocator, "{s}set {s}({s}: {s});", .{ setter.prefix, setter.member_name, setter.param_name, gtype });
                 }
@@ -2857,11 +2855,59 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     return buf[0..rp];
 }
 
+fn extractGetterReturnType(getter_line: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    var bracket_depth: usize = 0;
+    while (i < getter_line.len) : (i += 1) {
+        const c = getter_line[i];
+        if (c == '\'' or c == '"') {
+            i += 1;
+            while (i < getter_line.len and getter_line[i] != c) : (i += 1) {
+                if (getter_line[i] == '\\') i += 1;
+            }
+        } else if (c == '[') {
+            bracket_depth += 1;
+        } else if (c == ']' and bracket_depth > 0) {
+            bracket_depth -= 1;
+        } else if (c == '(' and bracket_depth == 0) {
+            break;
+        }
+    }
+    if (i >= getter_line.len) return null;
+    var depth: usize = 0;
+    var close: ?usize = null;
+    while (i < getter_line.len) : (i += 1) {
+        const c = getter_line[i];
+        if (c == '\'' or c == '"') {
+            i += 1;
+            while (i < getter_line.len and getter_line[i] != c) : (i += 1) {
+                if (getter_line[i] == '\\') i += 1;
+            }
+            continue;
+        }
+        if (c == '(') {
+            depth += 1;
+        } else if (c == ')') {
+            depth -= 1;
+            if (depth == 0) {
+                close = i;
+                break;
+            }
+        }
+    }
+    const close_idx = close orelse return null;
+    var after = close_idx + 1;
+    while (after < getter_line.len and ch.isWhitespace(getter_line[after])) after += 1;
+    if (after >= getter_line.len or getter_line[after] != ':') return null;
+    const end = if (getter_line.len > 0 and getter_line[getter_line.len - 1] == ';') getter_line.len - 1 else getter_line.len;
+    return std.mem.trim(u8, getter_line[after + 1 .. end], " \t\r\n");
+}
+
 fn isAccessorFollowed(s: *const Scanner) bool {
     // Both "get" and "set" are 3 chars — the caller already verified one matched.
     // Inspect the byte at +3 directly instead of calling matchWord again.
     const next_after = s.peekAfterWord("get"); // length is what matters; "get".len == "set".len
-    return next_after != 0 and (ch.isIdentStart(next_after) or next_after == ch.CH_LBRACKET or next_after == ch.CH_HASH or next_after == ch.CH_SQUOTE or next_after == ch.CH_DQUOTE);
+    return next_after != 0 and (ch.isIdentStart(next_after) or (next_after >= '0' and next_after <= '9') or next_after == ch.CH_LBRACKET or next_after == ch.CH_HASH or next_after == ch.CH_SQUOTE or next_after == ch.CH_DQUOTE);
 }
 
 fn skipAccessorBody(s: *Scanner) void {

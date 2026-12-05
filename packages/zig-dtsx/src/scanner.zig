@@ -1135,6 +1135,16 @@ pub const Scanner = struct {
             _ = self.readIdent();
             return self.source[start..self.pos];
         }
+        if (c >= '0' and c <= '9') {
+            const start = self.pos;
+            while (self.pos < self.len) {
+                const nc = self.source[self.pos];
+                if ((nc >= '0' and nc <= '9') or (nc >= 'a' and nc <= 'f') or (nc >= 'A' and nc <= 'F') or nc == '.' or nc == '_' or nc == 'x' or nc == 'X' or nc == 'o' or nc == 'O' or nc == 'b' or nc == 'B' or nc == 'n') {
+                    self.pos += 1;
+                } else break;
+            }
+            return self.source[start..self.pos];
+        }
         return self.readIdent();
     }
 

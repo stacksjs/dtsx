@@ -56,7 +56,7 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
     while (values.next()) |declaration| try bindings.put(declaration.name, declaration);
     var functions = std.StringHashMap(*Declaration).init(allocator);
     defer functions.deinit();
-    for (declarations) |*declaration| if (declaration.kind == .function_decl and !functions.contains(declaration.name)) {
+    for (declarations) |*declaration| if (declaration.kind == .function_decl) {
         try functions.put(declaration.name, declaration);
     };
     var private = candidates.valueIterator();
@@ -65,7 +65,7 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
     };
     var overloads = groups.iterator();
     while (overloads.next()) |group| if (group.value_ptr.items.len > 0) {
-        try functions.put(group.key_ptr.*, &group.value_ptr.items[0]);
+        try functions.put(group.key_ptr.*, &group.value_ptr.items[group.value_ptr.items.len - 1]);
     };
     if (functions.count() == 0) return;
     var properties = std.StringHashMap(Members).init(allocator);
