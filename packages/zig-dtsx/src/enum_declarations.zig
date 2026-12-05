@@ -47,25 +47,35 @@ pub fn lowerEnumBody(allocator: Allocator, body: []const u8, name: []const u8, o
                 }
                 var value: ?Constant = if (next) |number| .{ .number = number } else null;
                 if (equals) |eq| {
-                    var rewritten = std.array_list.Managed(u8).init(allocator);
-                    defer rewritten.deinit();
-                    var position = entry[eq].end;
-                    var i = eq + 1;
-                    while (i + 2 < entry.len) : (i += 1) {
-                        const left = entry[i];
-                        const dot = entry[i + 1];
-                        const right = entry[i + 2];
-                        if (left.kind != .word or right.kind != .word or !std.mem.eql(u8, body[dot.start..dot.end], ".")) continue;
-                        const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ body[left.start..left.end], body[right.start..right.end] });
-                        const binding = constants.get(qualified) orelse continue;
-                        if (binding == .symbol) continue;
-                        try rewritten.appendSlice(body[position..left.start]);
-                        try rewritten.appendSlice(try literal(allocator, binding));
-                        position = right.end;
-                        i += 2;
+                    // Fast path: single simple quoted string literal (no escapes) avoids re-tokenizing via evaluate().
+                    if (eq + 2 == entry.len and entry[eq + 1].kind == .quoted) {
+                        const raw_lit = body[entry[eq + 1].start..entry[eq + 1].end];
+                        if (raw_lit.len >= 2 and std.mem.indexOfScalar(u8, raw_lit, '\\') == null) {
+                            value = .{ .text = raw_lit[1 .. raw_lit.len - 1] };
+                        } else {
+                            value = .{ .text = try syntax.decodeStringLiteral(allocator, raw_lit) };
+                        }
+                    } else {
+                        var rewritten = std.array_list.Managed(u8).init(allocator);
+                        defer rewritten.deinit();
+                        var position = entry[eq].end;
+                        var i = eq + 1;
+                        while (i + 2 < entry.len) : (i += 1) {
+                            const left = entry[i];
+                            const dot = entry[i + 1];
+                            const right = entry[i + 2];
+                            if (left.kind != .word or right.kind != .word or !std.mem.eql(u8, body[dot.start..dot.end], ".")) continue;
+                            const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ body[left.start..left.end], body[right.start..right.end] });
+                            const binding = constants.get(qualified) orelse continue;
+                            if (binding == .symbol) continue;
+                            try rewritten.appendSlice(body[position..left.start]);
+                            try rewritten.appendSlice(try literal(allocator, binding));
+                            position = right.end;
+                            i += 2;
+                        }
+                        try rewritten.appendSlice(body[position..entry[entry.len - 1].end]);
+                        value = try expressions.evaluate(allocator, rewritten.items, &constants, 0);
                     }
-                    try rewritten.appendSlice(body[position..entry[entry.len - 1].end]);
-                    value = try expressions.evaluate(allocator, rewritten.items, &constants, 0);
                     try output.appendSlice(body[cursor..entry[eq].start]);
                     if (value) |known| {
                         try output.appendSlice("= ");
@@ -121,11 +131,13 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
     for (ordered.items) |entry| {
         if (entry.kind == .enum_decl) {
             const start = std.mem.indexOfScalar(u8, entry.text, '{') orelse continue;
-            const prefix = try syntax.tokenizeDeclarationSyntax(allocator, entry.text[0..start]);
-            defer allocator.free(prefix);
             var ambient = false;
-            for (prefix) |token| {
-                if (std.mem.eql(u8, entry.text[token.start..token.end], "declare")) ambient = true;
+            if (std.mem.indexOf(u8, entry.text[0..start], "declare") != null) {
+                const prefix = try syntax.tokenizeDeclarationSyntax(allocator, entry.text[0..start]);
+                defer allocator.free(prefix);
+                for (prefix) |token| {
+                    if (std.mem.eql(u8, entry.text[token.start..token.end], "declare")) ambient = true;
+                }
             }
             if (ambient) continue;
             const body = try lowerEnumBody(allocator, entry.text[start..], entry.name, &constants);
