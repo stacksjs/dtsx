@@ -190,6 +190,11 @@ export function sourceSyntaxTokens(source: string): readonly SyntaxToken[] {
   return memoTokens
 }
 
+/** Whether whole-source syntax tokens are already memoized for `source`. */
+export function hasCachedSourceSyntaxTokens(source: string): boolean {
+  return source === memoSource
+}
+
 /** Drop the shared whole-source tokens (part of clearing extraction caches). */
 export function clearSourceSyntaxTokens(): void {
   memoSource = undefined

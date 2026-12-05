@@ -1,10 +1,30 @@
 import type { SyntaxToken } from './module-references'
 import type { Declaration } from './types'
 import { bindingPatternNames } from './binding-patterns'
-import { sourceSyntaxTokens, tokenizeDeclarationSyntax } from './module-references'
+import { hasCachedSourceSyntaxTokens, sourceSyntaxTokens, tokenizeDeclarationSyntax } from './module-references'
 
 /** A direct const alias preserves the referenced value's type identity. */
 export function directConstValueAlias(value: string): string | undefined {
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return undefined
+  const c0 = trimmed.charCodeAt(0)
+  if (c0 !== 47 /* / */) {
+    let allIdent = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95 || c0 === 36
+    if (!allIdent && c0 < 128) return undefined
+    if (allIdent) {
+      for (let i = 1; i < trimmed.length; i++) {
+        const c = trimmed.charCodeAt(i)
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36)) {
+          allIdent = false
+          if (c < 128 && c !== 47 && c !== 32 && c !== 9 && c !== 10 && c !== 13) return undefined
+          break
+        }
+      }
+      if (allIdent) {
+        return (trimmed === 'true' || trimmed === 'false' || trimmed === 'null' || trimmed === 'undefined' || trimmed === 'this' || trimmed === 'super') ? undefined : trimmed
+      }
+    }
+  }
   const tokens = tokenizeDeclarationSyntax(value)
   if (tokens.length !== 1 || tokens[0].kind !== 'word') return undefined
   const name = value.slice(tokens[0].start, tokens[0].end)
@@ -25,7 +45,10 @@ export function returnTypeExpectsObject(prefix: string): boolean {
 
 /** Original top-level syntax, independent of imports or declarations pruned later. */
 export function isExternalModuleSource(source: string): boolean {
-  return isExternalModuleTokens(source, sourceSyntaxTokens(source))
+  if (hasCachedSourceSyntaxTokens(source)) {
+    return isExternalModuleTokens(source, sourceSyntaxTokens(source))
+  }
+  return isExternalModuleText(source)
 }
 
 /**
@@ -36,7 +59,8 @@ export function isExternalModuleSource(source: string): boolean {
  * answer after a few hundred bytes.
  */
 export function isExternalModuleText(text: string): boolean {
-  for (let cut = 1024; cut < text.length; cut *= 8) {
+  if (!text.includes('export') && !text.includes('import')) return false
+  for (let cut = 256; cut < text.length; cut *= 8) {
     const prefix = text.slice(0, cut)
     const verdict = moduleVerdict(prefix, tokenizeDeclarationSyntax(prefix), cut)
     if (verdict !== undefined) return verdict

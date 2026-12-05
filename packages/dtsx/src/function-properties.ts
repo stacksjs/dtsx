@@ -12,6 +12,28 @@ export function attachFunctionProperties(source: string, declarations: Declarati
   }
   for (const [name, group] of groups) if (group.length) functions.set(name, group[group.length - 1])
   if (!functions.size) return
+  if (!source.includes('.') || !source.includes('=')) return
+  // Skip whole-file tokenization unless at least one declared function name
+  // appears followed by `.` (allowing whitespace between name and dot).
+  let maybeHasExpando = false
+  for (const name of functions.keys()) {
+    let idx = source.indexOf(name)
+    while (idx !== -1) {
+      let after = idx + name.length
+      while (after < source.length) {
+        const c = source.charCodeAt(after)
+        if (c === 32 || c === 9 || c === 10 || c === 13) { after++; continue }
+        break
+      }
+      if (after < source.length && source.charCodeAt(after) === 46 /* . */) {
+        maybeHasExpando = true
+        break
+      }
+      idx = source.indexOf(name, idx + 1)
+    }
+    if (maybeHasExpando) break
+  }
+  if (!maybeHasExpando) return
   const overloaded = new Set<string>()
   for (const [name, group] of groups) if (group.length > 1) overloaded.add(name)
   const counts = new Map<string, number>()
