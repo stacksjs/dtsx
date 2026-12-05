@@ -1007,6 +1007,14 @@ function objectMemberType(type: string, name: string): string | undefined {
   return undefined
 }
 
+function unwrapPromiseType(value: string): string {
+  let result = value
+  while (result.startsWith('Promise<') && result.length > 9 && result.endsWith('>') && findMatchingBracket(result, 7, '<', '>') === result.length - 1) {
+    result = result.slice(8, -1)
+  }
+  return result
+}
+
 function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap<string, string>, classExpression?: (value: string) => string | undefined, assertedType?: (type: string, position: number) => string, position = 0, inferenceDepth = 0): string {
   if (inferenceDepth >= MAX_INFERENCE_DEPTH) return 'unknown'
   let value = expression.trim()
@@ -1016,7 +1024,7 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
   if (isJsxExpression(value)) return 'JSX.Element'
   if (value.startsWith('await ')) {
     const awaited = inferBodyExpressionType(value.slice(6), parameterTypes, classExpression, assertedType, position, inferenceDepth + 1)
-    return awaited.startsWith('Promise<') && awaited.endsWith('>') ? awaited.slice(8, -1) : awaited
+    return unwrapPromiseType(awaited)
   }
   if (parameterTypes.has(value)) return parameterTypes.get(value)!
   const member = /^([\w$]+)\.([\w$]+(?:\.[\w$]+)*)$/.exec(value)
@@ -1027,7 +1035,7 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
     if (property) return property
     if (type) memberQuery = `typeof ${value}`
   }
-  if (value.startsWith('!')) return 'boolean'
+  if (value.length > 1 && value.startsWith('!') && isUnaryOperand(value.slice(1))) return 'boolean'
   if (value.startsWith('fetch(')) return 'Promise<Response>'
 
   // A callback's signature and body belong to that value, not to the
@@ -1065,6 +1073,7 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
     if (char === 41 || char === 93 || char === 125) depth++
     else if (char === 40 || char === 91 || char === 123) depth--
     else if (depth === 0 && (char === 43 || char === 45 || char === 42 || char === 47 || char === 37)) {
+      if (value.slice(0, i).trim().length === 0) break
       const left = inferBodyExpressionType(value.slice(0, i), parameterTypes, classExpression, assertedType, position, inferenceDepth + 1)
       const right = inferBodyExpressionType(value.slice(i + 1), parameterTypes, classExpression, assertedType, position, inferenceDepth + 1)
       if (char === 43 && (left === 'string' || right === 'string')) return 'string'

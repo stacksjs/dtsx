@@ -242,7 +242,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   }
 
   function scopedMemberExpression(value: string, isStatic: boolean): string | undefined {
-    const field = /^this\.([\w$]+)$/.exec(value)
+    const field = /^this\.(#?[\w$]+)$/.exec(value)
     if (field) return classFrames.at(-1)?.fields.get(`${isStatic ? 'static:' : ''}${field[1]}`)
     return scopedClassExpression(value)
   }

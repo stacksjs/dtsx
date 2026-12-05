@@ -272,9 +272,9 @@ fn inferBodyCallType(alloc: std.mem.Allocator, value: []const u8, parameters: []
     const dot = std.mem.indexOfScalar(u8, callee, '.');
     const root = if (dot) |index| callee[0..index] else callee;
     const root_type = findParameterType(parameters, root) orelse {
-        // Known Promise operations already have a value-aware inference path.
-        // A parameter named Promise keeps its own declared callable type.
-        if (std.mem.eql(u8, root, "Promise")) return null;
+        // Known Promise and primitive conversion builtins already have value-aware
+        // inference paths. A parameter with the same name keeps its declared type.
+        if (std.mem.eql(u8, root, "Promise") or std.mem.eql(u8, root, "BigInt") or std.mem.eql(u8, root, "Symbol")) return null;
         return "unknown";
     };
     if (dot == null) return try std.fmt.allocPrint(alloc, "ReturnType<{s}>", .{root_type});
@@ -1900,6 +1900,10 @@ fn inferBodyExpressionTypeScoped(alloc: std.mem.Allocator, expression: []const u
         if (try @import("semantic_context.zig").expressionType(scope, value)) |known| return known;
     }
     if (isJsxExpression(value)) return "JSX.Element";
+    if (ch.startsWith(value, "await ")) {
+        const awaited = try inferBodyExpressionTypeScoped(alloc, value[6..], parameters, depth + 1, class_scope, return_scope);
+        return unwrapPromiseType(awaited);
+    }
     if (std.mem.indexOfScalar(u8, value, '.')) |dot| {
         if (findParameterType(parameters, value[0..dot])) |object| {
             if (try objectMemberType(alloc, object, value[dot + 1 ..])) |property| return property;
@@ -1908,7 +1912,7 @@ fn inferBodyExpressionTypeScoped(alloc: std.mem.Allocator, expression: []const u
     }
     if (findParameterType(parameters, value)) |parameter_type| return parameter_type;
     // The checks below follow the TypeScript emitter's order.
-    if (value.len > 0 and value[0] == '!') return "boolean";
+    if (value.len > 1 and value[0] == '!' and try isUnaryOperand(alloc, value[1..])) return "boolean";
     if (ch.startsWith(value, "fetch(")) return "Promise<Response>";
     if (try inferBodyCallType(alloc, value, parameters)) |call_type| return call_type;
     // A callback's signature and body belong to that value, not to the
@@ -1946,11 +1950,13 @@ fn inferBodyExpressionTypeScoped(alloc: std.mem.Allocator, expression: []const u
     if (try hasTopLevelComparison(alloc, value)) return "boolean";
 
     if (lastTopLevelArithmetic(value)) |i| {
-        const c = value[i];
-        const left = try inferBodyExpressionTypeScoped(alloc, value[0..i], parameters, depth + 1, class_scope, return_scope);
-        const right = try inferBodyExpressionTypeScoped(alloc, value[i + 1 ..], parameters, depth + 1, class_scope, return_scope);
-        if (c == '+' and (std.mem.eql(u8, left, "string") or std.mem.eql(u8, right, "string"))) return "string";
-        if (std.mem.eql(u8, left, "number") and std.mem.eql(u8, right, "number")) return "number";
+        if (trim(value[0..i]).len > 0) {
+            const c = value[i];
+            const left = try inferBodyExpressionTypeScoped(alloc, value[0..i], parameters, depth + 1, class_scope, return_scope);
+            const right = try inferBodyExpressionTypeScoped(alloc, value[i + 1 ..], parameters, depth + 1, class_scope, return_scope);
+            if (c == '+' and (std.mem.eql(u8, left, "string") or std.mem.eql(u8, right, "string"))) return "string";
+            if (std.mem.eql(u8, left, "number") and std.mem.eql(u8, right, "number")) return "number";
+        }
     }
 
     if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']') spread_array: {
@@ -3735,7 +3741,7 @@ fn inferPromiseRaceType(alloc: std.mem.Allocator, value: []const u8, depth: usiz
 
 fn unwrapPromiseType(value: []const u8) []const u8 {
     var result = value;
-    while (ch.startsWith(result, "Promise<") and result.len > 9 and result[result.len - 1] == '>')
+    while (ch.startsWith(result, "Promise<") and result.len > 9 and result[result.len - 1] == '>' and findMatchingBracket(result, 7, '<', '>') == result.len - 1)
         result = result[8 .. result.len - 1];
     return result;
 }
