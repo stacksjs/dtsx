@@ -19,8 +19,11 @@ import { fileURLToPath } from 'node:url'
 interface NativeLibrary {
   checked: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   checkedV2: ((source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown) | null
+  intoV2: ((sourcePtr: number, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outBufPtr: number, outBufCap: number, outLenPtr: number, outStatusPtr: number) => unknown) | null
+  ptrOf: (buf: Uint8Array | BigUint64Array | Uint32Array) => number
   contextual: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, context: Uint8Array, contextLength: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   read: (result: unknown, length: number) => string
+  decode: (buf: Uint8Array) => string
 }
 
 /** Options for one native emission. */
@@ -44,12 +47,10 @@ export interface NativeEmitOptions {
  */
 export type DeclarationEngine = 'native' | 'typescript'
 
-const engines: readonly DeclarationEngine[] = ['native', 'typescript']
-
 /** Read an engine name from a flag, config value or environment variable. */
 export function parseDeclarationEngine(value: unknown, source: string = 'engine'): DeclarationEngine | undefined {
   if (value === undefined || value === null || value === '') return undefined
-  if (typeof value === 'string' && (engines as readonly string[]).includes(value)) return value as DeclarationEngine
+  if (value === 'native' || value === 'typescript') return value
   throw new Error(`Invalid ${source} ${JSON.stringify(value)}: expected "native" or "typescript"`)
 }
 
@@ -131,11 +132,23 @@ function load(): NativeLibrary | null {
       catch {
         // Older native library without v2; fall back to v1/contextual ABI.
       }
+      let intoV2: NativeLibrary['intoV2'] = null
+      try {
+        const into = dlopen(path, {
+          process_source_into_v2: { args: [FFIType.ptr, FFIType.u64, FFIType.bool, FFIType.bool, FFIType.i8, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+        })
+        intoV2 = into.symbols.process_source_into_v2 as unknown as NativeLibrary['intoV2']
+      }
+      catch {
+        // Older native library without intoV2; fall back to checkedV2/v1 ABI.
+      }
       const decoder = new TextDecoder()
       return {
         checked: (source, length, keepComments, isolated, outLength, outStatus) =>
           symbols.process_source_checked_v1(ptr(source), length, keepComments, isolated, ptr(outLength), ptr(outStatus)),
         checkedV2,
+        intoV2,
+        ptrOf: buf => ptr(buf) as unknown as number,
         contextual: (source, length, keepComments, isolated, context, contextLength, outLength, outStatus) =>
           symbols.process_source_with_context_v1(ptr(source), length, keepComments, isolated, ptr(context), contextLength, ptr(outLength), ptr(outStatus)),
         read: (result, length) => {
@@ -144,6 +157,7 @@ function load(): NativeLibrary | null {
           symbols.free_result(result as any, length)
           return text
         },
+        decode: buf => decoder.decode(buf),
       }
     }
     catch {
@@ -168,8 +182,13 @@ export function nativeEngineAvailable(engine?: DeclarationEngine): boolean {
 
 const encoder = new TextEncoder()
 let input = new Uint8Array(64 * 1024)
+let outputBuf = new Uint8Array(256 * 1024)
 const outLength = new BigUint64Array(1)
 const outStatus = new Uint32Array(1)
+let inputPtr = 0
+let outputPtr = 0
+let outLengthPtr = 0
+let outStatusPtr = 0
 
 /**
  * Emit declarations natively. Returns `null` when the engine is unavailable or
@@ -177,12 +196,42 @@ const outStatus = new Uint32Array(1)
  * engine instead.
  */
 export function emitWithNativeEngine(source: string, options: NativeEmitOptions): string | null {
-  if (resolveDeclarationEngine(options.engine) === 'typescript') return null
+  if (options.engine === 'typescript' || (options.engine !== 'native' && resolveDeclarationEngine(options.engine) === 'typescript')) return null
   const native = library()
   if (!native) return null
-  if (source.length * 3 > input.length) input = new Uint8Array(source.length * 3)
+  if (source.length * 3 > input.length) {
+    input = new Uint8Array(source.length * 3)
+    inputPtr = 0
+  }
   const { written } = encoder.encodeInto(source, input)
   const hasRichContext = (options.inferenceSources?.size ?? 0) > 0 || (options.augmentationImports?.size ?? 0) > 0
+  if (!hasRichContext && native.intoV2) {
+    if (inputPtr === 0) inputPtr = native.ptrOf(input)
+    if (outputPtr === 0) outputPtr = native.ptrOf(outputBuf)
+    if (outLengthPtr === 0) outLengthPtr = native.ptrOf(outLength)
+    if (outStatusPtr === 0) outStatusPtr = native.ptrOf(outStatus)
+    const jsxSyntax = options.sourceFile === undefined
+      ? -1
+      : (options.sourceFile.endsWith('.tsx') || options.sourceFile.endsWith('.jsx') ? 1 : 0)
+    const overflow = native.intoV2(
+      inputPtr, written, options.keepComments, options.isolatedDeclarations, jsxSyntax,
+      outputPtr, outputBuf.length, outLengthPtr, outStatusPtr,
+    )
+    const length = Number(outLength[0])
+    if (outStatus[0] !== 0) {
+      if (overflow) native.read(overflow, length)
+      return null
+    }
+    if (overflow) {
+      const text = native.read(overflow, length)
+      if (length > outputBuf.length) {
+        outputBuf = new Uint8Array(length * 2)
+        outputPtr = 0
+      }
+      return text
+    }
+    return length ? native.decode(outputBuf.subarray(0, length)) : ''
+  }
   let result: unknown
   if (hasRichContext || (options.sourceFile !== undefined && !native.checkedV2)) {
     const sourceFile = options.sourceFile ?? 'source.ts'

@@ -78,6 +78,70 @@ export fn process_source_checked_v2(
     return result.ptr;
 }
 
+/// Zero-alloc-return error-aware emission into a caller-provided scratch buffer.
+/// When the emitted output fits in `out_buf[0..out_cap]`, copies directly into
+/// `out_buf`, writes `out_len` and `out_status = 0`, and returns `null` (caller
+/// skips `free_result`). When output exceeds `out_cap`, allocates via c_allocator
+/// and returns a non-null pointer that must be released with `free_result`.
+/// On error, sets `out_status != 0`, `out_len = 0`, and returns `null`.
+export fn process_source_into_v2(
+    input: [*]const u8,
+    len: usize,
+    keep_comments: bool,
+    isolated_declarations: bool,
+    jsx_syntax: i8,
+    out_buf: [*]u8,
+    out_cap: usize,
+    out_len: *u64,
+    out_status: *u32,
+) ?[*]const u8 {
+    out_len.* = 0;
+    out_status.* = 0;
+    if (len == 0) return null;
+    const jsx_mode: ?bool = if (jsx_syntax < 0) null else jsx_syntax != 0;
+    const arena = getOrInitArena();
+    _ = arena.reset(.retain_capacity);
+    const arena_alloc = arena.allocator();
+    const source = input[0..len];
+
+    var scanner = Scanner.init(arena_alloc, source, keep_comments, isolated_declarations);
+    if (jsx_mode) |jsx| scanner.jsx_syntax = jsx;
+    _ = scanner.scan() catch |err| {
+        out_status.* = emissionStatus(err);
+        return null;
+    };
+
+    const default_import_order = [_][]const u8{"bun"};
+    const dts_output = emitter.processScannedDeclarations(
+        arena_alloc,
+        arena_alloc,
+        scanner.declarations.items,
+        source,
+        keep_comments,
+        &default_import_order,
+        null,
+        .{ .external_module = scanner.external_module },
+    ) catch |err| {
+        out_status.* = emissionStatus(err);
+        return null;
+    };
+
+    out_len.* = @intCast(dts_output.len);
+    if (dts_output.len <= out_cap) {
+        if (dts_output.len > 0) @memcpy(out_buf[0..dts_output.len], dts_output);
+        return null;
+    }
+
+    const overflow = std.heap.c_allocator.alloc(u8, dts_output.len + 1) catch {
+        out_len.* = 0;
+        out_status.* = 4;
+        return null;
+    };
+    @memcpy(overflow[0..dts_output.len], dts_output);
+    overflow[dts_output.len] = 0;
+    return overflow.ptr;
+}
+
 /// Process TypeScript source → .d.ts output.
 /// Returns a pointer to the result string (null-terminated).
 /// Caller must call free_result() when done.
@@ -577,4 +641,22 @@ test "processSourceInternal preserves nested JSX declarations end to end" {
     const output = result.ptr[0..result.len];
     try std.testing.expect(std.mem.indexOf(u8, output, "Results: () => JSX.Element;") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "resultCount: 2;") != null);
+}
+
+test "process_source_into_v2 writes directly into caller buffer and overflows safely" {
+    const source = "export const answer = 42;\n";
+    var buf: [256]u8 = undefined;
+    var out_len: u64 = 0;
+    var out_status: u32 = 99;
+    const ptr_inline = process_source_into_v2(source.ptr, source.len, true, false, 0, &buf, buf.len, &out_len, &out_status);
+    try std.testing.expectEqual(@as(u32, 0), out_status);
+    try std.testing.expect(ptr_inline == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(out_len)], "export declare const answer: 42;") != null);
+
+    var tiny: [4]u8 = undefined;
+    const ptr_overflow = process_source_into_v2(source.ptr, source.len, true, false, 0, &tiny, tiny.len, &out_len, &out_status);
+    try std.testing.expectEqual(@as(u32, 0), out_status);
+    try std.testing.expect(ptr_overflow != null);
+    defer free_result(ptr_overflow.?, out_len);
+    try std.testing.expect(std.mem.indexOf(u8, ptr_overflow.?[0..@intCast(out_len)], "export declare const answer: 42;") != null);
 }

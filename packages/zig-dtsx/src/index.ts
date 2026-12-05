@@ -36,9 +36,14 @@ const outLenBufferIsolated = new BigUint64Array(1)
 const checkedLength = new BigUint64Array(1)
 const checkedStatus = new Uint32Array(1)
 
-// Pre-allocated input buffer for encodeInto(); grows only when needed.
-// Avoids per-call Uint8Array allocation from encoder.encode().
+// Pre-allocated input/output buffers; grow only when needed.
+// Avoids per-call Uint8Array allocation and eliminates the second free_result FFI call.
 let inputBuf = new Uint8Array(4 * 1024 * 1024) // 4 MB initial
+let outputBuf = new Uint8Array(256 * 1024) // 256 KB initial
+let inputPtr = ptr(inputBuf)
+let outputPtr = ptr(outputBuf)
+const checkedLenPtr = ptr(checkedLength)
+const checkedStatusPtr = ptr(checkedStatus)
 
 // Try the local build first so repository tests exercise the current Zig source.
 // Published packages do not contain zig-out, so they naturally fall through to
@@ -118,6 +123,12 @@ const checkedABI = {
     returns: FFIType.ptr,
   },
 } as const
+const intoV2ABI = {
+  process_source_into_v2: {
+    args: [FFIType.ptr, FFIType.u64, FFIType.bool, FFIType.bool, FFIType.i8, FFIType.ptr, FFIType.u64, FFIType.ptr, FFIType.ptr],
+    returns: FFIType.ptr,
+  },
+} as const
 const checkedBatchABI = {
   process_batch_checked_v1: {
     args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.bool, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr],
@@ -125,10 +136,13 @@ const checkedBatchABI = {
   },
 } as const
 let checkedLib: ReturnType<typeof dlopen<typeof checkedABI>> | null = null
+let intoV2Lib: ReturnType<typeof dlopen<typeof intoV2ABI>> | null = null
 let checkedBatchLib: ReturnType<typeof dlopen<typeof checkedBatchABI>> | null = null
 if (selectedLibPath) {
   try { checkedLib = dlopen(selectedLibPath, checkedABI) }
   catch { /* Older selected libraries retain their legacy unchecked contract. */ }
+  try { intoV2Lib = dlopen(selectedLibPath, intoV2ABI) }
+  catch { /* Older selected libraries fall back to checked v1. */ }
   try { checkedBatchLib = dlopen(selectedLibPath, checkedBatchABI) }
   catch { /* Source-level checked emission remains independently available. */ }
 }
@@ -248,11 +262,33 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
   const maxBytes = sourceCode.length * 3 // UTF-8 worst case
   if (maxBytes > inputBuf.length) {
     inputBuf = new Uint8Array(maxBytes)
+    inputPtr = ptr(inputBuf)
   }
   const { written } = encoder.encodeInto(sourceCode, inputBuf)
 
+  if (intoV2Lib) {
+    const overflow = intoV2Lib.symbols.process_source_into_v2(
+      inputPtr, written, keepComments, isolatedDeclarations, -1,
+      outputPtr, outputBuf.length, checkedLenPtr, checkedStatusPtr,
+    )
+    const length = Number(checkedLength[0])
+    if (checkedStatus[0] !== 0) {
+      if (overflow) free_result(overflow, length)
+      throw emissionError(checkedStatus[0])
+    }
+    if (overflow) {
+      const text = readResult(overflow, length)
+      if (length > outputBuf.length) {
+        outputBuf = new Uint8Array(length * 2)
+        outputPtr = ptr(outputBuf)
+      }
+      return text
+    }
+    return length ? decoder.decode(outputBuf.subarray(0, length)) : ''
+  }
+
   if (checkedLib) {
-    const result = checkedLib.symbols.process_source_checked_v1(ptr(inputBuf), written, keepComments, isolatedDeclarations, ptr(checkedLength), ptr(checkedStatus))
+    const result = checkedLib.symbols.process_source_checked_v1(inputPtr, written, keepComments, isolatedDeclarations, checkedLenPtr, checkedStatusPtr)
     const length = Number(checkedLength[0])
     if (checkedStatus[0] !== 0) {
       if (result) free_result(result, length)

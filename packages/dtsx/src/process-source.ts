@@ -16,8 +16,10 @@ import { isVueFile, transformVueSfcToTs } from './vue'
  */
 export function emitNatively(sourceCode: string, filename: string | undefined, keepComments: boolean, importOrder: readonly string[], isolatedDeclarations: boolean, engine?: DeclarationEngine): string | null {
   if (importOrder.length !== 1 || importOrder[0] !== 'bun') return null
-  if (resolveDeclarationEngine(engine) === 'typescript') return null
-  const source = isVueFile(filename ?? '') ? transformVueSfcToTs(sourceCode) : isStxFile(filename ?? '') ? transformStxToTs(sourceCode) : sourceCode
+  if (engine === 'typescript' || (engine !== 'native' && resolveDeclarationEngine(engine) === 'typescript')) return null
+  const source = filename !== undefined && (isVueFile(filename) || isStxFile(filename))
+    ? (isVueFile(filename) ? transformVueSfcToTs(sourceCode) : transformStxToTs(sourceCode))
+    : sourceCode
   return emitWithNativeEngine(source, { keepComments, isolatedDeclarations, engine, sourceFile: filename })
 }
 
@@ -55,7 +57,7 @@ export function processSource(
     return cached.result
   }
 
-  const result = emitNatively(sourceCode, filename, keepComments, importOrder, isolatedDeclarations, engine)
+  const result = emitNatively(sourceCode, filename, keepComments, importOrder, isolatedDeclarations, resolvedEngine)
   ?? emitWithTypeScriptEngine(sourceCode, filename, keepComments, importOrder, isolatedDeclarations)
 
   // Store in result cache
