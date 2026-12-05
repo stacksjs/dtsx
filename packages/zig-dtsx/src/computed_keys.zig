@@ -112,11 +112,51 @@ fn decoded(allocator: Allocator, literal: []const u8) Error!?Constant {
     return .{ .text = value };
 }
 
+fn isPlainIdent(source: []const u8) bool {
+    if (source.len == 0) return false;
+    const c0 = source[0];
+    if (!((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z') or c0 == '_' or c0 == '$')) return false;
+    for (source[1..]) |c| {
+        if (!((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$')) return false;
+    }
+    return true;
+}
+
+fn isSingleQuotedString(source: []const u8) bool {
+    if (source.len < 2) return false;
+    const q = source[0];
+    if ((q != '\'' and q != '"') or source[source.len - 1] != q) return false;
+    var i: usize = 1;
+    while (i < source.len - 1) : (i += 1) {
+        if (source[i] == '\\') {
+            i += 1;
+            if (i >= source.len - 1) return false;
+        } else if (source[i] == q) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn evaluate(allocator: Allocator, expression: []const u8, constants: *const Constants, depth: usize) Error!?Constant {
     if (depth >= 64) return null;
     const source = trim(expression);
+    if (source.len == 0) return null;
+    if (isSingleQuotedString(source)) return decoded(allocator, source);
+    if (isPlainIdent(source)) {
+        const value = constants.get(source) orelse return null;
+        return if (value == .symbol) null else value;
+    }
+    if (numericPrefix(source) == source.len) {
+        const number = try parseNumber(allocator, source) orelse return null;
+        return .{ .number = number };
+    }
     const items = try syntax.tokenizeDeclarationSyntax(allocator, source);
     defer allocator.free(items);
+    return evaluateTokens(allocator, source, items, constants, depth);
+}
+
+fn evaluateTokens(allocator: Allocator, source: []const u8, items: []const syntax.SyntaxToken, constants: *const Constants, depth: usize) Error!?Constant {
     if (items.len == 0) return null;
     if (items[0].start != 0 or items[items.len - 1].end != source.len) return evaluate(allocator, source[items[0].start..items[items.len - 1].end], constants, depth + 1);
     if (items.len == 1 and items[0].kind == .quoted) return decoded(allocator, source);
@@ -266,29 +306,94 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
                 entry.computed_key_constants = snapshot;
             }
         }
-        const trimmed_val = trim(entry.value);
-        // Object/array literals cannot be Symbol calls, identifier aliases, or scalar constants.
-        if (trimmed_val.len == 0 or trimmed_val[0] == '{' or trimmed_val[0] == '[') continue;
-        const tokens = try syntax.tokenizeDeclarationSyntax(allocator, entry.value);
-        defer allocator.free(tokens);
-        const alias = if (tokens.len == 1 and tokens[0].kind == .word) constants.get(entry.value[tokens[0].start..tokens[0].end]) else null;
-        const symbol_call = !shadows_symbol and tokens.len > 1 and tokens[0].kind == .word and std.mem.eql(u8, entry.value[tokens[0].start..tokens[0].end], "Symbol") and (std.mem.eql(u8, entry.value[tokens[1].start..tokens[1].end], "(") or std.mem.eql(u8, entry.value[tokens[1].start..tokens[1].end], "."));
-        if (std.mem.eql(u8, entry.type_annotation, "unique symbol") or std.mem.eql(u8, entry.type_annotation, "symbol") or alias != null and alias.? == .symbol or symbol_call) {
+        if (std.mem.eql(u8, entry.type_annotation, "unique symbol") or std.mem.eql(u8, entry.type_annotation, "symbol")) {
             try constants.put(entry.name, .symbol);
             continue;
         }
-        const modifiers = entry.modifiers orelse continue;
-        if (modifiers.len == 0 or !std.mem.eql(u8, modifiers[0], "const") or entry.type_annotation.len > 0 or modifiers.len > 1) continue;
-        if (try evaluate(allocator, entry.value, &constants, 0)) |value| {
+        const trimmed_val = trim(entry.value);
+        // Object/array literals cannot be Symbol calls, identifier aliases, or scalar constants.
+        if (trimmed_val.len == 0 or trimmed_val[0] == '{' or trimmed_val[0] == '[') continue;
+        // Fast path for `Symbol(...)` / `Symbol.for(...)` without tokenizing.
+        if (!shadows_symbol and std.mem.startsWith(u8, trimmed_val, "Symbol") and trimmed_val.len > 6 and (trimmed_val[6] == '(' or trimmed_val[6] == '.')) {
+            try constants.put(entry.name, .symbol);
+            continue;
+        }
+        const is_const_unannotated = blk: {
+            const modifiers = entry.modifiers orelse break :blk false;
+            break :blk modifiers.len == 1 and std.mem.eql(u8, modifiers[0], "const") and entry.type_annotation.len == 0;
+        };
+        // Fast path for plain single identifier aliases (no comments/operators).
+        if (isPlainIdent(trimmed_val)) {
+            if (constants.get(trimmed_val)) |alias_val| {
+                if (alias_val == .symbol) {
+                    try constants.put(entry.name, .symbol);
+                    continue;
+                }
+                if (is_const_unannotated) {
+                    try constants.put(entry.name, alias_val);
+                    if (constants.mutable_binding_types.contains(trimmed_val))
+                        try constants.mutable_binding_types.put(entry.name, if (alias_val == .text) "string" else "number");
+                }
+            } else if (is_const_unannotated) {
+                if (std.mem.eql(u8, trimmed_val, "true") or std.mem.eql(u8, trimmed_val, "false")) {
+                    try constants.mutable_binding_types.put(entry.name, "boolean");
+                } else if (constants.mutable_binding_types.get(trimmed_val)) |value_type| {
+                    try constants.mutable_binding_types.put(entry.name, value_type);
+                }
+            }
+            continue;
+        }
+        // Fast path for plain string or numeric literals on unannotated consts.
+        if (is_const_unannotated) {
+            if (isSingleQuotedString(trimmed_val)) {
+                if (try decoded(allocator, trimmed_val)) |value| {
+                    try constants.put(entry.name, value);
+                    try constants.mutable_binding_types.put(entry.name, "string");
+                }
+                continue;
+            }
+            if (numericPrefix(trimmed_val) == trimmed_val.len) {
+                if (try parseNumber(allocator, trimmed_val)) |number| {
+                    try constants.put(entry.name, .{ .number = number });
+                    try constants.mutable_binding_types.put(entry.name, "number");
+                }
+                continue;
+            }
+            // Functions, arrows, classes, and `new` expressions cannot fold to scalar computed keys.
+            if ((std.mem.startsWith(u8, trimmed_val, "function") and trimmed_val.len > 8 and (trimmed_val[8] == ' ' or trimmed_val[8] == '(' or trimmed_val[8] == '*')) or
+                (std.mem.startsWith(u8, trimmed_val, "async") and trimmed_val.len > 5 and (trimmed_val[5] == ' ' or trimmed_val[5] == '(')) or
+                (std.mem.startsWith(u8, trimmed_val, "class") and trimmed_val.len > 5 and (trimmed_val[5] == ' ' or trimmed_val[5] == '{')) or
+                std.mem.startsWith(u8, trimmed_val, "new "))
+            {
+                continue;
+            }
+            // Any quote-free expression containing `{` or `=>` cannot be a scalar key constant.
+            if (std.mem.indexOfAny(u8, trimmed_val, "'\"`") == null and (std.mem.indexOfScalar(u8, trimmed_val, '{') != null or std.mem.indexOf(u8, trimmed_val, "=>") != null)) continue;
+        } else {
+            // Non-const or annotated values can only matter if a comment precedes `Symbol(...)` or a symbol alias.
+            if (trimmed_val[0] != '/') continue;
+        }
+        const tokens = try syntax.tokenizeDeclarationSyntax(allocator, trimmed_val);
+        defer allocator.free(tokens);
+        const alias = if (tokens.len == 1 and tokens[0].kind == .word) constants.get(trimmed_val[tokens[0].start..tokens[0].end]) else null;
+        const symbol_call = !shadows_symbol and tokens.len > 1 and tokens[0].kind == .word and std.mem.eql(u8, trimmed_val[tokens[0].start..tokens[0].end], "Symbol") and (std.mem.eql(u8, trimmed_val[tokens[1].start..tokens[1].end], "(") or std.mem.eql(u8, trimmed_val[tokens[1].start..tokens[1].end], "."));
+        if ((alias != null and alias.? == .symbol) or symbol_call) {
+            try constants.put(entry.name, .symbol);
+            continue;
+        }
+        if (!is_const_unannotated) continue;
+        if (try evaluateTokens(allocator, trimmed_val, tokens, &constants, 0)) |value| {
             try constants.put(entry.name, value);
             const identifier = tokens.len == 1 and tokens[0].kind == .word;
-            if (!identifier or constants.mutable_binding_types.contains(trim(entry.value)))
+            if (!identifier or constants.mutable_binding_types.contains(trimmed_val))
                 try constants.mutable_binding_types.put(entry.name, if (value == .text) "string" else "number");
-        } else if (std.mem.eql(u8, trim(entry.value), "true") or std.mem.eql(u8, trim(entry.value), "false")) {
-            try constants.mutable_binding_types.put(entry.name, "boolean");
         } else if (tokens.len == 1 and tokens[0].kind == .word) {
-            if (constants.mutable_binding_types.get(trim(entry.value))) |value_type|
+            const word = trimmed_val[tokens[0].start..tokens[0].end];
+            if (std.mem.eql(u8, word, "true") or std.mem.eql(u8, word, "false")) {
+                try constants.mutable_binding_types.put(entry.name, "boolean");
+            } else if (constants.mutable_binding_types.get(word)) |value_type| {
                 try constants.mutable_binding_types.put(entry.name, value_type);
+            }
         }
     }
 }
