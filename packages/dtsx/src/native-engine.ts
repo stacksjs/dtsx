@@ -72,6 +72,8 @@ export function parseDeclarationEngine(value: unknown, source: string = 'engine'
 }
 
 let processEngine: DeclarationEngine | undefined
+let envEngineLoaded = false
+let envEngine: DeclarationEngine | undefined
 
 /**
  * Set the engine for every later emission in this process that does not name
@@ -86,7 +88,14 @@ export function setDeclarationEngine(engine: DeclarationEngine | undefined): voi
  * the process-wide one, else `DTSX_ENGINE`, else `native`.
  */
 export function resolveDeclarationEngine(requested?: DeclarationEngine): DeclarationEngine {
-  return parseDeclarationEngine(requested) ?? processEngine ?? parseDeclarationEngine(process.env.DTSX_ENGINE, 'DTSX_ENGINE') ?? 'native'
+  if (requested === 'native' || requested === 'typescript') return requested
+  if (requested !== undefined) return parseDeclarationEngine(requested) ?? 'native'
+  if (processEngine !== undefined) return processEngine
+  if (!envEngineLoaded) {
+    envEngine = parseDeclarationEngine(process.env.DTSX_ENGINE, 'DTSX_ENGINE')
+    envEngineLoaded = true
+  }
+  return envEngine ?? 'native'
 }
 
 let loaded: NativeLibrary | null | undefined
@@ -220,7 +229,7 @@ export function nativeEngineAvailable(engine?: DeclarationEngine): boolean {
 }
 
 const encoder = new TextEncoder()
-let input = new Uint8Array(64 * 1024)
+let input = new Uint8Array(1024 * 1024)
 let outputBuf = new Uint8Array(256 * 1024)
 const outLength = new BigUint64Array(1)
 const outStatus = new Uint32Array(1)
@@ -228,6 +237,57 @@ let inputPtr = 0
 let outputPtr = 0
 let outLengthPtr = 0
 let outStatusPtr = 0
+
+/**
+ * Positional fast path for source-only native emission (no inference/augmentation
+ * context and no options-object allocation per call).
+ */
+export function emitNativeSourceFast(
+  source: string,
+  keepComments: boolean,
+  isolatedDeclarations: boolean,
+  sourceFile?: string,
+  engine?: DeclarationEngine,
+): string | null {
+  if (engine === 'typescript' || (engine !== 'native' && resolveDeclarationEngine(engine) === 'typescript')) return null
+  const native = library()
+  if (!native) return null
+  if (source.length === 0) return ''
+  const maxBytes = source.length * 3
+  if (maxBytes > input.length) {
+    input = new Uint8Array(maxBytes)
+    inputPtr = 0
+  }
+  const { written } = encoder.encodeInto(source, input)
+  if (native.intoV2) {
+    if (inputPtr === 0) inputPtr = native.ptrOf(input)
+    if (outputPtr === 0) outputPtr = native.ptrOf(outputBuf)
+    if (outLengthPtr === 0) outLengthPtr = native.ptrOf(outLength)
+    if (outStatusPtr === 0) outStatusPtr = native.ptrOf(outStatus)
+    const jsxSyntax = sourceFile === undefined
+      ? -1
+      : (sourceFile.endsWith('.tsx') || sourceFile.endsWith('.jsx') ? 1 : 0)
+    const overflow = native.intoV2(
+      inputPtr, written, keepComments, isolatedDeclarations, jsxSyntax,
+      outputPtr, outputBuf.length, outLengthPtr, outStatusPtr,
+    )
+    const length = Number(outLength[0])
+    if (outStatus[0] !== 0) {
+      if (overflow) native.read(overflow, length)
+      return null
+    }
+    if (overflow) {
+      const text = native.read(overflow, length)
+      if (length > outputBuf.length) {
+        outputBuf = new Uint8Array(length * 2)
+        outputPtr = 0
+      }
+      return text
+    }
+    return length ? native.decode(outputBuf.subarray(0, length)) : ''
+  }
+  return emitWithNativeEngine(source, { keepComments, isolatedDeclarations, sourceFile, engine })
+}
 
 /**
  * Emit declarations natively. Returns `null` when the engine is unavailable or

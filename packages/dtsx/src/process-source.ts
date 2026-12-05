@@ -3,7 +3,7 @@ import type { ProcessingContext } from './types'
 import { extractDeclarations } from './extractor/extract'
 import { hashContent } from './extractor/hash'
 import { scanIsolatedDeclarations, scanSemanticDeclarations } from './extractor/scanner'
-import { emitWithNativeEngine, resolveDeclarationEngine } from './native-engine'
+import { emitNativeSourceFast, resolveDeclarationEngine } from './native-engine'
 import { processDeclarations } from './processor'
 import { isStxFile, transformStxToTs } from './stx'
 import { isVueFile, transformVueSfcToTs } from './vue'
@@ -17,19 +17,29 @@ import { isVueFile, transformVueSfcToTs } from './vue'
 export function emitNatively(sourceCode: string, filename: string | undefined, keepComments: boolean, importOrder: readonly string[], isolatedDeclarations: boolean, engine?: DeclarationEngine): string | null {
   if (importOrder.length !== 1 || importOrder[0] !== 'bun') return null
   if (engine === 'typescript' || (engine !== 'native' && resolveDeclarationEngine(engine) === 'typescript')) return null
-  const source = filename !== undefined && (isVueFile(filename) || isStxFile(filename))
-    ? (isVueFile(filename) ? transformVueSfcToTs(sourceCode) : transformStxToTs(sourceCode))
-    : sourceCode
-  return emitWithNativeEngine(source, { keepComments, isolatedDeclarations, engine, sourceFile: filename })
+  let source = sourceCode
+  if (filename !== undefined && !filename.endsWith('.ts') && !filename.endsWith('.mts') && !filename.endsWith('.cts') && !filename.endsWith('.tsx')) {
+    if (isVueFile(filename)) source = transformVueSfcToTs(sourceCode)
+    else if (isStxFile(filename)) source = transformStxToTs(sourceCode)
+  }
+  return emitNativeSourceFast(source, keepComments, isolatedDeclarations, filename, engine)
 }
 
 // ---------------------------------------------------------------------------
 // Result-level cache: caches the FINAL DTS output string, not just declarations.
-// This eliminates processDeclarations entirely on repeated calls (the #1 bottleneck).
+// Uses reference equality + lazy content hashing so one-shot / cache-miss calls
+// never pay for Bun.hash() over the entire source text.
 // ---------------------------------------------------------------------------
 const MAX_RESULT_CACHE_SIZE = 100
 let _resultAccessCounter = 0
-const resultCache = new Map<string, { result: string, contentHash: number | bigint, lastAccess: number }>()
+interface ResultCacheEntry {
+  result: string
+  sourceRef: string
+  sourceLen: number
+  contentHash?: number | bigint
+  lastAccess: number
+}
+const resultCache = new Map<string, ResultCacheEntry>()
 
 /**
  * Process TypeScript source code from a string (for stdin support)
@@ -44,24 +54,33 @@ export function processSource(
   isolatedDeclarations: boolean = false,
   engine?: DeclarationEngine,
 ): string {
-  // Check result cache first — avoids both extraction AND processing on hit
-  const contentHash = hashContent(sourceCode)
   const resolvedEngine = resolveDeclarationEngine(engine)
   const orderKey = importOrder.length === 1 && importOrder[0] === 'bun' ? 'b' : `j${JSON.stringify(importOrder)}`
   const nameKey = filename === undefined ? 'u' : `s${filename.length}:${filename}`
   const cacheKey = `${nameKey}\0${keepComments ? 1 : 0}${isolatedDeclarations ? 1 : 0}${resolvedEngine[0]}\0${orderKey}`
-  const cached = resultCache.get(cacheKey)
+  const cached = resultCache.size > 0 ? resultCache.get(cacheKey) : undefined
 
-  if (cached && cached.contentHash === contentHash) {
-    cached.lastAccess = ++_resultAccessCounter
-    return cached.result
+  if (cached) {
+    if (cached.sourceRef === sourceCode) {
+      cached.lastAccess = ++_resultAccessCounter
+      return cached.result
+    }
+    if (cached.sourceLen === sourceCode.length) {
+      const contentHash = hashContent(sourceCode)
+      if (cached.contentHash === undefined) cached.contentHash = hashContent(cached.sourceRef)
+      if (cached.contentHash === contentHash) {
+        cached.sourceRef = sourceCode
+        cached.lastAccess = ++_resultAccessCounter
+        return cached.result
+      }
+    }
   }
 
   const result = emitNatively(sourceCode, filename, keepComments, importOrder, isolatedDeclarations, resolvedEngine)
-  ?? emitWithTypeScriptEngine(sourceCode, filename, keepComments, importOrder, isolatedDeclarations)
+    ?? emitWithTypeScriptEngine(sourceCode, filename, keepComments, importOrder, isolatedDeclarations)
 
-  // Store in result cache
-  resultCache.set(cacheKey, { result, contentHash, lastAccess: ++_resultAccessCounter })
+  // Store in result cache without eagerly hashing on every miss.
+  resultCache.set(cacheKey, { result, sourceRef: sourceCode, sourceLen: sourceCode.length, lastAccess: ++_resultAccessCounter })
 
   if (resultCache.size > MAX_RESULT_CACHE_SIZE) {
     // Batch evict ~10% to amortize O(n) scan cost
