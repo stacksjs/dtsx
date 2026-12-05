@@ -1418,7 +1418,8 @@ const CandidateWords = struct {
     /// whether any found name is a private function or variable.
     fn collect(self: CandidateWords, text: []const u8, found: *std.StringHashMap(void)) !bool {
         const count = self.names.count();
-        if (count == 0 or text.len == 0) return false;
+        if (count == 0 or text.len < self.filter.min_len) return false;
+        if (!self.filter.has_value_decl and found.count() == count) return false;
         var mentions_value = false;
         // For a single candidate name, one SIMD indexOf beats scanning every word.
         if (count == 1) {
@@ -1432,9 +1433,56 @@ const CandidateWords = struct {
             }
             return mentions_value;
         }
+        // When candidates share <= 4 distinct first bytes (common in modules with
+        // private helper types), SIMD-skip directly to those bytes at 16 bytes/step.
+        if (self.filter.first_char_count >= 1 and self.filter.first_char_count <= 4) {
+            const fc = self.filter.first_chars;
+            const nfc = self.filter.first_char_count;
+            const v0: @Vector(16, u8) = @splat(fc[0]);
+            const v1: @Vector(16, u8) = @splat(fc[1]);
+            const v2: @Vector(16, u8) = @splat(fc[2]);
+            const v3: @Vector(16, u8) = @splat(fc[3]);
+            var i: usize = 0;
+            while (i < text.len) {
+                while (i + 16 <= text.len) {
+                    const chunk: @Vector(16, u8) = text[i..][0..16].*;
+                    const interesting = switch (nfc) {
+                        1 => chunk == v0,
+                        2 => (chunk == v0) | (chunk == v1),
+                        3 => (chunk == v0) | (chunk == v1) | (chunk == v2),
+                        else => (chunk == v0) | (chunk == v1) | (chunk == v2) | (chunk == v3),
+                    };
+                    const mask: u16 = @bitCast(interesting);
+                    if (mask == 0) {
+                        i += 16;
+                    } else {
+                        i += @ctz(mask);
+                        break;
+                    }
+                }
+                if (i >= text.len) break;
+                if (!self.filter.hasFirstByte(text[i]) or (i > 0 and module_syntax.ident_char_table[text[i - 1]])) {
+                    i += 1;
+                    continue;
+                }
+                const start = i;
+                i += 1;
+                while (i < text.len and module_syntax.ident_char_table[text[i]]) i += 1;
+                const word = text[start..i];
+                if (!self.filter.mayContainLengthAndLast(word)) continue;
+                const candidate = self.names.getPtr(word) orelse continue;
+                try found.put(word, {});
+                if (candidate.kind == .function_decl or candidate.kind == .variable_decl) {
+                    mentions_value = true;
+                } else if (!self.filter.has_value_decl and found.count() == count) {
+                    return false;
+                }
+            }
+            return mentions_value;
+        }
         var i: usize = 0;
         while (i < text.len) {
-            if (!module_syntax.ident_start_table[text[i]]) {
+            if (!self.filter.hasFirstByte(text[i]) or (i > 0 and module_syntax.ident_char_table[text[i - 1]])) {
                 i += 1;
                 continue;
             }
@@ -1442,10 +1490,14 @@ const CandidateWords = struct {
             i += 1;
             while (i < text.len and module_syntax.ident_char_table[text[i]]) i += 1;
             const word = text[start..i];
-            if (!self.filter.mayContain(word)) continue;
+            if (!self.filter.mayContainLengthAndLast(word)) continue;
             const candidate = self.names.getPtr(word) orelse continue;
             try found.put(word, {});
-            if (candidate.kind == .function_decl or candidate.kind == .variable_decl) mentions_value = true;
+            if (candidate.kind == .function_decl or candidate.kind == .variable_decl) {
+                mentions_value = true;
+            } else if (!self.filter.has_value_decl and found.count() == count) {
+                return false;
+            }
         }
         return mentions_value;
     }
@@ -1457,22 +1509,37 @@ const CandidateFilter = struct {
     lengths: u64 = 0,
     first_bytes: [4]u64 = .{ 0, 0, 0, 0 },
     last_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    first_chars: [4]u8 = .{ 0, 0, 0, 0 },
+    first_char_count: u8 = 0,
+    min_len: usize = std.math.maxInt(usize),
     has_non_function: bool = false,
+    has_value_decl: bool = false,
 
     fn init(names: *const std.StringHashMap(Declaration)) CandidateFilter {
         var filter = CandidateFilter{};
         var it = names.iterator();
         while (it.next()) |entry| {
             filter.add(entry.key_ptr.*);
-            if (entry.value_ptr.kind != .function_decl) filter.has_non_function = true;
+            const kind = entry.value_ptr.kind;
+            if (kind != .function_decl) filter.has_non_function = true;
+            if (kind == .function_decl or kind == .variable_decl) filter.has_value_decl = true;
         }
+        if (filter.min_len == std.math.maxInt(usize)) filter.min_len = 0;
         return filter;
     }
 
     fn add(self: *CandidateFilter, name: []const u8) void {
         if (name.len == 0) return;
+        if (name.len < self.min_len) self.min_len = name.len;
         self.lengths |= lengthBit(name.len);
-        self.first_bytes[name[0] >> 6] |= @as(u64, 1) << @intCast(name[0] & 63);
+        const first = name[0];
+        if (!self.hasFirstByte(first)) {
+            if (self.first_char_count < 4) {
+                self.first_chars[self.first_char_count] = first;
+            }
+            if (self.first_char_count < 5) self.first_char_count += 1;
+        }
+        self.first_bytes[first >> 6] |= @as(u64, 1) << @intCast(first & 63);
         const last = name[name.len - 1];
         self.last_bytes[last >> 6] |= @as(u64, 1) << @intCast(last & 63);
     }
@@ -1481,12 +1548,20 @@ const CandidateFilter = struct {
         return @as(u64, 1) << @intCast(@min(len, 63));
     }
 
-    inline fn mayContain(self: CandidateFilter, word: []const u8) bool {
-        if (word.len == 0) return false;
+    inline fn hasFirstByte(self: CandidateFilter, byte: u8) bool {
+        return self.first_bytes[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63)) != 0;
+    }
+
+    inline fn mayContainLengthAndLast(self: CandidateFilter, word: []const u8) bool {
+        if (word.len < self.min_len) return false;
         const last = word[word.len - 1];
         return self.lengths & lengthBit(word.len) != 0 and
-            self.first_bytes[word[0] >> 6] & (@as(u64, 1) << @intCast(word[0] & 63)) != 0 and
             self.last_bytes[last >> 6] & (@as(u64, 1) << @intCast(last & 63)) != 0;
+    }
+
+    inline fn mayContain(self: CandidateFilter, word: []const u8) bool {
+        if (word.len == 0) return false;
+        return self.hasFirstByte(word[0]) and self.mayContainLengthAndLast(word);
     }
 };
 
