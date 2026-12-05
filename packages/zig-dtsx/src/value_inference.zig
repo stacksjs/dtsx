@@ -6,7 +6,7 @@ const syntax = @import("module_specifiers.zig");
 const refs = @import("declaration_references.zig");
 const type_inf = @import("type_inference.zig");
 const Declaration = @import("types.zig").Declaration;
-const Binding = struct { declared: ?[]const u8 = null, flow: ?[]const u8 = null, unresolved: bool = false, active: bool = false };
+const Binding = struct { declared: ?[]const u8 = null, flow: ?[]const u8 = null, typeof_name: ?[]const u8 = null, unresolved: bool = false, active: bool = false };
 const Value = struct { type: ?[]const u8 = null, unresolved: bool = false };
 const Write = struct { binding: *Binding, operator: []const u8 };
 const Deferred = struct { start: usize, end: usize };
@@ -633,16 +633,14 @@ const Context = struct {
     }
 };
 
-fn addBinding(allocator: std.mem.Allocator, entry: *Declaration, bindings: *std.StringHashMap(Binding)) !void {
+fn addBinding(entry: *Declaration, bindings: *std.StringHashMap(Binding)) !void {
     switch (entry.kind) {
         .function_decl, .class_decl, .enum_decl => {
-            const identity = try std.fmt.allocPrint(allocator, "typeof {s}", .{entry.name});
-            try bindings.put(entry.name, .{ .declared = identity, .flow = identity });
+            try bindings.put(entry.name, .{ .typeof_name = entry.name });
         },
         .import_decl => if (entry.parsed_import) |parsed| {
             for (parsed.resolved_items) |name| {
-                const identity = try std.fmt.allocPrint(allocator, "typeof {s}", .{name});
-                try bindings.put(name, .{ .declared = identity, .flow = identity });
+                try bindings.put(name, .{ .typeof_name = name });
             }
         },
         .variable_decl => try bindings.put(entry.name, .{ .declared = if (entry.type_annotation.len > 0) entry.type_annotation else null }),
@@ -738,14 +736,22 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
     defer context.inferred_calls.deinit();
     var ordered = std.array_list.Managed(*Declaration).init(allocator);
     defer ordered.deinit();
+    var binding_count: usize = declarations.len + candidates.count();
+    for (declarations) |entry| {
+        if (entry.kind == .import_decl) {
+            if (entry.parsed_import) |parsed| binding_count += parsed.resolved_items.len;
+        }
+    }
+    try ordered.ensureTotalCapacity(declarations.len + candidates.count());
+    try context.bindings.ensureTotalCapacity(@intCast(@min(binding_count, std.math.maxInt(u32))));
     for (declarations) |*entry| {
         try ordered.append(entry);
-        try addBinding(allocator, entry, &context.bindings);
+        try addBinding(entry, &context.bindings);
     }
     var values = candidates.valueIterator();
     while (values.next()) |entry| {
         try ordered.append(entry);
-        try addBinding(allocator, entry, &context.bindings);
+        try addBinding(entry, &context.bindings);
     }
     std.mem.sort(*Declaration, ordered.items, {}, sourceOrder);
     for (ordered.items) |entry| if (entry.kind == .function_decl and entry.generics.len == 0) try context.functions.put(entry.name, {});
@@ -818,6 +824,16 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
         has_alias = true;
     }
     if (!has_alias) return;
+    // Materialize `typeof <name>` strings only when alias/call flow analysis actually runs.
+    var binding_it = context.bindings.valueIterator();
+    while (binding_it.next()) |b| {
+        if (b.typeof_name) |tname| {
+            const identity = try std.fmt.allocPrint(allocator, "typeof {s}", .{tname});
+            b.declared = identity;
+            b.flow = identity;
+            b.typeof_name = null;
+        }
+    }
     const late_items: ?[]const syntax.SyntaxToken = if (source_items == null and source_tokens == null) try syntax.tokenizeDeclarationSyntax(allocator, source) else null;
     defer if (late_items) |tokens| allocator.free(tokens);
     const items = source_items orelse source_tokens orelse late_items.?;

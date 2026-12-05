@@ -83,9 +83,10 @@ pub const Scanner = struct {
     regex_cursor: ?lexical.RegexCursor = null,
 
     pub fn init(allocator: Allocator, source: []const u8, keep_comments: bool, isolated_declarations: bool) Scanner {
-        // Pre-size declarations: typical TS file has ~1 declaration per 200 bytes
+        // Pre-size declarations: avoid both mid-scan reallocs on dense files
+        // (~1 decl / 100 bytes) and multi-MB over-allocation on huge implementation files.
         var declarations = std.array_list.Managed(Declaration).init(allocator);
-        declarations.ensureTotalCapacity(@max(source.len / 200, 8)) catch {};
+        declarations.ensureTotalCapacity(@min(@max(source.len / 100, 16), 512)) catch {};
         return .{
             .source = source,
             .pos = 0,
@@ -751,30 +752,9 @@ pub const Scanner = struct {
         const slash_vec: @Vector(16, u8) = @splat(ch.CH_SLASH);
 
         while (pos < len) {
-            // 32-byte unrolled SIMD fast-skip: a single `@reduce(.Or, ...)`
-            // skips 32 boring bytes with no bitmask materialization.
-            while (pos + 32 <= len) {
-                const chunk0: @Vector(16, u8) = src[pos..][0..16].*;
-                const chunk1: @Vector(16, u8) = src[pos + 16 ..][0..16].*;
-                const hit0 = (chunk0 == open_vec) | (chunk0 == close_vec) |
-                    (chunk0 == squote_vec) | (chunk0 == dquote_vec) |
-                    (chunk0 == btick_vec) | (chunk0 == slash_vec);
-                const hit1 = (chunk1 == open_vec) | (chunk1 == close_vec) |
-                    (chunk1 == squote_vec) | (chunk1 == dquote_vec) |
-                    (chunk1 == btick_vec) | (chunk1 == slash_vec);
-                if (@reduce(.Or, hit0 | hit1)) {
-                    if (@reduce(.Or, hit0)) {
-                        const mask0: u16 = @bitCast(hit0);
-                        pos += @ctz(mask0);
-                    } else {
-                        const mask1: u16 = @bitCast(hit1);
-                        pos += 16 + @ctz(mask1);
-                    }
-                    break;
-                }
-                pos += 32;
-            }
-            if (pos + 16 <= len and pos + 32 > len) {
+            // 16-byte SIMD fast-skip gated by `@reduce(.Or, ...)` so ARM64 NEON
+            // skips boring chunks in a single `umaxv` with zero `@bitCast` overhead.
+            while (pos + 16 <= len) {
                 const chunk: @Vector(16, u8) = src[pos..][0..16].*;
                 const interesting = (chunk == open_vec) |
                     (chunk == close_vec) |
@@ -785,10 +765,9 @@ pub const Scanner = struct {
                 if (@reduce(.Or, interesting)) {
                     const mask: u16 = @bitCast(interesting);
                     pos += @ctz(mask);
-                } else {
-                    pos += 16;
-                    continue;
+                    break;
                 }
+                pos += 16;
             }
             if (pos >= len) break;
 

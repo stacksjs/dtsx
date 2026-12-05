@@ -221,11 +221,10 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
     }
 
     const text = s.sliceTrimmed(stmt_start, s.pos);
-    // Zero-tokenization fast path for clean imports (no comments, escapes, or multiline whitespace quirks).
+    // Zero-tokenization fast path for clean single- or multi-line imports (no comments or escapes).
     const simple_import = import_equals == null and found_quote and spec_quote_end > spec_quote_start + 1 and
-        std.mem.indexOf(u8, text, "//") == null and std.mem.indexOf(u8, text, "/*") == null and
-        std.mem.indexOfScalar(u8, text, '\\') == null and std.mem.indexOfScalar(u8, text, '\n') == null and
-        std.mem.indexOfScalar(u8, text, '\r') == null and std.mem.indexOfScalar(u8, text, '\t') == null;
+        ch.indexOf(text, "//", 0) == null and ch.indexOf(text, "/*", 0) == null and
+        ch.indexOfChar(text, '\\', 0) == null;
 
     var syntax: []const u8 = text;
     var clause_end: ?usize = null;
@@ -233,7 +232,7 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         // Locate `from` immediately before the module specifier quote in `text`.
         const rel_q_start = spec_quote_start - stmt_start;
         var before_q = rel_q_start;
-        while (before_q > 0 and text[before_q - 1] == ' ') before_q -= 1;
+        while (before_q > 0 and ch.isWhitespace(text[before_q - 1])) before_q -= 1;
         if (before_q >= 4 and std.mem.eql(u8, text[before_q - 4 .. before_q], "from") and
             (before_q == 4 or !module_specifiers.ident_char_table[text[before_q - 5]]))
         {
@@ -249,20 +248,24 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
             return .{ .kind = .unknown_decl };
         };
     }
-    // Check for 'import type '
-    const is_type_only = if (import_equals) |binding| binding.is_type_only else if (clause_end) |end|
-        ch.startsWith(ch.sliceTrimmed(syntax, 0, end), "import type ") and !ch.startsWith(ch.sliceTrimmed(syntax, 12, end), ",")
-    else
-        false;
+    // Check for 'import type ...' (allowing any ASCII whitespace or brace/star after `type`)
+    const is_type_only = if (import_equals) |binding| binding.is_type_only else if (clause_end) |end| blk: {
+        const clause = ch.sliceTrimmed(syntax, 0, end);
+        if (!ch.startsWith(clause, "import") or clause.len <= 6 or (!ch.isWhitespace(clause[6]) and clause[6] != '{' and clause[6] != '*')) break :blk false;
+        const after_imp = ch.sliceTrimmed(clause, 6, clause.len);
+        if (!ch.startsWith(after_imp, "type") or after_imp.len <= 4 or (!ch.isWhitespace(after_imp[4]) and after_imp[4] != '{' and after_imp[4] != '*')) break :blk false;
+        const after_type = ch.sliceTrimmed(after_imp, 4, after_imp.len);
+        break :blk after_type.len > 0 and after_type[0] != ',';
+    } else false;
 
     // Detect side-effect imports
     var is_side_effect = false;
     {
         var si: usize = 6; // skip 'import'
-        while (si < syntax.len and (syntax[si] == ch.CH_SPACE or syntax[si] == ch.CH_TAB)) si += 1;
+        while (si < syntax.len and ch.isWhitespace(syntax[si])) si += 1;
         if (si < syntax.len and syntax[si] == 't' and si + 4 <= syntax.len and std.mem.eql(u8, syntax[si .. si + 4], "type")) {
             si += 4;
-            while (si < syntax.len and (syntax[si] == ch.CH_SPACE or syntax[si] == ch.CH_TAB)) si += 1;
+            while (si < syntax.len and ch.isWhitespace(syntax[si])) si += 1;
         }
         if (si < syntax.len) {
             const qc = syntax[si];
@@ -308,35 +311,38 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         const from_idx = clause_end orelse break :pi;
         var import_part = ch.sliceTrimmed(syntax, 0, from_idx);
 
-        // Strip 'import' and optional 'type'
-        if (is_type_only and ch.startsWith(import_part, "import type ")) {
-            import_part = ch.sliceTrimmed(import_part, 12, import_part.len);
-        } else if (ch.startsWith(import_part, "import ")) {
-            import_part = ch.sliceTrimmed(import_part, 7, import_part.len);
+        // Strip 'import' and optional 'type' / 'defer' (allowing any ASCII whitespace)
+        if (ch.startsWith(import_part, "import") and import_part.len > 6 and
+            (ch.isWhitespace(import_part[6]) or import_part[6] == '{' or import_part[6] == '*'))
+        {
+            import_part = ch.sliceTrimmed(import_part, 6, import_part.len);
         }
-        if (is_type_only and ch.startsWith(import_part, "type ")) {
-            import_part = ch.sliceTrimmed(import_part, 5, import_part.len);
+        if (is_type_only and ch.startsWith(import_part, "type") and import_part.len > 4 and
+            (ch.isWhitespace(import_part[4]) or import_part[4] == '{' or import_part[4] == '*'))
+        {
+            import_part = ch.sliceTrimmed(import_part, 4, import_part.len);
         }
-        if (!is_type_only and ch.startsWith(import_part, "defer ")) {
-            const after_defer = ch.sliceTrimmed(import_part, 6, import_part.len);
+        if (!is_type_only and ch.startsWith(import_part, "defer") and import_part.len > 5 and ch.isWhitespace(import_part[5])) {
+            const after_defer = ch.sliceTrimmed(import_part, 5, import_part.len);
             if (after_defer.len > 0 and after_defer[0] == '*') import_part = after_defer;
         }
 
+        const est_items = @max(import_part.len / 24, 8);
         var default_name: ?[]const u8 = null;
         var named_items = std.array_list.Managed([]const u8).init(s.allocator);
-        named_items.ensureTotalCapacity(8) catch |err| {
+        named_items.ensureTotalCapacity(est_items) catch |err| {
             s.pending_error = err;
             return .{ .kind = .unknown_decl };
         };
 
         // Also collect "resolved" items (with type/as stripped) for filtering
         var resolved_items = std.array_list.Managed([]const u8).init(s.allocator);
-        resolved_items.ensureTotalCapacity(8) catch |err| {
+        resolved_items.ensureTotalCapacity(est_items) catch |err| {
             s.pending_error = err;
             return .{ .kind = .unknown_decl };
         };
         var named_locals = std.array_list.Managed([]const u8).init(s.allocator);
-        named_locals.ensureTotalCapacity(8) catch |err| {
+        named_locals.ensureTotalCapacity(est_items) catch |err| {
             s.pending_error = err;
             return .{ .kind = .unknown_decl };
         };
@@ -393,36 +399,55 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
 
             // Named imports — fast scalar comma split when simple_import has no quoted string names.
             const named_part = import_part[bs + 1 .. be];
-            const simple_named = simple_import and std.mem.indexOfScalar(u8, named_part, '\'') == null and std.mem.indexOfScalar(u8, named_part, '"') == null;
+            const simple_named = simple_import and ch.indexOfChar(named_part, '\'', 0) == null and ch.indexOfChar(named_part, '"', 0) == null;
             if (simple_named) {
                 var split_it = std.mem.splitScalar(u8, named_part, ',');
                 while (split_it.next()) |raw_item| {
                     const trimmed = ch.sliceTrimmed(raw_item, 0, raw_item.len);
                     if (trimmed.len == 0) continue;
-                    named_items.append(trimmed) catch |err| {
+                    // Normalize internal multi-space/tab/newline runs only when present
+                    // (single identifiers like `Foo` take zero allocations).
+                    var needs_norm = false;
+                    var prev_ws = false;
+                    for (trimmed) |bc| {
+                        if (bc == '\t' or bc == '\n' or bc == '\r' or (bc == ' ' and prev_ws)) {
+                            needs_norm = true;
+                            break;
+                        }
+                        prev_ws = (bc == ' ');
+                    }
+                    const display_item: []const u8 = if (needs_norm) blk: {
+                        const buf = s.allocator.alloc(u8, trimmed.len) catch |err| {
+                            s.pending_error = err;
+                            return .{ .kind = .unknown_decl };
+                        };
+                        var wp: usize = 0;
+                        var in_ws = false;
+                        for (trimmed) |bc| {
+                            if (bc <= 32) {
+                                if (!in_ws) {
+                                    buf[wp] = ' ';
+                                    wp += 1;
+                                    in_ws = true;
+                                }
+                            } else {
+                                buf[wp] = bc;
+                                wp += 1;
+                                in_ws = false;
+                            }
+                        }
+                        break :blk buf[0..wp];
+                    } else trimmed;
+                    named_items.append(display_item) catch |err| {
                         s.pending_error = err;
                         return .{ .kind = .unknown_decl };
                     };
-                    var resolved = trimmed;
-                    if (resolved.len > 4 and ch.startsWith(resolved, "type") and resolved[4] <= 32) {
-                        const rest = ch.sliceTrimmed(resolved, 4, resolved.len);
-                        const starts_as = rest.len > 2 and rest[0] == 'a' and rest[1] == 's' and rest[2] <= 32;
-                        if (!starts_as and rest.len > 0) resolved = rest;
+                    var resolved = display_item;
+                    if (resolved.len > 5 and ch.startsWith(resolved, "type ") and !ch.startsWith(resolved[5..], "as ")) {
+                        resolved = resolved[5..];
                     }
-                    // Find last whitespace-delimited `as`
-                    var as_pos: ?usize = null;
-                    if (resolved.len >= 4) {
-                        var k: usize = resolved.len - 3;
-                        while (k >= 1) : (k -= 1) {
-                            if (resolved[k] == 'a' and resolved[k + 1] == 's' and resolved[k - 1] <= 32 and resolved[k + 2] <= 32) {
-                                as_pos = k;
-                                break;
-                            }
-                            if (k == 1) break;
-                        }
-                    }
-                    if (as_pos) |as_idx| {
-                        resolved = ch.sliceTrimmed(resolved, as_idx + 2, resolved.len);
+                    if (std.mem.lastIndexOf(u8, resolved, " as ")) |as_idx| {
+                        resolved = resolved[as_idx + 4 ..];
                     }
                     named_locals.append(resolved) catch |err| {
                         s.pending_error = err;
@@ -501,6 +526,15 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         };
     }
 
+    const parsed_import_ptr: ?*const types.ParsedImport = if (parsed_import) |pi| blk: {
+        const ptr = s.allocator.create(types.ParsedImport) catch |err| {
+            s.pending_error = err;
+            return .{ .kind = .unknown_decl };
+        };
+        ptr.* = pi;
+        break :blk ptr;
+    } else null;
+
     return .{
         .kind = .import_decl,
         .name = "",
@@ -512,7 +546,7 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         .leading_comments = comments,
         .start = stmt_start,
         .end = s.pos,
-        .parsed_import = parsed_import,
+        .parsed_import = parsed_import_ptr,
     };
 }
 

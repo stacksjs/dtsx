@@ -116,8 +116,8 @@ pub const Declaration = struct {
     extends_clause: []const u8 = "",
     /// Implements list
     implements_list: ?[]const []const u8 = null,
-    /// Cached parsed import (populated during scan, avoids re-parsing in emitter)
-    parsed_import: ?ParsedImport = null,
+    /// Cached parsed import (heap/arena-allocated only on import declarations to keep Declaration compact)
+    parsed_import: ?*const ParsedImport = null,
 };
 
 /// Parsed import statement for filtering/sorting

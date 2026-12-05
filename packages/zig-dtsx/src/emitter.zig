@@ -886,24 +886,6 @@ fn processDeclarationsInternal(
     context: ?*const module_specifiers.Context,
     facts: SourceFacts,
 ) ![]const u8 {
-    var result = std.array_list.Managed(u8).init(result_alloc);
-    errdefer result.deinit();
-    // DTS output is typically 30-60% of source size (bodies stripped, types added).
-    // Bias toward 60% + 256 byte slack to avoid the final 1-2 reallocs on average files.
-    try result.ensureTotalCapacity((source_code.len * 6) / 10 + 256);
-
-    // Extract triple-slash directives
-    // Fast check: skip whitespace
-    var si: usize = 0;
-    while (si < source_code.len and ch.isWhitespace(source_code[si])) si += 1;
-    if (si + 2 < source_code.len and source_code[si] == '/' and source_code[si + 1] == '/' and source_code[si + 2] == '/') {
-        const directives = try extractTripleSlashDirectives(alloc, source_code);
-        for (directives) |d| {
-            if (result.items.len > 0) try result.append('\n');
-            try result.appendSlice(d);
-        }
-    }
-
     // Index-based grouping: store indices into the declarations array instead of
     // copying Declaration structs. A single allocation for the index array replaces
     // 9 separate ArrayList allocations, dramatically reducing overhead for small files.
@@ -911,8 +893,10 @@ fn processDeclarationsInternal(
     // Group order: imports(0), functions(1), variables(2), interfaces(3), types(4),
     //              classes(5), enums(6), modules(7), exports(8)
     var group_counts: [GROUP_COUNT]u32 = @splat(0);
+    var estimated_output_len: usize = 512;
 
-    // First pass: count declarations per group
+    // First pass: count declarations per group and estimate output bytes from actual
+    // declaration text (avoids multi-MB over-allocation on implementation-heavy files).
     for (declarations) |d| {
         const g: usize = switch (d.kind) {
             .import_decl => 0,
@@ -927,6 +911,28 @@ fn processDeclarationsInternal(
             .unknown_decl => continue,
         };
         group_counts[g] += 1;
+        estimated_output_len += if (d.kind == .import_decl) @min(d.text.len, 1024) else d.text.len + 4;
+        if (keep_comments) {
+            if (d.leading_comments) |comments| {
+                for (comments) |cm| estimated_output_len += cm.len + 2;
+            }
+        }
+    }
+
+    var result = std.array_list.Managed(u8).init(result_alloc);
+    errdefer result.deinit();
+    try result.ensureTotalCapacity(estimated_output_len + (estimated_output_len >> 2));
+
+    // Extract triple-slash directives
+    // Fast check: skip whitespace
+    var si: usize = 0;
+    while (si < source_code.len and ch.isWhitespace(source_code[si])) si += 1;
+    if (si + 2 < source_code.len and source_code[si] == '/' and source_code[si + 1] == '/' and source_code[si + 2] == '/') {
+        const directives = try extractTripleSlashDirectives(alloc, source_code);
+        for (directives) |d| {
+            if (result.items.len > 0) try result.append('\n');
+            try result.appendSlice(d);
+        }
     }
 
     // Compute offsets for each group in the flat index array. Reuse the
