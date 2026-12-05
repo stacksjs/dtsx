@@ -236,24 +236,28 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     }
   }
 
-  // BigInt expressions (check early)
-  if (trimmed.startsWith('BigInt(')) {
+  // BigInt expressions — require the call parens to cover the whole expression
+  // so `BigInt(1) === BigInt(2)` and `BigInt(1).toString()` aren't misclassified.
+  if (trimmed.startsWith('BigInt(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1) {
     return 'bigint'
   }
 
-  // Symbol.for expressions (check early)
-  if (trimmed.startsWith('Symbol.for(')) {
+  // Symbol.for expressions — require balanced whole call.
+  if (trimmed.startsWith('Symbol.for(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 10, '(', ')') === trimmed.length - 1) {
     return 'symbol'
   }
 
   const builtinType = inferBuiltinValueType(trimmed, _depth, keyConstants)
   if (builtinType) return builtinType
 
-  // Tagged template literals (check early). A template inside an array or
-  // object literal is one of its members, not the kind of the whole value.
+  // Tagged template literals (check early). Require the template to span to
+  // the end of the expression so `String.raw\`hello\`.length` isn't misclassified.
   const isBracketedLiteral = (firstCode === 91 && lastCode === 93) || (firstCode === 123 && lastCode === 125)
-  if (!isBracketedLiteral && (trimmed.includes('.raw`') || trimmed.includes('String.raw`'))) {
-    return 'string'
+  if (!isBracketedLiteral && lastCode === 96 && (trimmed.includes('.raw`') || trimmed.includes('String.raw`'))) {
+    const tickIdx = trimmed.indexOf('`')
+    if (tickIdx !== -1 && skipQuotedValue(trimmed, tickIdx, 96) === trimmed.length) {
+      return 'string'
+    }
   }
 
   // Runtime interpolation contains value expressions rather than type nodes.
@@ -351,8 +355,18 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   if (trimmed.startsWith('void ') && isUnaryOperand(trimmed.slice(5))) return 'undefined'
   if (trimmed.startsWith('delete ') && isUnaryOperand(trimmed.slice(7))) return 'boolean'
   if (trimmed[0] === '!' && trimmed.length > 1 && isUnaryOperand(trimmed.slice(1))) return 'boolean'
-  if ((trimmed[0] === '+' || trimmed[0] === '~') && trimmed.length > 1 && isUnaryOperand(trimmed.slice(1))) return 'number'
-  if (trimmed[0] === '-' && trimmed.length > 1 && !(trimmed[1] >= '0' && trimmed[1] <= '9') && isUnaryOperand(trimmed.slice(1))) return 'number'
+  if ((trimmed[0] === '+' || trimmed[0] === '~') && trimmed.length > 1 && isUnaryOperand(trimmed.slice(1))) {
+    if (trimmed[0] === '~') {
+      const opType = inferNarrowType(trimmed.slice(1).trim(), false, false, _depth + 1, keyConstants)
+      if (opType === 'bigint') return 'bigint'
+    }
+    return 'number'
+  }
+  if (trimmed[0] === '-' && trimmed.length > 1 && !(trimmed[1] >= '0' && trimmed[1] <= '9') && isUnaryOperand(trimmed.slice(1))) {
+    const opType = inferNarrowType(trimmed.slice(1).trim(), false, false, _depth + 1, keyConstants)
+    if (opType === 'bigint') return 'bigint'
+    return 'number'
+  }
   if (isRegexLiteral(trimmed)) return 'RegExp'
   if (trimmed === 'NaN' || trimmed === 'Infinity') return 'number'
 
@@ -364,8 +378,8 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     return 'bigint'
   }
 
-  // Symbol
-  if (trimmed.startsWith('Symbol(') || trimmed === 'Symbol.for') {
+  // Symbol — require balanced whole call (`Symbol('x')`), not `Symbol('x').description` or `Symbol('x') === ...`.
+  if (trimmed === 'Symbol.for' || (trimmed.startsWith('Symbol(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1)) {
     return 'symbol'
   }
 

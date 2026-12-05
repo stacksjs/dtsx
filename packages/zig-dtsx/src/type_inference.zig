@@ -1217,7 +1217,7 @@ test "object spread operands are expressions rather than method declarations" {
 }
 
 /// Find matching bracket (open/close) starting from `start`, skipping strings and comments.
-fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?usize {
+pub fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?usize {
     var depth: i32 = 0;
     var i = start;
     const open_vec: @Vector(16, u8) = @splat(open);
@@ -3593,8 +3593,18 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     if (ch.startsWith(trimmed, "void ") and try isUnaryOperand(alloc, trimmed[5..])) return "undefined";
     if (ch.startsWith(trimmed, "delete ") and try isUnaryOperand(alloc, trimmed[7..])) return "boolean";
     if (trimmed[0] == '!' and trimmed.len > 1 and try isUnaryOperand(alloc, trimmed[1..])) return "boolean";
-    if ((trimmed[0] == '+' or trimmed[0] == '~') and trimmed.len > 1 and try isUnaryOperand(alloc, trimmed[1..])) return "number";
-    if (trimmed[0] == '-' and trimmed.len > 1 and !(trimmed[1] >= '0' and trimmed[1] <= '9') and try isUnaryOperand(alloc, trimmed[1..])) return "number";
+    if ((trimmed[0] == '+' or trimmed[0] == '~') and trimmed.len > 1 and try isUnaryOperand(alloc, trimmed[1..])) {
+        if (trimmed[0] == '~') {
+            const op_type = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[1..]), false, false, depth + 1, key_constants);
+            if (std.mem.eql(u8, op_type, "bigint")) return "bigint";
+        }
+        return "number";
+    }
+    if (trimmed[0] == '-' and trimmed.len > 1 and !(trimmed[1] >= '0' and trimmed[1] <= '9') and try isUnaryOperand(alloc, trimmed[1..])) {
+        const op_type = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[1..]), false, false, depth + 1, key_constants);
+        if (std.mem.eql(u8, op_type, "bigint")) return "bigint";
+        return "number";
+    }
     if (isRegexLiteral(trimmed)) return "RegExp";
 
     // Fast path: if first char is a digit, it's almost certainly a number or BigInt literal
@@ -3616,11 +3626,11 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         }
     }
 
-    // BigInt expressions
-    if (ch.startsWith(trimmed, "BigInt(")) return "bigint";
+    // BigInt expressions — require balanced whole call.
+    if (ch.startsWith(trimmed, "BigInt(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1) return "bigint";
 
-    // Symbol.for
-    if (ch.startsWith(trimmed, "Symbol.for(")) return "symbol";
+    // Symbol.for — require balanced whole call.
+    if (ch.startsWith(trimmed, "Symbol.for(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 10, '(', ')') == trimmed.len - 1) return "symbol";
 
     // Built-in conversions, Math/Number constants, well-known Symbols, structuredClone, Object.seal, regex method calls
     if (try inferBuiltinValueType(alloc, trimmed, depth, key_constants)) |builtin_t| return builtin_t;
@@ -3628,8 +3638,12 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Single-pass scan for substring hints and ASCII byte presence bitmask
     const hints = ValueHints.scan(trimmed);
 
-    // Tagged template literals
-    if (hints.has_raw_template) return "string";
+    // Tagged template literals — require template to end at trimmed.len.
+    if (hints.has_raw_template and trimmed[trimmed.len - 1] == '`') {
+        if (ch.indexOfChar(trimmed, '`', 0)) |tick_idx| {
+            if (skipQuotedValue(trimmed, tick_idx, '`') == trimmed.len) return "string";
+        }
+    }
 
     // Runtime template interpolation contains value expressions, not type nodes,
     // so it cannot be copied into a declaration's template-literal type. Large
@@ -3726,8 +3740,8 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         return "bigint";
     }
 
-    // Symbol
-    if (ch.startsWith(trimmed, "Symbol(") or std.mem.eql(u8, trimmed, "Symbol.for")) return "symbol";
+    // Symbol — require balanced whole call.
+    if (std.mem.eql(u8, trimmed, "Symbol.for") or (ch.startsWith(trimmed, "Symbol(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1)) return "symbol";
 
     if (hints.has('(') and trimmed[trimmed.len - 1] == ')') {
         if (try inferObjectFreezeType(alloc, trimmed, depth, key_constants)) |frozen| return frozen;

@@ -122,6 +122,18 @@ function splitImportItems(source: string): string[] {
   return result
 }
 
+function findLastWhitespaceWord(text: string, word: string): number {
+  let idx = text.lastIndexOf(word)
+  while (idx !== -1) {
+    const beforeOk = idx > 0 && text.charCodeAt(idx - 1) <= 32
+    const afterIdx = idx + word.length
+    const afterOk = afterIdx < text.length && text.charCodeAt(afterIdx) <= 32
+    if (beforeOk && afterOk) return idx
+    idx = idx === 0 ? -1 : text.lastIndexOf(word, idx - 1)
+  }
+  return -1
+}
+
 function parseSimpleNamedItems(namedPart: string, isTypeOnly: boolean): ImportItem[] {
   const namedItems: ImportItem[] = []
   let pos = 0
@@ -134,11 +146,19 @@ function parseSimpleNamedItems(namedPart: string, isTypeOnly: boolean): ImportIt
       if (comma === -1) break
       continue
     }
-    const itemIsTypeOnly = item.startsWith('type ') && !item.slice(5).trimStart().startsWith('as ')
-    const cleanItem = itemIsTypeOnly ? item.slice(5).trim() : item
-    const asIndex = cleanItem.lastIndexOf(' as ')
+    let itemIsTypeOnly = false
+    let cleanItem = item
+    if (item.startsWith('type') && item.length > 4 && item.charCodeAt(4) <= 32) {
+      const rest = item.slice(4).trimStart()
+      const startsWithAs = rest.startsWith('as') && rest.length > 2 && rest.charCodeAt(2) <= 32
+      if (!startsWithAs && rest.length > 0) {
+        itemIsTypeOnly = true
+        cleanItem = rest
+      }
+    }
+    const asIndex = findLastWhitespaceWord(cleanItem, 'as')
     const originalName = asIndex !== -1 ? cleanItem.slice(0, asIndex).trim() : cleanItem
-    const name = asIndex !== -1 ? cleanItem.slice(asIndex + 4).trim() : cleanItem
+    const name = asIndex !== -1 ? cleanItem.slice(asIndex + 2).trim() : cleanItem
     namedItems.push({
       name,
       originalName,
@@ -208,12 +228,15 @@ export function parseImportDetailed(rawImportText: string): ParsedImport | null 
                 const braceStart = importPart.indexOf('{')
                 const braceEnd = braceStart !== -1 ? importPart.lastIndexOf('}') : -1
                 if (braceStart === -1) {
-                  const nsIdx = importPart.indexOf('* as ')
-                  if (nsIdx !== -1) {
-                    const namespaceName = importPart.slice(nsIdx + 5).trim()
-                    const beforeNs = importPart.slice(0, nsIdx).trim()
-                    const defaultName = (beforeNs.endsWith(',') ? beforeNs.slice(0, -1).trim() : beforeNs) || null
-                    return { defaultName, namedItems: [], source, sourceLiteral, isTypeOnly, isNamespace: true, namespaceName, attributes }
+                  const starIdx = importPart.indexOf('*')
+                  if (starIdx !== -1) {
+                    const afterStar = importPart.slice(starIdx + 1).trimStart()
+                    if (afterStar.startsWith('as') && afterStar.length > 2 && afterStar.charCodeAt(2) <= 32) {
+                      const namespaceName = afterStar.slice(2).trim()
+                      const beforeNs = importPart.slice(0, starIdx).trim()
+                      const defaultName = (beforeNs.endsWith(',') ? beforeNs.slice(0, -1).trim() : beforeNs) || null
+                      return { defaultName, namedItems: [], source, sourceLiteral, isTypeOnly, isNamespace: true, namespaceName, attributes }
+                    }
                   }
                   return { defaultName: importPart || null, namedItems: [], source, sourceLiteral, isTypeOnly, isNamespace: false, namespaceName: null, attributes }
                 }

@@ -347,25 +347,28 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         const brace_start = ch.indexOfChar(import_part, '{', 0);
         const brace_end = std.mem.lastIndexOf(u8, import_part, "}");
 
-        // Check for namespace import: * as Name
-        if (if (brace_start == null) ch.indexOf(import_part, "* as ", 0) else null) |star_idx| {
-            is_namespace = true;
-            const ns_name = ch.sliceTrimmed(import_part, star_idx + 5, if (brace_start) |bs| bs else import_part.len);
-            if (ns_name.len > 0) {
-                namespace_name = ns_name;
-                resolved_items.append(ns_name) catch |err| {
-                    s.pending_error = err;
-                    return .{ .kind = .unknown_decl };
-                };
-            }
-            var before = ch.sliceTrimmed(import_part, 0, star_idx);
-            if (before.len > 0 and before[before.len - 1] == ',') before = ch.sliceTrimmed(before, 0, before.len - 1);
-            if (before.len > 0) {
-                default_name = before;
-                resolved_items.append(before) catch |err| {
-                    s.pending_error = err;
-                    return .{ .kind = .unknown_decl };
-                };
+        // Check for namespace import: `* as Name` (with any ASCII whitespace)
+        if (if (brace_start == null) ch.indexOfChar(import_part, '*', 0) else null) |star_idx| {
+            const after_star = ch.sliceTrimmed(import_part, star_idx + 1, import_part.len);
+            if (after_star.len > 2 and after_star[0] == 'a' and after_star[1] == 's' and after_star[2] <= 32) {
+                is_namespace = true;
+                const ns_name = ch.sliceTrimmed(after_star, 2, after_star.len);
+                if (ns_name.len > 0) {
+                    namespace_name = ns_name;
+                    resolved_items.append(ns_name) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                }
+                var before = ch.sliceTrimmed(import_part, 0, star_idx);
+                if (before.len > 0 and before[before.len - 1] == ',') before = ch.sliceTrimmed(before, 0, before.len - 1);
+                if (before.len > 0) {
+                    default_name = before;
+                    resolved_items.append(before) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                }
             }
         }
 
@@ -401,11 +404,25 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
                         return .{ .kind = .unknown_decl };
                     };
                     var resolved = trimmed;
-                    if (ch.startsWith(resolved, "type ") and !ch.startsWith(ch.sliceTrimmed(resolved, 5, resolved.len), "as ")) {
-                        resolved = ch.sliceTrimmed(resolved, 5, resolved.len);
+                    if (resolved.len > 4 and ch.startsWith(resolved, "type") and resolved[4] <= 32) {
+                        const rest = ch.sliceTrimmed(resolved, 4, resolved.len);
+                        const starts_as = rest.len > 2 and rest[0] == 'a' and rest[1] == 's' and rest[2] <= 32;
+                        if (!starts_as and rest.len > 0) resolved = rest;
                     }
-                    if (std.mem.lastIndexOf(u8, resolved, " as ")) |as_idx| {
-                        resolved = ch.sliceTrimmed(resolved, as_idx + 4, resolved.len);
+                    // Find last whitespace-delimited `as`
+                    var as_pos: ?usize = null;
+                    if (resolved.len >= 4) {
+                        var k: usize = resolved.len - 3;
+                        while (k >= 1) : (k -= 1) {
+                            if (resolved[k] == 'a' and resolved[k + 1] == 's' and resolved[k - 1] <= 32 and resolved[k + 2] <= 32) {
+                                as_pos = k;
+                                break;
+                            }
+                            if (k == 1) break;
+                        }
+                    }
+                    if (as_pos) |as_idx| {
+                        resolved = ch.sliceTrimmed(resolved, as_idx + 2, resolved.len);
                     }
                     named_locals.append(resolved) catch |err| {
                         s.pending_error = err;
@@ -678,20 +695,32 @@ fn isBigIntLiteral(v: []const u8) bool {
 pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
     const v = std.mem.trim(u8, value, " \t\r\n");
     if (v.len == 0) return "unknown";
+    if (ch.endsWith(v, " as const") and !type_inf.isFunctionExpression(v)) {
+        return type_inf.inferNarrowType(s.allocator, v, true, false, 0) catch |err| {
+            s.pending_error = err;
+            return "unknown";
+        };
+    }
     // Dispatch simple literals BEFORE semantic_context.expressionType so literal
     // defaults never pay for directCall / token scanning.
     const simple: []const u8 = switch (v[0]) {
         't' => if (std.mem.eql(u8, v, "true")) "boolean" else "unknown",
         'f' => if (std.mem.eql(u8, v, "false")) "boolean" else "unknown",
-        '[' => "unknown[]",
-        '{' => "Record<string, unknown>",
-        '\'', '"' => if (v.len >= 2 and v[v.len - 1] == v[0]) "string" else "unknown",
+        '[' => if (v.len >= 2 and v[v.len - 1] == ']' and type_inf.findMatchingBracket(v, 0, '[', ']') == v.len - 1) "unknown[]" else "unknown",
+        '{' => if (v.len >= 2 and v[v.len - 1] == '}' and type_inf.findMatchingBracket(v, 0, '{', '}') == v.len - 1) "Record<string, unknown>" else "unknown",
+        '\'', '"' => if (isSingleStringLiteral(v)) "string" else "unknown",
         '`' => if (isPlainTemplateLiteral(v)) "string" else "unknown",
         '-', '.', '0'...'9' => if (isNumericLiteral(v)) "number" else if (isBigIntLiteral(v)) "bigint" else "unknown",
         '/' => if (type_inf.isRegexLiteral(v)) "RegExp" else "unknown",
         else => "unknown",
     };
     if (!std.mem.eql(u8, simple, "unknown")) return simple;
+    if (ch.startsWith(v, "new ")) {
+        return type_inf.inferNewExpressionType(s.allocator, v, null) catch |err| {
+            s.pending_error = err;
+            return "unknown";
+        };
+    }
     if (@import("semantic_context.zig").expressionType(s, v) catch |err| {
         s.pending_error = err;
         return "unknown";

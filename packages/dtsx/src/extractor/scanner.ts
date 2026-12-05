@@ -2231,6 +2231,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   /** Infer type from a default value expression (simple cases) */
   function inferTypeFromDefault(value: string): string {
     const v = value.trim()
+    if (!v) return 'unknown'
+    if (v.endsWith(' as const') && !isFunctionExpression(v))
+      return inferNarrowType(v, true, false, 0)
     const known = knownExpressionType(v)
     if (known) return known
     if (v === 'true' || v === 'false')
@@ -2239,17 +2242,36 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       return 'number'
     if (isBigIntLiteral(v))
       return 'bigint'
-    if ((v.startsWith('\'') && v.endsWith('\'')) || (v.startsWith('"') && v.endsWith('"')) || isPlainTemplateLiteral(v))
+    if (((v.startsWith('\'') || v.startsWith('"')) && findQuotedValueEnd(v, 0, v.charCodeAt(0)) === v.length) || isPlainTemplateLiteral(v))
       return 'string'
-    if (v.startsWith('['))
+    if (v.startsWith('[') && v.endsWith(']') && findMatchingBracketInValue(v, 0, 91, 93) === v.length - 1)
       return 'unknown[]'
-    if (v.startsWith('{'))
+    if (v.startsWith('{') && v.endsWith('}') && findMatchingBracketInValue(v, 0, 123, 125) === v.length - 1)
       return 'Record<string, unknown>'
     if (v.startsWith('/') && isRegexLiteral(v))
       return 'RegExp'
+    if (v.startsWith('new '))
+      return inferNewExpressionType(v)
     if (isFunctionExpression(v))
       return inferFunctionType(v, false, 0, false)
     return inferCallType(v) ?? 'unknown'
+  }
+
+  function findMatchingBracketInValue(text: string, start: number, open: number, close: number): number {
+    let depth = 0
+    for (let i = start; i < text.length; i++) {
+      const c = text.charCodeAt(i)
+      if (c === CH_SQUOTE || c === CH_DQUOTE || c === CH_BACKTICK) {
+        i = findQuotedValueEnd(text, i, c) - 1
+        continue
+      }
+      if (c === open) depth++
+      else if (c === close) {
+        depth--
+        if (depth === 0) return i
+      }
+    }
+    return -1
   }
 
   /** Infer literal type from initializer value (for const-like / static readonly) */
