@@ -260,10 +260,15 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
     for (ordered.items) |entry| {
         if (entry.kind != .variable_decl or entry.value.len == 0) continue;
         if (std.mem.indexOfScalar(u8, entry.value, '{') != null or std.mem.indexOfScalar(u8, entry.value, '[') != null) {
-            const snapshot = try allocator.create(Constants);
-            snapshot.* = try constants.clone();
-            entry.computed_key_constants = snapshot;
+            if (constants.values.count() > 0 or constants.mutable_binding_types.count() > 0) {
+                const snapshot = try allocator.create(Constants);
+                snapshot.* = try constants.clone();
+                entry.computed_key_constants = snapshot;
+            }
         }
+        const trimmed_val = trim(entry.value);
+        // Object/array literals cannot be Symbol calls, identifier aliases, or scalar constants.
+        if (trimmed_val.len == 0 or trimmed_val[0] == '{' or trimmed_val[0] == '[') continue;
         const tokens = try syntax.tokenizeDeclarationSyntax(allocator, entry.value);
         defer allocator.free(tokens);
         const alias = if (tokens.len == 1 and tokens[0].kind == .word) constants.get(entry.value[tokens[0].start..tokens[0].end]) else null;

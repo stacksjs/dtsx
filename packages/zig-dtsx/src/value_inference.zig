@@ -571,10 +571,40 @@ fn inferDeclarationCallType(allocator: std.mem.Allocator, entry: *Declaration) !
     }
 }
 
+fn mayNeedValueAliasOrCall(entry: Declaration) bool {
+    if (entry.kind != .variable_decl or entry.type_annotation.len > 0 or entry.value.len == 0) return false;
+    const trimmed = std.mem.trim(u8, entry.value, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const c = trimmed[0];
+    // Direct aliases and direct calls always start with an identifier or a leading comment (`/`).
+    if (!ch.isIdentStart(c) and c != '/') return false;
+    if (oneOf(trimmed, &.{ "true", "false", "null", "undefined" })) return false;
+    return true;
+}
+
 /// `source_tokens`, when supplied, must be the declaration-syntax tokens of
 /// `source`; they are borrowed and never freed here.
 pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, source: []const u8, source_tokens: ?[]const syntax.SyntaxToken, declarations: []Declaration, candidates: *std.StringHashMap(Declaration), imports: ?*const std.StringHashMap(void)) !void {
     try inferDeclarationCallTypes(allocator, declarations, candidates);
+    // Quick pre-check: avoid allocating 11 HashMaps and formatting `typeof` bindings
+    // when no unannotated variable can possibly be a direct alias or call.
+    var has_candidate_var = false;
+    for (declarations) |entry| {
+        if (mayNeedValueAliasOrCall(entry)) {
+            has_candidate_var = true;
+            break;
+        }
+    }
+    if (!has_candidate_var) {
+        var it = candidates.valueIterator();
+        while (it.next()) |entry| {
+            if (mayNeedValueAliasOrCall(entry.*)) {
+                has_candidate_var = true;
+                break;
+            }
+        }
+    }
+    if (!has_candidate_var) return;
     var context = Context{
         .allocator = allocator,
         .source = source,

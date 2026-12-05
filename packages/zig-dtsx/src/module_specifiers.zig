@@ -217,50 +217,60 @@ fn blockCommentEnd(content: []const u8, from: usize) ?usize {
 fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: bool, jsx_reader: *lexical.JsxReader) VisitError!void {
     var braces: usize = 0;
     var jsx_depth: usize = 0;
+    var i = position.*;
+    defer position.* = i;
     // End of the last real token. Regex detection looks back from here, so a
     // comment between a token and `/` is not mistaken for preceding code.
-    var code_end = position.*;
-    while (position.* < content.len) {
-        const i = position.*;
+    var code_end = i;
+    while (i < content.len) {
         const c = content[i];
         if (c == '<' and (jsx_depth > 0 or ((i + 1 >= content.len or content[i + 1] != '/') and lexical.canStartJsxAfterToken(content, code_end)))) {
             if (try jsx_reader.read(i)) |tag| {
                 jsx_depth = @intCast(@max(0, @as(isize, @intCast(jsx_depth)) + tag.delta));
                 if (tag.delta < 0) {
-                    position.* = tag.end + 1;
-                    try sink.push(tok(i, position.*, .template));
-                    code_end = position.*;
+                    const start = i;
+                    i = tag.end + 1;
+                    try sink.push(tok(start, i, .template));
+                    code_end = i;
                     continue;
                 }
             }
         }
         switch (c) {
             ' ', '\t', '\n', '\r' => {
-                position.* += 1;
+                i += 1;
+                while (i < content.len) {
+                    const ws = content[i];
+                    if (ws == ' ' or ws == '\t' or ws == '\n' or ws == '\r') i += 1 else break;
+                }
                 continue;
             },
             '/' => {
                 if (i + 1 < content.len and content[i + 1] == '/') {
-                    position.* = ch.lineCommentEnd(content, i + 2);
+                    i = ch.lineCommentEnd(content, i + 2);
                     continue;
                 }
                 if (i + 1 < content.len and content[i + 1] == '*') {
-                    position.* = (blockCommentEnd(content, i + 2) orelse return error.InvalidContext) + 2;
+                    i = (blockCommentEnd(content, i + 2) orelse return error.InvalidContext) + 2;
                     continue;
                 }
                 if (!jsx_reader.isTagSlash(i) and lexical.isRegexStartAfterToken(content, code_end)) {
-                    position.* = lexical.skipRegex(content, i);
-                    try sink.push(tok(i, position.*, .template));
-                    code_end = position.*;
+                    const start = i;
+                    i = lexical.skipRegex(content, i);
+                    try sink.push(tok(start, i, .template));
+                    code_end = i;
                     continue;
                 }
             },
             '`' => {
+                position.* = i;
                 try scanTemplate(sink, content, position, jsx_reader);
-                code_end = position.*;
+                i = position.*;
+                code_end = i;
                 continue;
             },
             '\'', '"' => {
+                const start = i;
                 var p = i + 1;
                 while (true) {
                     // Jump straight to the next quote or escape.
@@ -269,23 +279,25 @@ fn scanCode(sink: anytype, content: []const u8, position: *usize, substitution: 
                     if (p + 1 >= content.len) return error.InvalidContext;
                     p += 2;
                 }
-                position.* = p + 1;
-                try sink.push(tok(i, position.*, .quoted));
-                code_end = position.*;
+                i = p + 1;
+                try sink.push(tok(start, i, .quoted));
+                code_end = i;
                 continue;
             },
             else => if (ident_start_table[c]) {
+                const start = i;
                 var p = i + 1;
                 while (p < content.len and ident_char_table[content[p]]) p += 1;
-                position.* = p;
-                try sink.push(tok(i, p, .word));
+                i = p;
+                try sink.push(tok(start, p, .word));
                 code_end = p;
                 continue;
             },
         }
-        position.* += 1;
-        try sink.push(tok(i, position.*, .punctuation));
-        code_end = position.*;
+        const start = i;
+        i += 1;
+        try sink.push(tok(start, i, .punctuation));
+        code_end = i;
         if (substitution) {
             if (c == '{') braces += 1;
             if (c == '}') {
@@ -376,11 +388,33 @@ pub fn splitImportItems(allocator: std.mem.Allocator, content: []const u8) ![][]
 }
 
 pub fn isTypeOnlyImportItem(allocator: std.mem.Allocator, content: []const u8) !bool {
-    if (!std.mem.startsWith(u8, content, "type")) return false;
+    if (content.len < 6 or !std.mem.startsWith(u8, content, "type")) return false;
+    if (ident_char_table[content[4]]) return false;
+    // Fast path for ordinary `type Foo` / `type Foo as Bar` without comments or quotes.
+    if (content[4] == ' ' and std.mem.indexOfAny(u8, content[5..], "/'\"") == null) {
+        var p: usize = 5;
+        while (p < content.len and (content[p] == ' ' or content[p] == '\t')) p += 1;
+        if (p >= content.len) return false;
+        const w_start = p;
+        while (p < content.len and ident_char_table[content[p]]) p += 1;
+        const next_word = content[w_start..p];
+        if (std.mem.eql(u8, next_word, "as")) {
+            while (p < content.len and (content[p] == ' ' or content[p] == '\t')) p += 1;
+            while (p < content.len and ident_char_table[content[p]]) p += 1;
+            while (p < content.len and (content[p] == ' ' or content[p] == '\t')) p += 1;
+            if (p == content.len) return false; // `type as Alias` -> importing binding named `type`
+        }
+        return true;
+    }
     const items = try tokens(allocator, content);
     defer allocator.free(items);
     if (items.len < 2 or !isToken(content, items, 0, "type")) return false;
     return !(items.len == 3 and isToken(content, items, 1, "as"));
+}
+
+/// Append an already-decoded module specifier as a canonical single-quoted literal.
+pub fn appendDecodedImportSource(decoded: []const u8, result: *std.array_list.Managed(u8)) !void {
+    try appendLiteral(result, decoded, '\'');
 }
 
 /// Rebuild imports with the canonical single-quote style while retaining the

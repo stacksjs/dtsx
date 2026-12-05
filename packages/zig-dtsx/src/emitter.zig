@@ -1108,14 +1108,22 @@ fn processDeclarationsInternal(
                 }
 
                 try import_buf.appendSlice(" from ");
-                try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
+                if (parsed.source.len > 0) {
+                    try module_specifiers.appendDecodedImportSource(parsed.source, &import_buf);
+                } else {
+                    try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
+                }
                 try import_buf.append(';');
 
                 try processed_imports.append(try import_buf.toOwnedSlice());
             } else if (context != null and context.?.requiresImport(parsed.source)) {
                 import_buf.clearRetainingCapacity();
                 try import_buf.appendSlice("import ");
-                try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
+                if (parsed.source.len > 0) {
+                    try module_specifiers.appendDecodedImportSource(parsed.source, &import_buf);
+                } else {
+                    try module_specifiers.appendImportSourceLiteral(alloc, imp.text, &import_buf);
+                }
                 try import_buf.append(';');
                 try processed_imports.append(try import_buf.toOwnedSlice());
             }
@@ -1343,13 +1351,17 @@ fn processDeclarationsInternal(
         // otherwise does the emitted text have to be checked for its own
         // top-level import/export.
         var needs_boundary = false;
+        var has_emitted_export = processed_imports.items.len > 0 or type_export_stmts.items.len > 0 or value_export_stmts.items.len > 0 or default_exports.items.len > 0;
         for (declarations) |declaration| {
             if (references.isPrivateImportableDeclaration(declaration)) {
                 needs_boundary = true;
                 break;
             }
+            if (declaration.is_exported and declaration.kind != .import_decl and declaration.kind != .unknown_decl and declaration.text.len > 0) {
+                has_emitted_export = true;
+            }
         }
-        if (!needs_boundary) needs_boundary = !try references.emittedTextIsExternalModule(alloc, result.items);
+        if (!needs_boundary and !has_emitted_export) needs_boundary = !try references.emittedTextIsExternalModule(alloc, result.items);
         if (needs_boundary) {
             if (result.items.len > 0) try result.append('\n');
             try result.appendSlice("export {};");
@@ -1357,10 +1369,15 @@ fn processDeclarationsInternal(
     }
 
     if (context) |resolved| {
-        const contextual_output = try module_specifiers.rewrite(alloc, result.items, resolved);
-        defer alloc.free(contextual_output);
-        result.clearRetainingCapacity();
-        try result.appendSlice(contextual_output);
+        const is_noop_preserve = resolved.delivered_sources == null and
+            std.mem.eql(u8, resolved.wire.moduleSpecifierMode, "preserve") and
+            resolved.wire.rewrites.len == 0;
+        if (!is_noop_preserve) {
+            const contextual_output = try module_specifiers.rewrite(alloc, result.items, resolved);
+            defer alloc.free(contextual_output);
+            result.clearRetainingCapacity();
+            try result.appendSlice(contextual_output);
+        }
     }
 
     // Append null terminator so FFI callers get a C string without extra copy.
