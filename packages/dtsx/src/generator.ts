@@ -279,7 +279,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
       // Use pre-read source if available, otherwise read from disk
       sourceCode = preReadSource ?? await readTextFile(file)
-      const { content: dtsContent, declarationCount, importCount, exportCount } = await processFileWithStatsFromSource(file, sourceCode, config, pluginManager, typeMapper, project.augmentationImports.get(file))
+      const { content: dtsContent, declarationCount, importCount, exportCount } = await processFileWithStatsFromSource(file, sourceCode, config, pluginManager, typeMapper, project.augmentationImports.get(file), preReadSources)
       if (config.bundle) generatedDts.set(file, dtsContent)
 
       let finalDtsContent = dtsContent
@@ -343,21 +343,27 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   const useParallel = config.parallel || (config.parallel !== false && files.length >= 10)
   const concurrency = normalizeConcurrency(config.concurrency, availableParallelism?.() ?? 8)
 
-  // Pre-read all file sources in parallel for faster I/O
-  // This allows overlapping disk reads instead of sequential read-process-write
+  // Pre-read all file sources in parallel for faster I/O, reusing any sources
+  // already loaded during project reachability discovery.
   const preReadSources = new Map<string, string>()
+  if (reExportReachability?.sources) {
+    for (const [file, src] of reExportReachability.sources) preReadSources.set(file, src)
+  }
   if (useParallel && files.length > 1) {
-    const readPromises = files.map(async (f) => {
-      try {
-        const src = await readTextFile(f)
-        return { file: f, source: src }
+    const missing = files.filter(f => !preReadSources.has(f))
+    if (missing.length > 0) {
+      const readPromises = missing.map(async (f) => {
+        try {
+          const src = await readTextFile(f)
+          return { file: f, source: src }
+        }
+        catch {
+          return { file: f, source: null }
+        }
+      })
+      for (const result of await Promise.all(readPromises)) {
+        if (result.source !== null) preReadSources.set(result.file, result.source)
       }
-      catch {
-        return { file: f, source: null }
-      }
-    })
-    for (const result of await Promise.all(readPromises)) {
-      if (result.source !== null) preReadSources.set(result.file, result.source)
     }
   }
 
@@ -505,7 +511,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
         // Reachable file set for this entry: follow re-exports AND imports.
         // Imports matter for bundling because exported declarations may
         // reference imported types.
-        const reachability = await collectReachableViaReExports([entry], { includeImports: true, resolveSpecifier })
+        const reachability = await collectReachableViaReExports([entry], { includeImports: true, resolveSpecifier, knownSources: preReadSources })
         const reachable = new Set<string>()
         for (const r of reachability.reachable) {
           if (r.endsWith('.d.ts')) continue
@@ -670,6 +676,7 @@ async function processFileWithStatsFromSource(
   pluginManager?: PluginManager,
   typeMapper?: TypeMapper,
   augmentationImports?: ReadonlySet<string>,
+  knownSources?: ReadonlyMap<string, string>,
 ): Promise<{ content: string, declarationCount: number, importCount: number, exportCount: number }> {
   // Run onBeforeFile hooks (may modify source)
   let processedSource = sourceCode
@@ -677,13 +684,30 @@ async function processFileWithStatsFromSource(
     processedSource = await pluginManager.runOnBeforeFile(filePath, sourceCode)
   }
 
-  // Extract declarations
+  // Extract declarations — only value `import` declarations can bind callable
+  // local functions; re-exports and type-only imports never contribute.
   const inferenceSources = new Map<string, string>()
-  if (!config.isolatedDeclarations) {
+  if (!config.isolatedDeclarations && processedSource.includes('import')) {
     const resolver = await getModuleResolver(config)
+    const toRead: Array<{ specifier: string, resolved: string }> = []
     for (const reference of scanReExportSpecifiers(processedSource, { includeImports: true })) {
+      if (reference.kind !== 'import' || reference.isTypeOnly) continue
       const resolved = resolver(reference.specifier, filePath).resolved
-      if (resolved && !resolved.split(/[/\\]/).includes('node_modules')) inferenceSources.set(reference.specifier, await readTextFile(resolved))
+      if (!resolved || resolved.split(/[/\\]/).includes('node_modules')) continue
+      const cached = knownSources?.get(resolved)
+      if (cached !== undefined) {
+        inferenceSources.set(reference.specifier, cached)
+      }
+      else {
+        toRead.push({ specifier: reference.specifier, resolved })
+      }
+    }
+    if (toRead.length === 1) {
+      inferenceSources.set(toRead[0].specifier, await readTextFile(toRead[0].resolved))
+    }
+    else if (toRead.length > 1) {
+      const loaded = await Promise.all(toRead.map(item => readTextFile(item.resolved)))
+      for (let i = 0; i < toRead.length; i++) inferenceSources.set(toRead[i].specifier, loaded[i])
     }
   }
   // The native engine emits finished declaration text. It is used unless a

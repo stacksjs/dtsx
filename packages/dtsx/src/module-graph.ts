@@ -350,49 +350,58 @@ export interface ReachabilityResult {
  */
 export async function collectReachableViaReExports(
   entrypoints: string[],
-  options: { includeImports?: boolean, resolveSpecifier?: ModuleResolver } = {},
+  options: { includeImports?: boolean, resolveSpecifier?: ModuleResolver, knownSources?: ReadonlyMap<string, string> } = {},
 ): Promise<ReachabilityResult> {
   const reachable = new Set<string>()
   const reExports = new Map<string, ReExportRef[]>()
   const unresolved: UnresolvedReExport[] = []
   const sources = new Map<string, string>()
+  const known = options.knownSources
+  const resolver = options.resolveSpecifier ?? resolveRelativeSpecifier
 
-  const queue: string[] = []
+  let wave: string[] = []
   for (const entrypoint of entrypoints) {
     const ep = resolve(entrypoint)
     if (!reachable.has(ep)) {
       reachable.add(ep)
-      queue.push(ep)
+      wave.push(ep)
     }
   }
 
-  while (queue.length > 0) {
-    const file = queue.shift()!
-    let source: string
-    try {
-      source = await readTextFile(file)
-    }
-    catch {
-      continue
-    }
+  while (wave.length > 0) {
+    const readWave = await Promise.all(wave.map(async (file) => {
+      const cached = known?.get(file)
+      if (cached !== undefined) return { file, source: cached }
+      try {
+        return { file, source: await readTextFile(file) }
+      }
+      catch {
+        return { file, source: null }
+      }
+    }))
 
-    sources.set(file, source)
-    const refs = scanReExportSpecifiers(source, options)
-    reExports.set(file, refs)
+    const nextWave: string[] = []
+    for (const { file, source } of readWave) {
+      if (source === null) continue
+      sources.set(file, source)
+      const refs = scanReExportSpecifiers(source, options)
+      reExports.set(file, refs)
 
-    for (const ref of refs) {
-      const r = (options.resolveSpecifier ?? resolveRelativeSpecifier)(ref.specifier, file)
-      if (!r.isRelative) continue
-      if (r.resolved) {
-        if (!reachable.has(r.resolved)) {
-          reachable.add(r.resolved)
-          queue.push(r.resolved)
+      for (const ref of refs) {
+        const r = resolver(ref.specifier, file)
+        if (!r.isRelative) continue
+        if (r.resolved) {
+          if (!reachable.has(r.resolved)) {
+            reachable.add(r.resolved)
+            nextWave.push(r.resolved)
+          }
+        }
+        else {
+          unresolved.push({ from: file, specifier: ref.specifier, isTypeOnly: ref.isTypeOnly })
         }
       }
-      else {
-        unresolved.push({ from: file, specifier: ref.specifier, isTypeOnly: ref.isTypeOnly })
-      }
     }
+    wave = nextWave
   }
 
   return { reachable, reExports, unresolved, sources }

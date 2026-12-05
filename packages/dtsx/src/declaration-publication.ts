@@ -168,13 +168,28 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
     canonicalOutdir = await getCanonicalPath(outdir)
     const existing = new Map<string, Stats>()
     if (config.clean) await collectDeclarationOutputs(outdir, lock, existing)
+    const verifiedParents = new Set<string>()
     for (const path of outputs.keys()) {
-      await containedParent(path, canonicalOutdir)
-      const current = await inspect(path)
-      if (current && !current.isFile()) throw new Error(`Declaration publication target is not a regular file: ${path}`)
-      if (current) existing.set(path, current)
+      const parentDir = dirname(path)
+      if (!verifiedParents.has(parentDir)) {
+        await containedParent(path, canonicalOutdir)
+        verifiedParents.add(parentDir)
+      }
     }
-    for (const path of existing.keys()) await containedParent(path, canonicalOutdir)
+    const outputPaths = [...outputs.keys()]
+    const inspected = await Promise.all(outputPaths.map(path => inspect(path)))
+    for (let i = 0; i < outputPaths.length; i++) {
+      const current = inspected[i]
+      if (current && !current.isFile()) throw new Error(`Declaration publication target is not a regular file: ${outputPaths[i]}`)
+      if (current) existing.set(outputPaths[i], current)
+    }
+    for (const path of existing.keys()) {
+      const parentDir = dirname(path)
+      if (!verifiedParents.has(parentDir)) {
+        await containedParent(path, canonicalOutdir)
+        verifiedParents.add(parentDir)
+      }
+    }
 
     await mkdir(resolve(lock, 'staged'))
     await mkdir(resolve(lock, 'backups'))
@@ -186,12 +201,16 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
     // A recovery mapping exists before the first final rename. Its presence
     // does not imply a durable crash journal or automatic recovery support.
     await writeFile(resolve(lock, 'manifest.json'), JSON.stringify({ version: 1, outdir, targets: [...targets.values()].map(target => ({ path: relative(outdir, target.path), backup: relative(lock, target.backup), hadPrevious: !!target.existing })) }))
-    for (const [path, output] of outputs) {
-      const target = targets.get(path)!
-      const staged = target.staged!
-      await writeToFile(staged, output.content, output.lineEnding)
-      if (!config.clean && target.existing) await chmod(staged, target.existing.mode & 0o777)
-      target.stagedIdentity = await lstat(staged)
+    const outputEntries = [...outputs.entries()]
+    const STAGE_BATCH = 32
+    for (let i = 0; i < outputEntries.length; i += STAGE_BATCH) {
+      await Promise.all(outputEntries.slice(i, i + STAGE_BATCH).map(async ([path, output]) => {
+        const target = targets.get(path)!
+        const staged = target.staged!
+        await writeToFile(staged, output.content, output.lineEnding)
+        if (!config.clean && target.existing) await chmod(staged, target.existing.mode & 0o777)
+        target.stagedIdentity = await lstat(staged)
+      }))
     }
 
     for (const target of targets.values()) {
