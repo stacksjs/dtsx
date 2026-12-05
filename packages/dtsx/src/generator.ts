@@ -213,6 +213,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
   // Helper function to process a single file
   // Accepts optional pre-read source to avoid redundant I/O when files are batch-read
+  const entryFileSet = new Set(entryFiles)
   const preEmittedNative = new Map<string, string>()
   const preResolvedInferenceSources = new Map<string, Map<string, string>>()
   const processSingleFile = async (file: string, preReadSource?: string): Promise<{
@@ -280,11 +281,13 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
             previewDryRun(cachedContent)
           }
           else {
-            if (config.declarationMap) {
-              sourceCode = preReadSource ?? await readTextFile(file)
-              await writeDeclarationMapFile(outputPath, file, cachedContent, sourceCode, config.cwd, queueOutput)
+            if (!config.bundle || entryFiles.length === 0 || entryFileSet.has(file)) {
+              if (config.declarationMap) {
+                sourceCode = preReadSource ?? await readTextFile(file)
+                await writeDeclarationMapFile(outputPath, file, cachedContent, sourceCode, config.cwd, queueOutput)
+              }
+              await queueOutput(outputPath, cachedContent, config.lineEnding)
             }
-            await queueOutput(outputPath, cachedContent, config.lineEnding)
           }
           logger.debug(`[cached] ${relative(config.cwd, outputPath)}`)
           return { success: true, file, declarationCount: 0, importCount: 0, exportCount: 0, cached: true, validationErrorCount }
@@ -341,11 +344,13 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
         previewDryRun(finalDtsContent)
       }
       else {
-        if (config.declarationMap && sourceCode) {
-          await writeDeclarationMapFile(outputPath, file, finalDtsContent, sourceCode, config.cwd, queueOutput)
-        }
+        if (!config.bundle || entryFiles.length === 0 || entryFileSet.has(file)) {
+          if (config.declarationMap && sourceCode) {
+            await writeDeclarationMapFile(outputPath, file, finalDtsContent, sourceCode, config.cwd, queueOutput)
+          }
 
-        await queueOutput(outputPath, finalDtsContent, config.lineEnding)
+          await queueOutput(outputPath, finalDtsContent, config.lineEnding)
+        }
 
         // Update cache for incremental builds
         if (buildCache && sourceCode) {

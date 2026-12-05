@@ -274,6 +274,9 @@ export function parseImportEquals(source: string): { name: string, source: strin
 
 /** Source-order grammatical module literals, retaining spans for safe rewriting. */
 export function scanModuleReferences(source: string): ModuleReference[] {
+  if (!source.includes('import') && !source.includes('from') && !source.includes('module')) {
+    return []
+  }
   const tokens = tokenizeDeclarationSyntax(source)
   const references: ModuleReference[] = []
   const seen = new Set<number>()

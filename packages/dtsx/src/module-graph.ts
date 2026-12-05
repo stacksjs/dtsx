@@ -66,13 +66,21 @@ function isFile(path: string): boolean {
   }
 }
 
-type DirEntriesCache = Map<string, Set<string> | null>
+// 1 = regular file, 2 = symlink (needs statSync to resolve target), 0 = directory/other
+type DirEntryKind = 0 | 1 | 2
+type DirEntriesCache = Map<string, Map<string, DirEntryKind> | null>
 
-function getDirEntries(dir: string, cache: DirEntriesCache): Set<string> | null {
+function getDirEntries(dir: string, cache: DirEntriesCache): Map<string, DirEntryKind> | null {
   let entries = cache.get(dir)
   if (entries !== undefined) return entries
   try {
-    entries = new Set(readdirSync(dir))
+    const raw = readdirSync(dir, { withFileTypes: true })
+    entries = new Map<string, DirEntryKind>()
+    for (let i = 0; i < raw.length; i++) {
+      const dirent = raw[i]
+      const kind: DirEntryKind = dirent.isFile() ? 1 : dirent.isSymbolicLink() ? 2 : 0
+      entries.set(dirent.name, kind)
+    }
   }
   catch {
     entries = null
@@ -84,7 +92,10 @@ function getDirEntries(dir: string, cache: DirEntriesCache): Set<string> | null 
 function isFileCached(path: string, dirCache?: DirEntriesCache): boolean {
   if (dirCache) {
     const entries = getDirEntries(dirname(path), dirCache)
-    if (!entries || !entries.has(basename(path))) return false
+    if (!entries) return false
+    const kind = entries.get(basename(path))
+    if (kind === undefined || kind === 0) return false
+    if (kind === 1) return true
   }
   return isFile(path)
 }

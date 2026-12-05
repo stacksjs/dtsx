@@ -192,7 +192,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   function deferClassInitializer(initializer: string, binding = false): string {
     let marker = `__dtsx_constructor_field_${constructorFields.length}__`
-    occupiedConstructorMarkers ??= new Set(sourceSyntaxTokens(source).filter(token => token.kind === 'word').map(token => source.slice(token.start, token.end)).filter(name => name.startsWith('__dtsx_constructor_field_')))
+    if (occupiedConstructorMarkers === undefined) {
+      occupiedConstructorMarkers = source.includes('__dtsx_constructor_field_')
+        ? new Set(sourceSyntaxTokens(source).filter(token => token.kind === 'word').map(token => source.slice(token.start, token.end)).filter(name => name.startsWith('__dtsx_constructor_field_')))
+        : new Set()
+    }
     while (occupiedConstructorMarkers.has(marker)) marker += '_'
     constructorFields.push({ marker, initializer, classes: classFrames.map(frame => frame.name), namespaces: [...activeConstructorNamespaces], binding })
     return marker

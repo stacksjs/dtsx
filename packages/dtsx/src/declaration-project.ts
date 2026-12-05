@@ -4,7 +4,7 @@
  */
 import type { ModuleResolver, ReachabilityResult, ReExportRef } from './module-graph'
 import type { DtsGenerationConfig } from './types'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, relative, resolve } from 'node:path'
 import { Glob } from 'bun'
 import { planAugmentationImports } from './augmentation-graph'
@@ -224,6 +224,20 @@ async function findFiles(config: DtsGenerationConfig): Promise<string[]> {
         }
         else if (!isExcluded(pattern, excludePatterns, rootPath)) {
           files.push(pattern)
+        }
+      }
+    }
+    else if (!isAbsolute(pattern) && !GLOB_META_RE.test(pattern)) {
+      // Literal relative entrypoint: stat directly instead of scanning the root tree via Glob.
+      const candidate = resolve(rootPath, pattern)
+      if (isWithinRoot(candidate, rootPath) && isProcessableSourceFile(candidate) && !candidate.includes('node_modules')) {
+        let isRegFile = false
+        try {
+          isRegFile = statSync(candidate).isFile()
+        }
+        catch { /* missing */ }
+        if (isRegFile && !isExcluded(candidate, excludePatterns, rootPath)) {
+          files.push(candidate)
         }
       }
     }

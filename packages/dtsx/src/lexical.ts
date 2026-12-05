@@ -413,6 +413,9 @@ function jsxTagAt(source: string, index: number, closingTags?: ReadonlyMap<strin
 
 /** Index closing candidates once, including files containing many assertions. */
 export function createJsxTagReader(source: string, syntaxSlashes?: Set<number>): (index: number) => JsxTag {
+  if (!source.includes('</') && !source.includes('/>')) {
+    return () => null
+  }
   let closingTags: Map<string, number> | undefined
   const headers = new Map<number, JsxTag>()
   function read(index: number): JsxTag {
