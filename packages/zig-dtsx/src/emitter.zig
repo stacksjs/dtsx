@@ -227,6 +227,7 @@ fn formatComments(alloc: std.mem.Allocator, comments: ?[]const []const u8, keep_
 const ParsedImportResult = struct {
     default_name: ?[]const u8,
     named_items: []const []const u8,
+    named_locals: []const []const u8,
     source: []const u8,
     is_type_only: bool,
     is_namespace: bool,
@@ -241,6 +242,7 @@ fn getParsedImport(decl: Declaration) ?ParsedImportResult {
     return .{
         .default_name = pi.default_name,
         .named_items = pi.named_items,
+        .named_locals = pi.named_locals,
         .source = pi.source,
         .is_type_only = pi.is_type_only,
         .is_namespace = pi.is_namespace,
@@ -1140,16 +1142,24 @@ fn processDeclarationsInternal(
             }
             used_named.clearRetainingCapacity();
 
-            for (parsed.named_items) |item| {
-                var clean_item = item;
-                if (try module_specifiers.isTypeOnlyImportItem(alloc, clean_item)) {
-                    clean_item = ch.sliceTrimmed(clean_item, 5, clean_item.len);
+            if (parsed.named_locals.len == parsed.named_items.len) {
+                for (parsed.named_items, parsed.named_locals) |item, local| {
+                    if (used_import_items.contains(local)) {
+                        try used_named.append(item);
+                    }
                 }
-                if (std.mem.lastIndexOf(u8, clean_item, " as ")) |as_idx| {
-                    clean_item = ch.sliceTrimmed(clean_item, as_idx + 4, clean_item.len);
-                }
-                if (used_import_items.contains(clean_item)) {
-                    try used_named.append(item);
+            } else {
+                for (parsed.named_items) |item| {
+                    var clean_item = item;
+                    if (try module_specifiers.isTypeOnlyImportItem(alloc, clean_item)) {
+                        clean_item = ch.sliceTrimmed(clean_item, 5, clean_item.len);
+                    }
+                    if (std.mem.lastIndexOf(u8, clean_item, " as ")) |as_idx| {
+                        clean_item = ch.sliceTrimmed(clean_item, as_idx + 4, clean_item.len);
+                    }
+                    if (used_import_items.contains(clean_item)) {
+                        try used_named.append(item);
+                    }
                 }
             }
 

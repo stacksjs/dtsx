@@ -179,6 +179,8 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
     var binding_braces: usize = 0;
     var import_equals: ?module_specifiers.ImportEquals = null;
     var import_attributes: []const u8 = "";
+    var spec_quote_start: usize = 0;
+    var spec_quote_end: usize = 0;
     while (s.pos < s.len) {
         const c = s.source[s.pos];
         if (c == ch.CH_SLASH and s.pos + 1 < s.len and (s.source[s.pos + 1] == ch.CH_SLASH or s.source[s.pos + 1] == ch.CH_STAR)) {
@@ -191,9 +193,12 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
         }
         if (c == ch.CH_LBRACE) binding_braces += 1 else if (c == ch.CH_RBRACE and binding_braces > 0) binding_braces -= 1;
         if (c == ch.CH_SQUOTE or c == ch.CH_DQUOTE) {
+            const q_start = s.pos;
             s.skipString(c);
             if (binding_braces > 0) continue;
             found_quote = true;
+            spec_quote_start = q_start;
+            spec_quote_end = s.pos;
             const quote_end = s.pos;
             s.skipWhitespaceAndComments();
             if (s.pos < s.len and s.source[s.pos] == ch.CH_RPAREN) {
@@ -216,14 +221,34 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
     }
 
     const text = s.sliceTrimmed(stmt_start, s.pos);
-    const syntax = module_specifiers.normalizeImportSyntax(s.allocator, text) catch |err| {
-        s.pending_error = err;
-        return .{ .kind = .unknown_decl };
-    };
-    const clause_end = module_specifiers.importClauseEnd(s.allocator, syntax) catch |err| {
-        s.pending_error = err;
-        return .{ .kind = .unknown_decl };
-    };
+    // Zero-tokenization fast path for clean imports (no comments, escapes, or multiline whitespace quirks).
+    const simple_import = import_equals == null and found_quote and spec_quote_end > spec_quote_start + 1 and
+        std.mem.indexOf(u8, text, "//") == null and std.mem.indexOf(u8, text, "/*") == null and
+        std.mem.indexOfScalar(u8, text, '\\') == null and std.mem.indexOfScalar(u8, text, '\n') == null and
+        std.mem.indexOfScalar(u8, text, '\r') == null and std.mem.indexOfScalar(u8, text, '\t') == null;
+
+    var syntax: []const u8 = text;
+    var clause_end: ?usize = null;
+    if (simple_import) {
+        // Locate `from` immediately before the module specifier quote in `text`.
+        const rel_q_start = spec_quote_start - stmt_start;
+        var before_q = rel_q_start;
+        while (before_q > 0 and text[before_q - 1] == ' ') before_q -= 1;
+        if (before_q >= 4 and std.mem.eql(u8, text[before_q - 4 .. before_q], "from") and
+            (before_q == 4 or !module_specifiers.ident_char_table[text[before_q - 5]]))
+        {
+            clause_end = before_q - 4;
+        }
+    } else {
+        syntax = module_specifiers.normalizeImportSyntax(s.allocator, text) catch |err| {
+            s.pending_error = err;
+            return .{ .kind = .unknown_decl };
+        };
+        clause_end = module_specifiers.importClauseEnd(s.allocator, syntax) catch |err| {
+            s.pending_error = err;
+            return .{ .kind = .unknown_decl };
+        };
+    }
     // Check for 'import type '
     const is_type_only = if (import_equals) |binding| binding.is_type_only else if (clause_end) |end|
         ch.startsWith(ch.sliceTrimmed(syntax, 0, end), "import type ") and !ch.startsWith(ch.sliceTrimmed(syntax, 12, end), ",")
@@ -249,6 +274,8 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
     var module_src: []const u8 = "";
     if (import_equals) |binding| {
         module_src = binding.source;
+    } else if (simple_import) {
+        module_src = s.source[spec_quote_start + 1 .. spec_quote_end - 1];
     } else if (module_specifiers.importSourceLiteral(s.allocator, text) catch |err| {
         s.pending_error = err;
         return .{ .kind = .unknown_decl };
@@ -308,6 +335,11 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
             s.pending_error = err;
             return .{ .kind = .unknown_decl };
         };
+        var named_locals = std.array_list.Managed([]const u8).init(s.allocator);
+        named_locals.ensureTotalCapacity(8) catch |err| {
+            s.pending_error = err;
+            return .{ .kind = .unknown_decl };
+        };
 
         var is_namespace = false;
         var namespace_name: ?[]const u8 = null;
@@ -356,35 +388,67 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
                 }
             }
 
-            // Named imports — splitScalar is faster than splitSequence for a 1-byte separator.
+            // Named imports — fast scalar comma split when simple_import has no quoted string names.
             const named_part = import_part[bs + 1 .. be];
-            const items = module_specifiers.splitImportItems(s.allocator, named_part) catch |err| {
-                s.pending_error = err;
-                return .{ .kind = .unknown_decl };
-            };
-            for (items) |raw_item| {
-                const trimmed = ch.sliceTrimmed(raw_item, 0, raw_item.len);
-                if (trimmed.len == 0) continue;
-                named_items.append(trimmed) catch |err| {
+            const simple_named = simple_import and std.mem.indexOfScalar(u8, named_part, '\'') == null and std.mem.indexOfScalar(u8, named_part, '"') == null;
+            if (simple_named) {
+                var split_it = std.mem.splitScalar(u8, named_part, ',');
+                while (split_it.next()) |raw_item| {
+                    const trimmed = ch.sliceTrimmed(raw_item, 0, raw_item.len);
+                    if (trimmed.len == 0) continue;
+                    named_items.append(trimmed) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                    var resolved = trimmed;
+                    if (ch.startsWith(resolved, "type ") and !ch.startsWith(ch.sliceTrimmed(resolved, 5, resolved.len), "as ")) {
+                        resolved = ch.sliceTrimmed(resolved, 5, resolved.len);
+                    }
+                    if (std.mem.lastIndexOf(u8, resolved, " as ")) |as_idx| {
+                        resolved = ch.sliceTrimmed(resolved, as_idx + 4, resolved.len);
+                    }
+                    named_locals.append(resolved) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                    if (resolved.len > 0) resolved_items.append(resolved) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                }
+            } else {
+                const items = module_specifiers.splitImportItems(s.allocator, named_part) catch |err| {
                     s.pending_error = err;
                     return .{ .kind = .unknown_decl };
                 };
+                for (items) |raw_item| {
+                    const trimmed = ch.sliceTrimmed(raw_item, 0, raw_item.len);
+                    if (trimmed.len == 0) continue;
+                    named_items.append(trimmed) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
 
-                // Resolve: strip 'type ' prefix, use alias after ' as '
-                var resolved = trimmed;
-                if (module_specifiers.isTypeOnlyImportItem(s.allocator, resolved) catch |err| {
-                    s.pending_error = err;
-                    return .{ .kind = .unknown_decl };
-                }) {
-                    resolved = ch.sliceTrimmed(resolved, 5, resolved.len);
+                    // Resolve: strip 'type ' prefix, use alias after ' as '
+                    var resolved = trimmed;
+                    if (module_specifiers.isTypeOnlyImportItem(s.allocator, resolved) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    }) {
+                        resolved = ch.sliceTrimmed(resolved, 5, resolved.len);
+                    }
+                    if (std.mem.lastIndexOf(u8, resolved, " as ")) |as_idx| {
+                        resolved = ch.sliceTrimmed(resolved, as_idx + 4, resolved.len);
+                    }
+                    named_locals.append(resolved) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
+                    if (resolved.len > 0) resolved_items.append(resolved) catch |err| {
+                        s.pending_error = err;
+                        return .{ .kind = .unknown_decl };
+                    };
                 }
-                if (std.mem.lastIndexOf(u8, resolved, " as ")) |as_idx| {
-                    resolved = ch.sliceTrimmed(resolved, as_idx + 4, resolved.len);
-                }
-                if (resolved.len > 0) resolved_items.append(resolved) catch |err| {
-                    s.pending_error = err;
-                    return .{ .kind = .unknown_decl };
-                };
             }
         } else if (!is_namespace) {
             // Default import only
@@ -409,6 +473,10 @@ pub fn extractImport(s: *Scanner, start: usize) Declaration {
             .is_namespace = is_namespace,
             .namespace_name = namespace_name,
             .resolved_items = resolved_items.toOwnedSlice() catch |err| {
+                s.pending_error = err;
+                return .{ .kind = .unknown_decl };
+            },
+            .named_locals = named_locals.toOwnedSlice() catch |err| {
                 s.pending_error = err;
                 return .{ .kind = .unknown_decl };
             },
@@ -610,12 +678,8 @@ fn isBigIntLiteral(v: []const u8) bool {
 pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
     const v = std.mem.trim(u8, value, " \t\r\n");
     if (v.len == 0) return "unknown";
-    if (@import("semantic_context.zig").expressionType(s, v) catch |err| {
-        s.pending_error = err;
-        return "unknown";
-    }) |known| return known;
-    // Dispatch on first byte to avoid running multiple checks for cases that
-    // can't possibly match. e.g. a value starting with `[` is never `true`.
+    // Dispatch simple literals BEFORE semantic_context.expressionType so literal
+    // defaults never pay for directCall / token scanning.
     const simple: []const u8 = switch (v[0]) {
         't' => if (std.mem.eql(u8, v, "true")) "boolean" else "unknown",
         'f' => if (std.mem.eql(u8, v, "false")) "boolean" else "unknown",
@@ -628,6 +692,10 @@ pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
         else => "unknown",
     };
     if (!std.mem.eql(u8, simple, "unknown")) return simple;
+    if (@import("semantic_context.zig").expressionType(s, v) catch |err| {
+        s.pending_error = err;
+        return "unknown";
+    }) |known| return known;
     if (type_inf.isFunctionExpression(v)) {
         return type_inf.inferFunctionType(s.allocator, v, false, 0, false) catch |err| {
             s.pending_error = err;
@@ -2541,92 +2609,65 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         while (true) {
             s.skipWhitespaceAndComments();
             if (s.pos >= s.len) break;
-            // First-byte dispatch — most class members have at most one or two
-            // modifiers. The previous code ran up to 10 matchWord calls per
-            // member iteration; this lets us reject most bytes immediately.
-            const saved = s.pos;
-            const word = s.readIdent();
-            s.pos = saved;
-            if (word.len > 0) {
-                const next = s.peekAfterWord(word);
-                if (next == '(' or next == '<' or next == '?' or next == '!' or next == ':' or next == '=' or next == ';' or next == '}') break;
-            }
+            // First-byte gate BEFORE readIdent/peekAfterWord: ~70% of class
+            // members start with a non-modifier byte and break in 1 compare.
             const mc = s.source[s.pos];
+            const modifier_len: usize = switch (mc) {
+                'p' => if (s.matchWord("private")) 7 else if (s.matchWord("protected")) 9 else if (s.matchWord("public")) 6 else 0,
+                's' => if (s.matchWord("static")) 6 else 0,
+                'a' => if (s.matchWord("abstract")) 8 else if (s.matchWord("accessor")) 8 else if (s.matchWord("async")) 5 else 0,
+                'r' => if (s.matchWord("readonly")) 8 else 0,
+                'o' => if (s.matchWord("override")) 8 else 0,
+                'd' => if (s.matchWord("declare")) 7 else 0,
+                else => 0,
+            };
+            if (modifier_len == 0) break;
+            const next = s.peekAfterWord(s.source[s.pos .. s.pos + modifier_len]);
+            if (next == '(' or next == '<' or next == '?' or next == '!' or next == ':' or next == '=' or next == ';' or next == '}') break;
             switch (mc) {
                 'p' => {
-                    if (s.matchWord("private")) {
-                        is_private = true;
-                        s.pos += 7;
-                    } else if (s.matchWord("protected")) {
-                        is_protected = true;
-                        s.pos += 9;
-                    } else if (s.matchWord("public")) {
-                        s.pos += 6;
-                    } else break;
+                    if (modifier_len == 7) is_private = true else if (modifier_len == 9) is_protected = true;
                 },
-                's' => {
-                    if (s.matchWord("static")) {
-                        is_static = true;
-                        s.pos += 6;
-                    } else break;
-                },
+                's' => is_static = true,
                 'a' => {
-                    if (s.matchWord("abstract")) {
-                        is_abstract = true;
-                        s.pos += 8;
-                    } else if (s.matchWord("accessor")) {
-                        is_accessor = true;
-                        s.pos += 8;
-                    } else if (s.matchWord("async")) {
-                        is_async = true;
-                        s.pos += 5;
-                    } else break;
+                    if (modifier_len == 5) is_async = true else if (s.source[s.pos + 1] == 'b') is_abstract = true else is_accessor = true;
                 },
-                'r' => {
-                    if (s.matchWord("readonly")) {
-                        is_readonly = true;
-                        s.pos += 8;
-                    } else break;
-                },
-                'o' => {
-                    if (s.matchWord("override")) {
-                        s.pos += 8;
-                    } else break;
-                },
-                'd' => {
-                    if (s.matchWord("declare")) {
-                        s.pos += 7;
-                    } else break;
-                },
-                else => break,
+                'r' => is_readonly = true,
+                else => {},
             }
+            s.pos += modifier_len;
         }
 
         s.skipWhitespaceAndComments();
         if (s.pos >= s.len or s.source[s.pos] == ch.CH_RBRACE) break;
 
         // Private signatures erase implementation types but retain class identity.
+        // Only run the speculative lookahead when the member is already private
+        // or can start with `#`, `get/set #`, or `* #`.
         const member_start = s.pos;
         s.class_receiver_static = is_static;
-        if ((s.matchWord("get") or s.matchWord("set")) and isAccessorFollowed(s)) {
-            s.pos += 3;
-            s.skipWhitespaceAndComments();
-        }
-        if (s.source[s.pos] == '*') {
-            s.pos += 1;
-            s.skipWhitespaceAndComments();
-        }
-        const private_name = s.readMemberName();
-        s.pos = member_start;
-        const hash_private = ch.startsWith(private_name, "#");
-        if (hash_private) is_private = true;
-        if (is_private and private_name.len > 0 and !std.mem.eql(u8, private_name, "constructor")) {
-            const stub = if (hash_private) (if (is_static) "  static #private_static;" else "  #private;") else try std.fmt.allocPrint(s.allocator, "  private {s}{s}{s};", .{ if (is_static) "static " else "", if (is_accessor) "accessor " else "", private_name });
-            const quoted = private_name[0] == '\'' or private_name[0] == '"';
-            const decoded = if (quoted) try module_specifiers.decodeStringLiteral(s.allocator, private_name) else private_name;
-            const identity = if (hash_private) (if (is_static) "static#" else "instance#") else try std.fmt.allocPrint(s.allocator, "{s}:{s}", .{ if (is_static) "static" else "instance", decoded });
-            const entry = try private_members.getOrPut(identity);
-            if (!entry.found_existing) try members.append(stub);
+        const first_mc = s.source[member_start];
+        if (is_private or first_mc == '#' or first_mc == 'g' or first_mc == 's' or first_mc == '*') {
+            if ((s.matchWord("get") or s.matchWord("set")) and isAccessorFollowed(s)) {
+                s.pos += 3;
+                s.skipWhitespaceAndComments();
+            }
+            if (s.pos < s.len and s.source[s.pos] == '*') {
+                s.pos += 1;
+                s.skipWhitespaceAndComments();
+            }
+            const private_name = s.readMemberName();
+            s.pos = member_start;
+            const hash_private = ch.startsWith(private_name, "#");
+            if (hash_private) is_private = true;
+            if (is_private and private_name.len > 0 and !std.mem.eql(u8, private_name, "constructor")) {
+                const stub = if (hash_private) (if (is_static) "  static #private_static;" else "  #private;") else try std.fmt.allocPrint(s.allocator, "  private {s}{s}{s};", .{ if (is_static) "static " else "", if (is_accessor) "accessor " else "", private_name });
+                const quoted = private_name[0] == '\'' or private_name[0] == '"';
+                const decoded = if (quoted) try module_specifiers.decodeStringLiteral(s.allocator, private_name) else private_name;
+                const identity = if (hash_private) (if (is_static) "static#" else "instance#") else try std.fmt.allocPrint(s.allocator, "{s}:{s}", .{ if (is_static) "static" else "instance", decoded });
+                const entry = try private_members.getOrPut(identity);
+                if (!entry.found_existing) try members.append(stub);
+            }
         }
         // Parse all members with the same boundaries, even when only a brand is emitted.
         var discarded = std.array_list.Managed([]const u8).init(s.allocator);

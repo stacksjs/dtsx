@@ -172,7 +172,45 @@ fn resolveConstructorField(s: *Scanner, declaration: *@import("types.zig").Decla
 }
 
 pub fn directCall(alloc: std.mem.Allocator, value: []const u8) !?[]const u8 {
+    if (value.len < 3 or std.mem.indexOfScalar(u8, value, '(') == null) return null;
+    // Fast scalar path when there are no comments/regexes (`/`): zero tokenization, zero allocations.
+    if (std.mem.indexOfScalar(u8, value, '/') == null) {
+        var i: usize = 0;
+        while (i < value.len and ch.isWhitespace(value[i])) i += 1;
+        if (i >= value.len or !syntax.ident_start_table[value[i]]) return null;
+        const name_start = i;
+        i += 1;
+        while (i < value.len and syntax.ident_char_table[value[i]]) i += 1;
+        const name_end = i;
+        while (i < value.len and ch.isWhitespace(value[i])) i += 1;
+        if (i >= value.len or value[i] != '(') return null;
+        var end = value.len;
+        while (end > i and ch.isWhitespace(value[end - 1])) end -= 1;
+        if (end <= i or value[end - 1] != ')') return null;
+        var depth: isize = 0;
+        var p = i;
+        while (p < end) : (p += 1) {
+            const c = value[p];
+            if (c == '\'' or c == '"' or c == '`') {
+                p += 1;
+                while (p < end) : (p += 1) {
+                    if (value[p] == '\\') {
+                        p += 1;
+                        continue;
+                    }
+                    if (value[p] == c) break;
+                }
+                continue;
+            }
+            if (c == '(') depth += 1 else if (c == ')') {
+                depth -= 1;
+                if (depth == 0) return if (p == end - 1) value[name_start..name_end] else null;
+            }
+        }
+        return null;
+    }
     const tokens = try syntax.tokenizeDeclarationSyntax(alloc, value);
+    defer alloc.free(tokens);
     if (tokens.len < 3 or tokens[0].kind != .word or !std.mem.eql(u8, value[tokens[1].start..tokens[1].end], "(")) return null;
     var depth: isize = 0;
     for (tokens[1..], 1..) |token, index| {

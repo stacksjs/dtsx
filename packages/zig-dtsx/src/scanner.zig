@@ -418,7 +418,7 @@ pub const Scanner = struct {
     /// Read an identifier at current position
     pub inline fn readIdent(self: *Scanner) []const u8 {
         const start = self.pos;
-        while (self.pos < self.len and ch.isIdentChar(self.source[self.pos])) self.pos += 1;
+        while (self.pos < self.len and module_syntax.ident_char_table[self.source[self.pos]]) self.pos += 1;
         return self.source[start..self.pos];
     }
 
