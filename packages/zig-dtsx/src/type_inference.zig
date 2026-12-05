@@ -1182,6 +1182,53 @@ fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?usiz
     return null;
 }
 
+/// Find the `:` matching a conditional `?` at depth 0, respecting nested ternaries.
+fn findMatchingConditionalColon(str: []const u8, start: usize) ?usize {
+    var paren_depth: i32 = 0;
+    var bracket_depth: i32 = 0;
+    var brace_depth: i32 = 0;
+    var ternary_depth: i32 = 0;
+    var i = start;
+    while (i < str.len) : (i += 1) {
+        const c = str[i];
+        if (c == '"' or c == '\'' or c == '`') {
+            i = skipQuotedValue(str, i, c) - 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < str.len) {
+            if (str[i + 1] == '/') {
+                i = ch.lineCommentEnd(str, i + 2);
+                continue;
+            }
+            if (str[i + 1] == '*') {
+                i = if (ch.indexOf(str, "*/", i + 2)) |end| end + 1 else str.len;
+                continue;
+            }
+        }
+        switch (c) {
+            '(' => paren_depth += 1,
+            ')' => paren_depth -= 1,
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth -= 1,
+            '{' => brace_depth += 1,
+            '}' => brace_depth -= 1,
+            '?' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (i + 1 < str.len and str[i + 1] == '?') {
+                    i += 1;
+                } else if (i + 1 >= str.len or str[i + 1] != '.') {
+                    ternary_depth += 1;
+                }
+            },
+            ':' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (ternary_depth == 0) return i;
+                ternary_depth -= 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Find a token outside strings and nested expression delimiters.
 fn findTopLevelToken(str: []const u8, token: []const u8, start: usize) ?usize {
     // Only an occurrence of the token can be returned, and most values hold
@@ -2658,7 +2705,7 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Conditional expressions become the union of their possible result types.
     if (findTopLevelToken(trimmed, "?", 0)) |question| {
         if (question + 1 < trimmed.len and trimmed[question + 1] != '?' and trimmed[question + 1] != '.') {
-            if (findTopLevelToken(trimmed, ":", question + 1)) |colon| {
+            if (findMatchingConditionalColon(trimmed, question + 1)) |colon| {
                 switch (staticTruthiness(trimmed[0..question])) {
                     .truthy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[question + 1 .. colon]), is_const, in_union, depth + 1, key_constants),
                     .falsy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[colon + 1 ..]), is_const, in_union, depth + 1, key_constants),

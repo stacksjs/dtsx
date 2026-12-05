@@ -367,13 +367,156 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   const callType = inferCallType(trimmed)
   if (callType !== null) return callType
 
+  // Conditional expressions (`cond ? a : b`) become the union of their branch types.
+  const questionIdx = findTopLevelToken(trimmed, '?', 0)
+  if (questionIdx !== -1 && questionIdx + 1 < trimmed.length && trimmed[questionIdx + 1] !== '?' && trimmed[questionIdx + 1] !== '.') {
+    const colonIdx = findMatchingConditionalColon(trimmed, questionIdx + 1)
+    if (colonIdx !== -1) {
+      const truthiness = staticTruthiness(trimmed.slice(0, questionIdx).trim())
+      if (truthiness === 'truthy') return inferNarrowType(trimmed.slice(questionIdx + 1, colonIdx), isConst, inUnion, _depth + 1, keyConstants)
+      if (truthiness === 'falsy') return inferNarrowType(trimmed.slice(colonIdx + 1), isConst, inUnion, _depth + 1, keyConstants)
+      const whenTrue = inferNarrowType(trimmed.slice(questionIdx + 1, colonIdx), true, true, _depth + 1, keyConstants)
+      const whenFalse = inferNarrowType(trimmed.slice(colonIdx + 1), true, true, _depth + 1, keyConstants)
+      if (whenTrue === whenFalse) return whenTrue
+      return `${whenTrue} | ${whenFalse}`
+    }
+  }
+
   if (hasTopLevelComparison(trimmed)) return 'boolean'
+  if (findTopLevelToken(trimmed, ' instanceof ', 0) !== -1 || findTopLevelToken(trimmed, ' in ', 0) !== -1) return 'boolean'
+
+  // Bitwise and exponentiation operators (`>>>`, `<<`, `>>`, `**`, `&`, `|`, `^`)
+  for (const op of ['>>>', '<<', '>>', '**', '&', '|', '^'] as const) {
+    const idx = findTopLevelToken(trimmed, op, 0)
+    if (idx !== -1 && idx > 0 && idx + op.length < trimmed.length) {
+      if ((op === '&' || op === '|') && (trimmed[idx - 1] === op || trimmed[idx + 1] === op)) continue
+      if (op === '>>>') return 'number'
+      const left = inferNarrowType(trimmed.slice(0, idx), false, false, _depth + 1, keyConstants)
+      const right = inferNarrowType(trimmed.slice(idx + op.length), false, false, _depth + 1, keyConstants)
+      return left === 'bigint' || right === 'bigint' ? 'bigint' : 'number'
+    }
+  }
 
   // Purely numeric arithmetic (`60 * 1000`, `(1 / 2) * 60`) widens to number.
   if (isNumericArithmetic(trimmed)) return 'number'
 
+  // General arithmetic (`+`, `-`, `*`, `/`, `%`), modeling string concatenation and BigInt.
+  for (const op of ['+', '-', '*', '/', '%'] as const) {
+    const idx = findTopLevelToken(trimmed, op, 0)
+    if (idx !== -1 && idx > 0 && idx + 1 < trimmed.length) {
+      const prev = trimmed[idx - 1]
+      const next = trimmed[idx + 1]
+      if (next !== '=' && next !== op && prev !== op) {
+        const left = inferNarrowType(trimmed.slice(0, idx), false, false, _depth + 1, keyConstants)
+        const right = inferNarrowType(trimmed.slice(idx + 1), false, false, _depth + 1, keyConstants)
+        if (op === '+' && (left === 'string' || right === 'string')) return 'string'
+        if (left === 'bigint' || right === 'bigint') return 'bigint'
+        return 'number'
+      }
+    }
+  }
+
   // Other expressions (method calls, property access, etc.)
   return 'unknown'
+}
+
+function staticTruthiness(raw: string): 'truthy' | 'falsy' | 'unknown' {
+  const expr = raw.trim()
+  if (!expr) return 'unknown'
+  if (expr === 'true') return 'truthy'
+  if (expr === 'false' || expr === 'null' || expr === 'undefined' || expr === 'NaN' || expr === '0' || expr === '0n' || expr === '\'\'' || expr === '""' || expr === '``') return 'falsy'
+  if ((expr.startsWith('\'') && expr.endsWith('\'') && expr.length > 2) || (expr.startsWith('"') && expr.endsWith('"') && expr.length > 2)) return 'truthy'
+  return 'unknown'
+}
+
+/** Find a top-level token outside brackets, strings, templates, regexes, and comments. */
+function findTopLevelToken(str: string, token: string, start: number): number {
+  if (str.indexOf(token, start) === -1) return -1
+  let parenDepth = 0
+  let bracketDepth = 0
+  let braceDepth = 0
+  for (let i = start; i + token.length <= str.length; i++) {
+    const ch = str.charCodeAt(i)
+    if (ch === 34 || ch === 39 || ch === 96) {
+      i = skipQuotedValue(str, i, ch) - 1
+      continue
+    }
+    if (ch === 47) {
+      if (str[i + 1] === '/') {
+        const nl = str.indexOf('\n', i + 2)
+        i = nl === -1 ? str.length : nl
+        continue
+      }
+      if (str[i + 1] === '*') {
+        const end = str.indexOf('*/', i + 2)
+        i = end === -1 ? str.length : end + 1
+        continue
+      }
+      if (isRegexStart(str, i)) {
+        i = skipRegexLiteral(str, i) - 1
+        continue
+      }
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && str.startsWith(token, i)) {
+      return i
+    }
+    if (ch === 40) parenDepth++
+    else if (ch === 41) parenDepth--
+    else if (ch === 91) bracketDepth++
+    else if (ch === 93) bracketDepth--
+    else if (ch === 123) braceDepth++
+    else if (ch === 125) braceDepth--
+  }
+  return -1
+}
+
+/** Find the `:` matching a conditional `?` at depth 0, respecting nested ternaries. */
+function findMatchingConditionalColon(str: string, start: number): number {
+  let parenDepth = 0
+  let bracketDepth = 0
+  let braceDepth = 0
+  let ternaryDepth = 0
+  for (let i = start; i < str.length; i++) {
+    const ch = str.charCodeAt(i)
+    if (ch === 34 || ch === 39 || ch === 96) {
+      i = skipQuotedValue(str, i, ch) - 1
+      continue
+    }
+    if (ch === 47) {
+      if (str[i + 1] === '/') {
+        const nl = str.indexOf('\n', i + 2)
+        i = nl === -1 ? str.length : nl
+        continue
+      }
+      if (str[i + 1] === '*') {
+        const end = str.indexOf('*/', i + 2)
+        i = end === -1 ? str.length : end + 1
+        continue
+      }
+      if (isRegexStart(str, i)) {
+        i = skipRegexLiteral(str, i) - 1
+        continue
+      }
+    }
+    if (ch === 40) parenDepth++
+    else if (ch === 41) parenDepth--
+    else if (ch === 91) bracketDepth++
+    else if (ch === 93) bracketDepth--
+    else if (ch === 123) braceDepth++
+    else if (ch === 125) braceDepth--
+    else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === 63 /* ? */) {
+        const next = str[i + 1]
+        if (next === '?') { i++; continue }
+        if (next !== '.') ternaryDepth++
+      }
+      else if (ch === 58 /* : */) {
+        if (ternaryDepth === 0) return i
+        ternaryDepth--
+      }
+    }
+  }
+  return -1
 }
 
 /** Find the last top-level comma operator outside brackets, strings, templates, and comments. */
