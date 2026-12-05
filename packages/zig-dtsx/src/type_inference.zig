@@ -3009,26 +3009,34 @@ pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassS
     const tokens = try syntax.tokenizeDeclarationSyntax(alloc, content);
     var result = std.array_list.Managed(u8).init(alloc);
     var start: usize = 0;
+    var part_tok_start: usize = 0;
     var depth: isize = 0;
     var index: usize = 0;
     while (index <= tokens.len) : (index += 1) {
         const token = if (index < tokens.len) tokens[index] else null;
         const text = if (token) |item| content[item.start..item.end] else ",";
         if (depth == 0 and std.mem.eql(u8, text, ",")) {
-            const part = trim(content[start..if (token) |item| item.start else content.len]);
+            const raw_end = if (token) |item| item.start else content.len;
+            var part_start = start;
+            while (part_start < raw_end and ch.isWhitespace(content[part_start])) part_start += 1;
+            var part_end = raw_end;
+            while (part_end > part_start and ch.isWhitespace(content[part_end - 1])) part_end -= 1;
+            const part = content[part_start..part_end];
             if (part.len > 0) {
-                const items = try syntax.tokenizeDeclarationSyntax(alloc, part);
                 var nesting: isize = 0;
                 var colon: ?usize = null;
                 var equal: ?usize = null;
-                for (items) |item| {
-                    const piece = part[item.start..item.end];
-                    if (nesting == 0 and std.mem.eql(u8, piece, ":") and colon == null) colon = item.start;
-                    if (nesting == 0 and std.mem.eql(u8, piece, "=") and (item.end == part.len or part[item.end] != '>')) {
-                        equal = item.start;
+                for (tokens[part_tok_start..index]) |item| {
+                    if (item.start < part_start or item.end > part_end) continue;
+                    const rel_start = item.start - part_start;
+                    const rel_end = item.end - part_start;
+                    const piece = part[rel_start..rel_end];
+                    if (nesting == 0 and std.mem.eql(u8, piece, ":") and colon == null) colon = rel_start;
+                    if (nesting == 0 and std.mem.eql(u8, piece, "=") and (rel_end == part.len or part[rel_end] != '>')) {
+                        equal = rel_start;
                         break;
                     }
-                    if (oneOfSyntax(piece, &.{ "(", "[", "{", "<" })) nesting += 1 else if (oneOfSyntax(piece, &.{ ")", "]", "}" }) or std.mem.eql(u8, piece, ">") and (item.start == 0 or part[item.start - 1] != '=')) nesting -= 1;
+                    if (oneOfSyntax(piece, &.{ "(", "[", "{", "<" })) nesting += 1 else if (oneOfSyntax(piece, &.{ ")", "]", "}" }) or std.mem.eql(u8, piece, ">") and (rel_start == 0 or part[rel_start - 1] != '=')) nesting -= 1;
                 }
                 var name = trim(part[0 .. colon orelse equal orelse part.len]);
                 const optional = ch.endsWith(name, "?");
@@ -3128,6 +3136,7 @@ pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassS
                 }
             }
             start = if (token) |item| item.end else content.len;
+            part_tok_start = index + 1;
         }
         if (oneOfSyntax(text, &.{ "(", "[", "{", "<" })) depth += 1 else if (oneOfSyntax(text, &.{ ")", "]", "}" }) or std.mem.eql(u8, text, ">") and token != null and (token.?.start == 0 or content[token.?.start - 1] != '=')) depth -= 1;
     }
@@ -3256,31 +3265,44 @@ fn containsType(types_list: []const []const u8, expected: []const u8) bool {
     return false;
 }
 
-/// Single-pass scan hints to avoid multiple ch.contains() calls.
+/// Single-pass scan hints + 128-bit ASCII byte-presence bitmask to gate
+/// expensive operator/call/comparison probes in O(1).
 const ValueHints = struct {
+    ascii_mask: u128 = 0,
     has_dollar_brace: bool = false, // "${" — template interpolation
     has_arrow: bool = false, // "=>" — arrow function
     has_raw_template: bool = false, // ".raw`" — tagged template literal
 
+    inline fn has(self: ValueHints, comptime byte: u8) bool {
+        return (self.ascii_mask & (@as(u128, 1) << byte)) != 0;
+    }
+
+    inline fn hasAny(self: ValueHints, comptime mask: u128) bool {
+        return (self.ascii_mask & mask) != 0;
+    }
+
     fn scan(s: []const u8) ValueHints {
         var h = ValueHints{};
-        if (s.len < 2) return h;
+        if (s.len == 0) return h;
         var i: usize = 0;
-        while (i < s.len - 1) : (i += 1) {
+        while (i < s.len) : (i += 1) {
             const c = s[i];
-            if (c == '$' and s[i + 1] == '{') {
-                h.has_dollar_brace = true;
-            }
-            if (c == '=' and s[i + 1] == '>') {
-                h.has_arrow = true;
-            }
-            if (c == '.' and i + 4 < s.len and s[i + 1] == 'r' and s[i + 2] == 'a' and s[i + 3] == 'w' and s[i + 4] == '`') {
-                h.has_raw_template = true;
+            if (c < 128) h.ascii_mask |= @as(u128, 1) << @intCast(c);
+            if (i + 1 < s.len) {
+                if (c == '$' and s[i + 1] == '{') {
+                    h.has_dollar_brace = true;
+                } else if (c == '=' and s[i + 1] == '>') {
+                    h.has_arrow = true;
+                } else if (c == '.' and i + 4 < s.len and s[i + 1] == 'r' and s[i + 2] == 'a' and s[i + 3] == 'w' and s[i + 4] == '`') {
+                    h.has_raw_template = true;
+                }
             }
         }
         return h;
     }
 };
+
+const CMP_OP_MASK: u128 = (@as(u128, 1) << '=') | (@as(u128, 1) << '<') | (@as(u128, 1) << '>');
 
 /// Infer narrow type from a value expression.
 /// Returns a type string (allocated from `alloc`).
@@ -3316,6 +3338,12 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         'n' => if (trimmed.len == 4 and std.mem.eql(u8, trimmed, "null")) return "null",
         'u' => if (trimmed.len == 9 and std.mem.eql(u8, trimmed, "undefined")) return "undefined",
         else => {},
+    }
+
+    // Fast exit for plain identifiers (e.g. `foo`, `NaN`, `Infinity`) — skips all 20+ operator/call/JSX scans.
+    if (isIdentifierName(trimmed)) {
+        if (std.mem.eql(u8, trimmed, "NaN") or std.mem.eql(u8, trimmed, "Infinity")) return "number";
+        return "unknown";
     }
 
     // A value that is one bracketed literal from its first byte to its last
@@ -3406,8 +3434,8 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Built-in conversions, Math/Number constants, well-known Symbols, structuredClone, Object.seal, regex method calls
     if (try inferBuiltinValueType(alloc, trimmed, depth, key_constants)) |builtin_t| return builtin_t;
 
-    // Single-pass scan for substring hints — skip for short values where hints can't appear
-    const hints = if (trimmed.len >= 4) ValueHints.scan(trimmed) else ValueHints{};
+    // Single-pass scan for substring hints and ASCII byte presence bitmask
+    const hints = ValueHints.scan(trimmed);
 
     // Tagged template literals
     if (hints.has_raw_template) return "string";
@@ -3510,27 +3538,35 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Symbol
     if (ch.startsWith(trimmed, "Symbol(") or std.mem.eql(u8, trimmed, "Symbol.for")) return "symbol";
 
-    if (try inferObjectFreezeType(alloc, trimmed, depth, key_constants)) |frozen| return frozen;
-    if (try inferCallType(alloc, trimmed)) |call_type| return call_type;
-    if (try inferInstantiationExpressionType(alloc, trimmed)) |inst_type| return inst_type;
-    if (try inferTaggedTemplateType(alloc, trimmed)) |tag_type| return tag_type;
+    if (hints.has('(') and trimmed[trimmed.len - 1] == ')') {
+        if (try inferObjectFreezeType(alloc, trimmed, depth, key_constants)) |frozen| return frozen;
+        if (try inferCallType(alloc, trimmed)) |call_type| return call_type;
+    }
+    if (trimmed[trimmed.len - 1] == '>' and hints.has('<')) {
+        if (try inferInstantiationExpressionType(alloc, trimmed)) |inst_type| return inst_type;
+    }
+    if (trimmed[trimmed.len - 1] == '`') {
+        if (try inferTaggedTemplateType(alloc, trimmed)) |tag_type| return tag_type;
+    }
     // Element and member reads stay unknown, as in the TypeScript emitter: the
     // object may be an undeclared global (`$props['metadata']`), and a
     // declaration cannot query it.
 
     // Conditional expressions become the union of their possible result types.
-    if (findTopLevelToken(trimmed, "?", 0)) |question| {
-        if (question + 1 < trimmed.len and trimmed[question + 1] != '?' and trimmed[question + 1] != '.') {
-            if (findMatchingConditionalColon(trimmed, question + 1)) |colon| {
-                switch (staticTruthiness(trimmed[0..question])) {
-                    .truthy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[question + 1 .. colon]), is_const, in_union, depth + 1, key_constants),
-                    .falsy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[colon + 1 ..]), is_const, in_union, depth + 1, key_constants),
-                    .unknown => {},
+    if (hints.has('?')) {
+        if (findTopLevelToken(trimmed, "?", 0)) |question| {
+            if (question + 1 < trimmed.len and trimmed[question + 1] != '?' and trimmed[question + 1] != '.') {
+                if (findMatchingConditionalColon(trimmed, question + 1)) |colon| {
+                    switch (staticTruthiness(trimmed[0..question])) {
+                        .truthy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[question + 1 .. colon]), is_const, in_union, depth + 1, key_constants),
+                        .falsy => return inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[colon + 1 ..]), is_const, in_union, depth + 1, key_constants),
+                        .unknown => {},
+                    }
+                    const when_true = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[question + 1 .. colon]), true, true, depth + 1, key_constants);
+                    const when_false = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[colon + 1 ..]), true, true, depth + 1, key_constants);
+                    if (std.mem.eql(u8, when_true, when_false)) return when_true;
+                    return std.fmt.allocPrint(alloc, "{s} | {s}", .{ when_true, when_false });
                 }
-                const when_true = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[question + 1 .. colon]), true, true, depth + 1, key_constants);
-                const when_false = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[colon + 1 ..]), true, true, depth + 1, key_constants);
-                if (std.mem.eql(u8, when_true, when_false)) return when_true;
-                return std.fmt.allocPrint(alloc, "{s} | {s}", .{ when_true, when_false });
             }
         }
     }
@@ -3538,73 +3574,85 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Nullish and logical expressions use their operand types instead of
     // collapsing the whole expression to unknown.
     inline for (.{ "??", "||", "&&" }) |operator| {
-        if (findTopLevelToken(trimmed, operator, 0)) |index| {
-            const left_expression = trim(trimmed[0..index]);
-            const right_expression = trim(trimmed[index + operator.len ..]);
-            const left = try inferNarrowTypeWithKeyConstants(alloc, left_expression, is_const, true, depth + 1, key_constants);
-            const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), is_const, true, depth + 1, key_constants);
-            if (std.mem.eql(u8, operator, "??")) {
-                if (std.mem.eql(u8, left, "null") or std.mem.eql(u8, left, "undefined")) return right;
-                if (staticTruthiness(left_expression) != .unknown) return left;
-                if (try stripNullishFromUnion(alloc, left)) |non_null_left| {
-                    if (non_null_left.len == 0) return right;
-                    return unionOf(alloc, non_null_left, right);
+        if (hints.has(operator[0])) {
+            if (findTopLevelToken(trimmed, operator, 0)) |index| {
+                const left_expression = trim(trimmed[0..index]);
+                const right_expression = trim(trimmed[index + operator.len ..]);
+                const left = try inferNarrowTypeWithKeyConstants(alloc, left_expression, is_const, true, depth + 1, key_constants);
+                const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), is_const, true, depth + 1, key_constants);
+                if (std.mem.eql(u8, operator, "??")) {
+                    if (std.mem.eql(u8, left, "null") or std.mem.eql(u8, left, "undefined")) return right;
+                    if (staticTruthiness(left_expression) != .unknown) return left;
+                    if (try stripNullishFromUnion(alloc, left)) |non_null_left| {
+                        if (non_null_left.len == 0) return right;
+                        return unionOf(alloc, non_null_left, right);
+                    }
                 }
+                if (std.mem.eql(u8, operator, "&&")) switch (staticTruthiness(left_expression)) {
+                    .truthy => return inferNarrowTypeWithKeyConstants(alloc, right_expression, is_const, in_union, depth + 1, key_constants),
+                    .falsy => return left,
+                    .unknown => {},
+                };
+                if (std.mem.eql(u8, operator, "||")) switch (staticTruthiness(left_expression)) {
+                    .truthy => return left,
+                    .falsy => return inferNarrowTypeWithKeyConstants(alloc, right_expression, is_const, in_union, depth + 1, key_constants),
+                    .unknown => {},
+                };
+                return unionOf(alloc, left, right);
             }
-            if (std.mem.eql(u8, operator, "&&")) switch (staticTruthiness(left_expression)) {
-                .truthy => return inferNarrowTypeWithKeyConstants(alloc, right_expression, is_const, in_union, depth + 1, key_constants),
-                .falsy => return left,
-                .unknown => {},
-            };
-            if (std.mem.eql(u8, operator, "||")) switch (staticTruthiness(left_expression)) {
-                .truthy => return left,
-                .falsy => return inferNarrowTypeWithKeyConstants(alloc, right_expression, is_const, in_union, depth + 1, key_constants),
-                .unknown => {},
-            };
-            return unionOf(alloc, left, right);
         }
     }
 
-    if (ch.contains(trimmed, "satisfies")) {
-        if (extractSatisfiesType(trimmed)) |sat| return sat;
-    }
-    if (ch.contains(trimmed, "as")) {
-        if (try return_scopes.assertion(alloc, trimmed)) |asserted| return asserted;
+    if (hints.has(' ') or hints.has('\n') or hints.has('\t')) {
+        if (ch.contains(trimmed, "satisfies")) {
+            if (extractSatisfiesType(trimmed)) |sat| return sat;
+        }
+        if (ch.contains(trimmed, "as")) {
+            if (try return_scopes.assertion(alloc, trimmed)) |asserted| return asserted;
+        }
     }
 
-    if (try hasTopLevelComparison(alloc, trimmed)) return "boolean";
-    if (findTopLevelToken(trimmed, " instanceof ", 0) != null or findTopLevelToken(trimmed, " in ", 0) != null) return "boolean";
+    if (hints.hasAny(CMP_OP_MASK) and try hasTopLevelComparison(alloc, trimmed)) return "boolean";
+    if (hints.has(' ')) {
+        if (findTopLevelToken(trimmed, " instanceof ", 0) != null or findTopLevelToken(trimmed, " in ", 0) != null) return "boolean";
+    }
 
     // Numeric and bitwise operators. Infer BigInt when either operand is
     // statically BigInt; unsigned right shift is always a number operation.
     inline for (.{ ">>>", "<<", ">>", "**", "&", "|", "^" }) |operator| {
-        if (findTopLevelToken(trimmed, operator, 0)) |index| {
-            if (std.mem.eql(u8, operator, ">>>")) return "number";
-            const left = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[0..index]), false, false, depth + 1, key_constants);
-            const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), false, false, depth + 1, key_constants);
-            return if (std.mem.eql(u8, left, "bigint") or std.mem.eql(u8, right, "bigint")) "bigint" else "number";
+        if (hints.has(operator[0])) {
+            if (findTopLevelToken(trimmed, operator, 0)) |index| {
+                if (std.mem.eql(u8, operator, ">>>")) return "number";
+                const left = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[0..index]), false, false, depth + 1, key_constants);
+                const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), false, false, depth + 1, key_constants);
+                return if (std.mem.eql(u8, left, "bigint") or std.mem.eql(u8, right, "bigint")) "bigint" else "number";
+            }
         }
     }
 
     // Arithmetic expressions widen literal operands to their runtime numeric
     // result. Addition additionally models JavaScript string concatenation.
     inline for (.{ "+", "-", "*", "/", "%" }) |operator| {
-        if (findTopLevelToken(trimmed, operator, 0)) |index| {
-            if (index > 0 and index + operator.len < trimmed.len) {
-                const previous = trimmed[index - 1];
-                const next = trimmed[index + operator.len];
-                if (next != '=' and next != operator[0] and previous != operator[0]) {
-                    const left = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[0..index]), false, false, depth + 1, key_constants);
-                    const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), false, false, depth + 1, key_constants);
-                    if (std.mem.eql(u8, operator, "+") and (std.mem.eql(u8, left, "string") or std.mem.eql(u8, right, "string"))) return "string";
-                    if (std.mem.eql(u8, left, "bigint") or std.mem.eql(u8, right, "bigint")) return "bigint";
-                    return "number";
+        if (hints.has(operator[0])) {
+            if (findTopLevelToken(trimmed, operator, 0)) |index| {
+                if (index > 0 and index + operator.len < trimmed.len) {
+                    const previous = trimmed[index - 1];
+                    const next = trimmed[index + operator.len];
+                    if (next != '=' and next != operator[0] and previous != operator[0]) {
+                        const left = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[0..index]), false, false, depth + 1, key_constants);
+                        const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), false, false, depth + 1, key_constants);
+                        if (std.mem.eql(u8, operator, "+") and (std.mem.eql(u8, left, "string") or std.mem.eql(u8, right, "string"))) return "string";
+                        if (std.mem.eql(u8, left, "bigint") or std.mem.eql(u8, right, "bigint")) return "bigint";
+                        return "number";
+                    }
                 }
             }
         }
     }
 
-    if (try inferNonNullAssertionType(alloc, trimmed, is_const, depth, key_constants)) |nn_type| return nn_type;
+    if (trimmed[trimmed.len - 1] == '!') {
+        if (try inferNonNullAssertionType(alloc, trimmed, is_const, depth, key_constants)) |nn_type| return nn_type;
+    }
 
     return "unknown";
 }

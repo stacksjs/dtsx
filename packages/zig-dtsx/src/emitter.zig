@@ -20,17 +20,27 @@ pub const isWordInText = @import("scanner.zig").isWordInText;
 
 const ImportWordFilter = struct {
     first_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    last_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    len_mask: u64 = 0,
     min_len: usize = std.math.maxInt(usize),
+    max_len: usize = 0,
 
     fn add(self: *ImportWordFilter, name: []const u8) void {
         if (name.len == 0) return;
         const b = name[0];
+        const last = name[name.len - 1];
         self.first_bytes[b >> 6] |= @as(u64, 1) << @intCast(b & 63);
+        self.last_bytes[last >> 6] |= @as(u64, 1) << @intCast(last & 63);
+        self.len_mask |= @as(u64, 1) << @intCast(@min(name.len, 63));
         if (name.len < self.min_len) self.min_len = name.len;
+        if (name.len > self.max_len) self.max_len = name.len;
     }
 
-    inline fn hasFirstByte(self: ImportWordFilter, byte: u8) bool {
-        return (self.first_bytes[byte >> 6] & (@as(u64, 1) << @intCast(byte & 63))) != 0;
+    inline fn matches(self: ImportWordFilter, first: u8, last: u8, len: usize) bool {
+        if (len < self.min_len or len > self.max_len) return false;
+        if ((self.len_mask & (@as(u64, 1) << @intCast(@min(len, 63)))) == 0) return false;
+        if ((self.first_bytes[first >> 6] & (@as(u64, 1) << @intCast(first & 63))) == 0) return false;
+        return (self.last_bytes[last >> 6] & (@as(u64, 1) << @intCast(last & 63))) != 0;
     }
 };
 
@@ -117,12 +127,12 @@ fn collectUsedImportWords(
             i += 1;
             continue;
         }
-        if (ch.isIdentStart(c)) {
+        if (module_specifiers.ident_start_table[c]) {
             const start = i;
             i += 1;
-            while (i < text.len and ch.isIdentChar(text[i])) i += 1;
+            while (i < text.len and module_specifiers.ident_char_table[text[i]]) i += 1;
             const len = i - start;
-            if (len >= filter.min_len and filter.hasFirstByte(c)) {
+            if (filter.matches(c, text[i - 1], len)) {
                 const word = text[start..i];
                 if (candidates.contains(word)) {
                     used.put(word, {}) catch {};
@@ -173,6 +183,19 @@ fn extractTripleSlashDirectives(alloc: std.mem.Allocator, source: []const u8) ![
     }
 
     return directives.toOwnedSlice();
+}
+
+/// Append formatted leading comments directly to `out` without allocating an
+/// intermediate comment buffer.
+fn appendFormattedComments(out: *std.array_list.Managed(u8), comments: ?[]const []const u8, keep_comments: bool) !void {
+    if (!keep_comments) return;
+    const cmts = comments orelse return;
+    if (cmts.len == 0) return;
+    for (cmts) |c| {
+        const t = ch.sliceTrimmed(c, 0, c.len);
+        try out.appendSlice(t);
+        try out.append('\n');
+    }
 }
 
 /// Format leading comments — avoids allocation for the most common case (single comment).
@@ -1087,7 +1110,9 @@ fn processDeclarationsInternal(
                     .variable_decl => {
                         collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.text);
                         if (d.type_annotation.len > 0) {
-                            collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.type_annotation);
+                            if (d.text.len == 0) {
+                                collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, d.type_annotation);
+                            }
                         } else if (d.value.len > 0) {
                             collectUsedImportWords(&all_imported_items_map, import_filter, &used_import_items, try processVariableDeclarationCached(alloc, d, false, &variable_inferences[declaration_index]));
                         }
@@ -1333,14 +1358,7 @@ fn processDeclarationsInternal(
                     // avoiding intermediate allocation + double copy
                     if (decl.text.len == 0) continue;
                     if (result.items.len > 0) try result.append('\n');
-                    if (keep_comments) {
-                        if (decl.leading_comments) |cmts| {
-                            if (cmts.len > 0) {
-                                const comments = try formatComments(alloc, cmts, true);
-                                if (comments.len > 0) try result.appendSlice(comments);
-                            }
-                        }
-                    }
+                    try appendFormattedComments(&result, decl.leading_comments, keep_comments);
                     try result.appendSlice(decl.text);
                 },
                 .variable_decl => {
@@ -1358,14 +1376,7 @@ fn processDeclarationsInternal(
                         ch.startsWith(decl.text, "export default interface")))
                     {
                         if (result.items.len > 0) try result.append('\n');
-                        if (keep_comments) {
-                            if (decl.leading_comments) |cmts| {
-                                if (cmts.len > 0) {
-                                    const comments = try formatComments(alloc, cmts, true);
-                                    if (comments.len > 0) try result.appendSlice(comments);
-                                }
-                            }
-                        }
+                        try appendFormattedComments(&result, decl.leading_comments, keep_comments);
                         try result.appendSlice(decl.text);
                     } else {
                         const processed = try processInterfaceDeclaration(alloc, decl, keep_comments);
@@ -1386,14 +1397,7 @@ fn processDeclarationsInternal(
                     // Fast path: text already has correct keywords → direct emit
                     if (decl.text.len > 0 and ch.startsWith(decl.text, "declare ")) {
                         if (result.items.len > 0) try result.append('\n');
-                        if (keep_comments) {
-                            if (decl.leading_comments) |cmts| {
-                                if (cmts.len > 0) {
-                                    const comments = try formatComments(alloc, cmts, true);
-                                    if (comments.len > 0) try result.appendSlice(comments);
-                                }
-                            }
-                        }
+                        try appendFormattedComments(&result, decl.leading_comments, keep_comments);
                         if (decl.is_exported) try result.appendSlice("export ");
                         try result.appendSlice(decl.text);
                     } else {
@@ -1411,14 +1415,7 @@ fn processDeclarationsInternal(
                         ch.startsWith(decl.text, "declare module")))
                     {
                         if (result.items.len > 0) try result.append('\n');
-                        if (keep_comments) {
-                            if (decl.leading_comments) |cmts| {
-                                if (cmts.len > 0) {
-                                    const comments = try formatComments(alloc, cmts, true);
-                                    if (comments.len > 0) try result.appendSlice(comments);
-                                }
-                            }
-                        }
+                        try appendFormattedComments(&result, decl.leading_comments, keep_comments);
                         try result.appendSlice(decl.text);
                     } else {
                         const processed = try processModuleDeclaration(alloc, decl, keep_comments);
