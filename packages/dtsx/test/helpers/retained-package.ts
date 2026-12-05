@@ -95,8 +95,8 @@ const radius: number = ${fixture.radiusExpression ?? 'Mercator.radius'}
 const projected: number = ${numberExpression}
 const entries: AsyncGenerator<{ tileId: number }> = new Archive().entries()
 const syncEntries: Generator<{ tileId: number }> = Archive.syncEntries()
-const inferredEntries: Generator<unknown, void, unknown> = new Archive().inferredEntries()
-const inferredAsyncEntries: AsyncGenerator<unknown, void, unknown> = new Archive().inferredAsyncEntries()
+const inferredEntries: Generator<number, void, unknown> = new Archive().inferredEntries()
+const inferredAsyncEntries: AsyncGenerator<number, void, unknown> = new Archive().inferredAsyncEntries()
 void [radius, projected, entries, syncEntries, inferredEntries, inferredAsyncEntries]
 ${fixture.overloads ? "import { parse } from 'interface-library'\nconst fromString: number = parse('value')\nconst fromNumber: string = parse(42)\nvoid [fromString, fromNumber]" : ''}
 ${fixture.privateOverloads ? 'const fromNumber: number = factory(42)\nvoid fromNumber' : ''}
@@ -152,8 +152,8 @@ new Archive().hidden()
     if (fixture.prunedDeclaration) expect(declarations).not.toContain(fixture.prunedDeclaration)
     expect(declarations).toContain('entries(): AsyncGenerator<')
     expect(declarations).toContain('static syncEntries(): Generator<')
-    expect(declarations).toContain('inferredEntries(): Generator<unknown, void, unknown>')
-    expect(declarations).toContain('inferredAsyncEntries(): AsyncGenerator<unknown, void, unknown>')
+    expect(declarations).toContain('inferredEntries(): Generator<number, void, unknown>')
+    expect(declarations).toContain('inferredAsyncEntries(): AsyncGenerator<number, void, unknown>')
     expect(declarations).not.toContain('*entries')
     expect(declarations).not.toContain('*syncEntries')
   }
