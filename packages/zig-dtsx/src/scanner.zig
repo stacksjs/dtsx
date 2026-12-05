@@ -582,6 +582,20 @@ pub const Scanner = struct {
                     };
                     return !is_op_word;
                 }
+                if (last_ch == '!') {
+                    // Postfix non-null assertion (`expr!`) ends an operand; prefix `!` continues.
+                    var p = end - 1;
+                    while (p > initializer_start and (ch.isWhitespace(self.source[p - 1]) or self.source[p - 1] == '!')) p -= 1;
+                    if (p == initializer_start) return false;
+                    const prev = self.source[p - 1];
+                    if (prev == ')' or prev == ']' or prev == '}' or prev == '\'' or prev == '"' or prev == '`' or (prev >= '0' and prev <= '9')) return true;
+                    if (ch.isIdentChar(prev)) {
+                        var ws = p - 1;
+                        while (ws > initializer_start and ch.isIdentChar(self.source[ws - 1])) ws -= 1;
+                        return !isPrefixOperatorWord(self.source[ws..p]);
+                    }
+                    return false;
+                }
                 return std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_ch) == null;
             }
             // Fallback: tokenize only the initializer slice rather than the entire source.
@@ -592,12 +606,11 @@ pub const Scanner = struct {
             const last = slice_items[slice_items.len - 1];
             const last_text = slice[last.start..last.end];
             const complete_operand = completed_operand_end != null and (initializer_start + last.end) == completed_operand_end.?;
-            if (!complete_operand and last.kind == .punctuation and last_text.len == 1 and
-                std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_text[0]) != null) return false;
-            if (last.kind == .word) {
-                const operators = [_][]const u8{ "as", "in", "of", "new", "typeof", "keyof", "extends", "instanceof", "satisfies", "await", "return", "yield", "void" };
-                for (operators) |operator| if (std.mem.eql(u8, last_text, operator)) return false;
+            if (!complete_operand and last.kind == .punctuation and last_text.len == 1) {
+                if (last_text[0] == '!') return isPostfixBangToken(slice, slice_items, slice_items.len - 1, 0);
+                if (std.mem.indexOfScalar(u8, "+-*/%=<>&|^~?:,.([{", last_text[0]) != null) return false;
             }
+            if (last.kind == .word and isPrefixOperatorWord(last_text)) return false;
             return true;
         }
 
@@ -612,13 +625,45 @@ pub const Scanner = struct {
         const last = items[low - 1];
         const last_text = self.source[last.start..last.end];
         const complete_operand = completed_operand_end != null and last.end == completed_operand_end.?;
-        if (!complete_operand and last.kind == .punctuation and last_text.len == 1 and
-            std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_text[0]) != null) return false;
-        if (last.kind == .word) {
-            const operators = [_][]const u8{ "as", "in", "of", "new", "typeof", "keyof", "extends", "instanceof", "satisfies", "await", "return", "yield", "void" };
-            for (operators) |operator| if (std.mem.eql(u8, last_text, operator)) return false;
+        if (!complete_operand and last.kind == .punctuation and last_text.len == 1) {
+            if (last_text[0] == '!') return isPostfixBangToken(self.source, items, low - 1, initializer_start);
+            if (std.mem.indexOfScalar(u8, "+-*/%=<>&|^~?:,.([{", last_text[0]) != null) return false;
         }
+        if (last.kind == .word and isPrefixOperatorWord(last_text)) return false;
         return true;
+    }
+
+    fn isPrefixOperatorWord(word: []const u8) bool {
+        if (word.len < 2 or word.len > 10) return false;
+        return switch (word[0]) {
+            'a' => std.mem.eql(u8, word, "as") or std.mem.eql(u8, word, "await"),
+            'i' => std.mem.eql(u8, word, "in") or std.mem.eql(u8, word, "instanceof"),
+            'o' => std.mem.eql(u8, word, "of"),
+            'n' => std.mem.eql(u8, word, "new"),
+            't' => std.mem.eql(u8, word, "typeof"),
+            'k' => std.mem.eql(u8, word, "keyof"),
+            'e' => std.mem.eql(u8, word, "extends"),
+            's' => std.mem.eql(u8, word, "satisfies"),
+            'r' => std.mem.eql(u8, word, "return"),
+            'y' => std.mem.eql(u8, word, "yield"),
+            'v' => std.mem.eql(u8, word, "void"),
+            else => false,
+        };
+    }
+
+    fn isPostfixBangToken(source: []const u8, items: []const module_syntax.SyntaxToken, idx: usize, min_start: usize) bool {
+        var cur = idx;
+        while (cur > 0) {
+            cur -= 1;
+            const tok = items[cur];
+            if (tok.start < min_start) return false;
+            const text = source[tok.start..tok.end];
+            if (tok.kind == .punctuation and std.mem.eql(u8, text, "!")) continue;
+            if (tok.kind == .word) return !isPrefixOperatorWord(text);
+            if (tok.kind == .quoted or tok.kind == .template) return true;
+            return text.len == 1 and (text[0] == ')' or text[0] == ']' or text[0] == '}');
+        }
+        return false;
     }
 
     /// Check for ASI boundary in class member context

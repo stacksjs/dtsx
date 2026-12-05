@@ -716,7 +716,27 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const next = tokens[low]
     if (!previous || previous.start < initializerStart || !/[\r\n]/.test(source.slice(pos, next?.start ?? len))) return false
     const last = source.slice(previous.start, previous.end)
-    if (previous.end !== completeOperandEnd && previous.kind === 'punctuation' && '+-*/%=<>&|^!~?:,.([{'.includes(last)) return false
+    if (previous.end !== completeOperandEnd && previous.kind === 'punctuation') {
+      if (last === '!') {
+        let cur = low - 1
+        let isPostfix = false
+        while (cur > 0) {
+          cur--
+          const tok = tokens[cur]
+          if (tok.start < initializerStart) break
+          const tokText = source.slice(tok.start, tok.end)
+          if (tok.kind === 'punctuation' && tokText === '!') continue
+          if (tok.kind === 'word') isPostfix = !['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'].includes(tokText)
+          else if (tok.kind === 'quoted' || tok.kind === 'literal') isPostfix = true
+          else isPostfix = tokText === ')' || tokText === ']' || tokText === '}'
+          break
+        }
+        if (!isPostfix) return false
+      }
+      else if ('+-*/%=<>&|^~?:,.([{'.includes(last)) {
+        return false
+      }
+    }
     if (previous.kind === 'word' && ['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'].includes(last)) return false
     if (!next) return true
     const value = source.slice(next.start, next.end)

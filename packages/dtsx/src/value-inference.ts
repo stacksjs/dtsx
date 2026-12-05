@@ -3,7 +3,7 @@ import { directConstValueAlias, returnTypeExpectsObject } from './declaration-re
 import { isIdentChar, isIdentStart } from './lexical'
 import { sourceSyntaxTokens, tokenizeDeclarationSyntax } from './module-references'
 import { extractAllImportedItems } from './processor/imports'
-import { inferCallType, inferInstantiationExpressionType, inferNarrowType, inferTaggedTemplateType } from './processor/type-inference'
+import { inferCallType, inferInstantiationExpressionType, inferNarrowType, inferNonNullAssertionType, inferTaggedTemplateType } from './processor/type-inference'
 
 interface Binding {
   declared?: string
@@ -49,7 +49,7 @@ function assignedType(declared: string, value: string): string | undefined {
 export function inferDeclarationCallTypes(declarations: Iterable<Declaration>): void {
   for (const declaration of declarations) {
     if (declaration.kind !== 'variable' || declaration.typeAnnotation || typeof declaration.value !== 'string') continue
-    const emittedCall = inferCallType(declaration.value) ?? inferInstantiationExpressionType(declaration.value) ?? inferTaggedTemplateType(declaration.value)
+    const emittedCall = inferCallType(declaration.value) ?? inferInstantiationExpressionType(declaration.value) ?? inferTaggedTemplateType(declaration.value) ?? inferNonNullAssertionType(declaration.value)
     if (emittedCall && inferNarrowType(declaration.value, false) === emittedCall) {
       declaration.inferredType = emittedCall
       declaration.text = `${declaration.isExported ? 'export ' : ''}declare ${declaration.modifiers?.[0] ?? 'const'} ${declaration.name}: ${emittedCall};`

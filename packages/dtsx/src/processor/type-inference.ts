@@ -462,6 +462,9 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     }
   }
 
+  const nonNullType = inferNonNullAssertionType(trimmed, isConst, _depth, keyConstants)
+  if (nonNullType !== null) return nonNullType
+
   // Other expressions (method calls, property access, etc.)
   return 'unknown'
 }
@@ -481,6 +484,24 @@ export function inferInstantiationExpressionType(value: string): string | null {
   const span = createInitializerTypeReader(trimmed)(lt, 0)
   if (!span || !span.completeOperand || span.parameters || span.end !== trimmed.length) return null
   return `typeof ${target}${trimmed.slice(lt, span.end)}`
+}
+
+export function inferNonNullAssertionType(value: string, isConst = false, depth = 0, keyConstants?: KeyConstants): string | null {
+  const trimmed = value.trim()
+  if (trimmed.length < 2 || !trimmed.endsWith('!')) return null
+  let innerEnd = trimmed.length
+  while (innerEnd > 0 && trimmed.charCodeAt(innerEnd - 1) === 33) innerEnd--
+  const inner = trimmed.slice(0, innerEnd).trim()
+  if (!inner) return null
+  const innerType = inferNarrowType(inner, isConst, false, depth + 1, keyConstants)
+  if (innerType !== 'unknown') return `NonNullable<${innerType}>`
+  if (isEntityName(inner)) {
+    const dot = inner.indexOf('.')
+    const root = dot === -1 ? inner : inner.slice(0, dot)
+    if (INSTANTIATION_KEYWORDS.has(root) || root === 'undefined' || root === 'this' || root === 'super') return null
+    return `NonNullable<typeof ${inner}>`
+  }
+  return null
 }
 
 export function inferTaggedTemplateType(value: string): string | null {
@@ -1195,6 +1216,16 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
       if (char === 43 && (left === 'string' || right === 'string')) return 'string'
       if (left === 'number' && right === 'number') return 'number'
       break
+    }
+  }
+
+  if (value.length >= 2 && value.endsWith('!')) {
+    let innerEnd = value.length
+    while (innerEnd > 0 && value.charCodeAt(innerEnd - 1) === 33) innerEnd--
+    const inner = value.slice(0, innerEnd).trim()
+    if (inner) {
+      const innerType = inferBodyExpressionType(inner, parameterTypes, classExpression, assertedType, position, inferenceDepth + 1)
+      if (innerType !== 'unknown') return `NonNullable<${innerType}>`
     }
   }
 

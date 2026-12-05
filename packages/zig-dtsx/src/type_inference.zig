@@ -1965,6 +1965,18 @@ fn inferBodyExpressionTypeScoped(alloc: std.mem.Allocator, expression: []const u
         }
     }
 
+    if (value.len >= 2 and value[value.len - 1] == '!') {
+        var inner_end = value.len;
+        while (inner_end > 0 and value[inner_end - 1] == '!') inner_end -= 1;
+        const inner = trim(value[0..inner_end]);
+        if (inner.len > 0) {
+            const inner_type = try inferBodyExpressionTypeScoped(alloc, inner, parameters, depth + 1, class_scope, return_scope);
+            if (!std.mem.eql(u8, inner_type, "unknown")) {
+                return std.fmt.allocPrint(alloc, "NonNullable<{s}>", .{inner_type});
+            }
+        }
+    }
+
     if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']') spread_array: {
         const elements = try parseArrayElements(alloc, value[1 .. value.len - 1]);
         var has_spread = false;
@@ -2796,6 +2808,8 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         }
     }
 
+    if (try inferNonNullAssertionType(alloc, trimmed, is_const, depth, key_constants)) |nn_type| return nn_type;
+
     return "unknown";
 }
 
@@ -3609,6 +3623,27 @@ pub fn inferInstantiationExpressionType(alloc: std.mem.Allocator, value: []const
     const span = (try reader.read(lt, 0, null)) orelse return null;
     if (!span.complete_operand or span.parameters or span.end != trimmed.len) return null;
     return try std.fmt.allocPrint(alloc, "typeof {s}{s}", .{ target, trimmed[lt..span.end] });
+}
+
+pub fn inferNonNullAssertionType(alloc: std.mem.Allocator, value: []const u8, is_const: bool, depth: usize, key_constants: ?*const KeyConstants) InferError!?[]const u8 {
+    const trimmed = trim(value);
+    if (trimmed.len < 2 or trimmed[trimmed.len - 1] != '!') return null;
+    var inner_end = trimmed.len;
+    while (inner_end > 0 and trimmed[inner_end - 1] == '!') inner_end -= 1;
+    const inner = trim(trimmed[0..inner_end]);
+    if (inner.len == 0) return null;
+    const inner_type = try inferNarrowTypeWithKeyConstants(alloc, inner, is_const, false, depth + 1, key_constants);
+    if (!std.mem.eql(u8, inner_type, "unknown")) {
+        return try std.fmt.allocPrint(alloc, "NonNullable<{s}>", .{inner_type});
+    }
+    if (isEntityName(inner)) {
+        const root = inner[0 .. std.mem.indexOfScalar(u8, inner, '.') orelse inner.len];
+        for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null", "undefined", "this", "super" }) |kw| {
+            if (std.mem.eql(u8, root, kw)) return null;
+        }
+        return try std.fmt.allocPrint(alloc, "NonNullable<typeof {s}>", .{inner});
+    }
+    return null;
 }
 
 pub fn inferTaggedTemplateType(alloc: std.mem.Allocator, value: []const u8) InferError!?[]const u8 {
