@@ -1097,6 +1097,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return text.slice(qi + 1, qend)
   }
 
+  function isTripleSlashDirective(line: string): boolean {
+    if (!line.startsWith('///')) return false
+    const rest = line.slice(3).trimStart()
+    return rest.startsWith('<reference ') || rest.startsWith('<reference\t') || rest.startsWith('<amd-')
+  }
+
   /** Extract leading JSDoc/block/single-line comments before position */
   function extractLeadingComments(declStart: number): string[] | undefined {
     if (!keepComments)
@@ -1138,7 +1144,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
       if (lineText.startsWith('//')) {
         // Don't include // comments above block comments (they're section headers, not doc comments)
-        if (hasBlockComment)
+        // or triple-slash directives (emitted once at top of file by extractTripleSlashDirectives).
+        if (hasBlockComment || isTripleSlashDirective(lineText))
           break
 
         // Collect consecutive single-line comments (push + reverse)
@@ -1151,6 +1158,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           while (ls > 0 && source.charCodeAt(ls - 1) !== CH_LF) ls--
           const lt = sliceTrimmed(ls, p + 1)
           if (lt.startsWith('//')) {
+            if (isTripleSlashDirective(lt))
+              break
             singleLines.push(lt)
             p = ls - 1
             while (p >= 0 && (source.charCodeAt(p) === CH_LF || source.charCodeAt(p) === CH_CR)) p--

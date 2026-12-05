@@ -18,6 +18,12 @@ const Allocator = std.mem.Allocator;
 // Comment extraction
 // ========================================================================
 
+fn isTripleSlashDirective(line: []const u8) bool {
+    if (line.len < 4 or line[0] != '/' or line[1] != '/' or line[2] != '/') return false;
+    const rest = std.mem.trimStart(u8, line[3..], " \t");
+    return ch.startsWith(rest, "<reference ") or ch.startsWith(rest, "<reference\t") or ch.startsWith(rest, "<amd-");
+}
+
 /// Extract leading JSDoc/block/single-line comments before position
 pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u8 {
     if (!s.keep_comments or decl_start == 0) return null;
@@ -78,7 +84,7 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
         const line_text = ch.sliceTrimmed(s.source, line_start, pu + 1);
 
         if (line_text.len >= 2 and line_text[0] == '/' and line_text[1] == '/') {
-            if (has_block_comment) break;
+            if (has_block_comment or isTripleSlashDirective(line_text)) break;
 
             var single_inline: [8][]const u8 = undefined;
             var single_len: usize = 1;
@@ -92,6 +98,7 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
                 while (ls > 0 and s.source[ls - 1] != ch.CH_LF) ls -= 1;
                 const lt = ch.sliceTrimmed(s.source, ls, @as(usize, @intCast(p)) + 1);
                 if (lt.len >= 2 and lt[0] == '/' and lt[1] == '/') {
+                    if (isTripleSlashDirective(lt)) break;
                     if (single_overflow) |*so| {
                         so.append(lt) catch {};
                     } else if (single_len < single_inline.len) {
