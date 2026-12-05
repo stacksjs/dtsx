@@ -221,11 +221,20 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
       await rename(target.path, target.backup)
       backups.push(target)
     }
+    const commitVerifiedParents = new Set<string>()
+    const ensuredDirs = new Set<string>([outdir])
     for (const target of targets.values()) {
       if (!target.staged || !target.stagedIdentity) continue
-      await containedParent(target.path, canonicalOutdir)
-      await ensureDirectory(dirname(target.path), created)
-      await containedParent(target.path, canonicalOutdir)
+      const parentDir = dirname(target.path)
+      if (!commitVerifiedParents.has(parentDir)) {
+        await containedParent(target.path, canonicalOutdir)
+        if (!ensuredDirs.has(parentDir)) {
+          await ensureDirectory(parentDir, created)
+          ensuredDirs.add(parentDir)
+          await containedParent(target.path, canonicalOutdir)
+        }
+        commitVerifiedParents.add(parentDir)
+      }
       if (await inspect(target.path)) throw new Error(`Declaration output appeared during commit: ${target.path}`)
       await rename(target.staged, target.path)
       installed.push({ path: target.path, identity: target.stagedIdentity })
