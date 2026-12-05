@@ -24,6 +24,34 @@ fn isTripleSlashDirective(line: []const u8) bool {
     return ch.startsWith(rest, "<reference ") or ch.startsWith(rest, "<reference\t") or ch.startsWith(rest, "<amd-");
 }
 
+/// Reverse SIMD scan for `/*` in `source[0..end]`. Replaces scalar `std.mem.lastIndexOf`.
+fn lastIndexOfBlockCommentOpen(source: []const u8, end: usize) ?usize {
+    if (end < 2) return null;
+    const slash_vec: @Vector(16, u8) = @splat('/');
+    var pos: usize = end - 1; // rightmost index where `/` can sit with `*` at pos + 1 <= end
+    // Check tail before aligned 16-byte reverse loop
+    while (pos >= 16) {
+        const block_start = pos - 16;
+        const chunk: @Vector(16, u8) = source[block_start..][0..16].*;
+        const match_mask = chunk == slash_vec;
+        if (@reduce(.Or, match_mask)) {
+            var bits: u16 = @bitCast(match_mask);
+            while (bits != 0) {
+                const highest_bit: usize = 15 - @clz(bits);
+                const idx = block_start + highest_bit;
+                if (source[idx + 1] == '*') return idx;
+                bits &= ~(@as(u16, 1) << @intCast(highest_bit));
+            }
+        }
+        pos = block_start;
+    }
+    while (pos > 0) {
+        pos -= 1;
+        if (source[pos] == '/' and source[pos + 1] == '*') return pos;
+    }
+    return null;
+}
+
 /// Extract leading JSDoc/block/single-line comments before position
 pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u8 {
     if (!s.keep_comments or decl_start == 0) return null;
@@ -53,10 +81,9 @@ pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u
         const pu: usize = @intCast(p);
         // Check for block comment ending with */
         if (p >= 1 and s.source[pu] == ch.CH_SLASH and s.source[pu - 1] == ch.CH_STAR) {
-            // Find matching `/*` opener — std.mem.lastIndexOf walks bytes via
-            // the optimized scanner path.
+            // Find matching `/*` opener via reverse SIMD scan.
             const search_end = pu - 1;
-            const found = std.mem.lastIndexOf(u8, s.source[0..search_end], "/*");
+            const found = lastIndexOfBlockCommentOpen(s.source, search_end);
             if (found) |su| {
                 const slice = s.source[su .. pu + 1];
                 if (overflow) |*ov| {
@@ -1156,6 +1183,35 @@ const param_passthrough_table: [256]bool = blk: {
     break :blk table;
 };
 
+/// Classify a built DTS parameter as `.optional`, `.required`, or `.other` (`...rest` / `this`)
+/// without tokenizing, so `normalizeDefaultParameterOrder` only runs when an optional param
+/// precedes a required one (<1% of signatures).
+fn builtParamKind(param: []const u8) enum { optional, required, other } {
+    if (param.len == 0) return .other;
+    if (param.len >= 3 and param[0] == '.' and param[1] == '.' and param[2] == '.') return .other;
+    var i: usize = 0;
+    if (param[0] == '{' or param[0] == '[') {
+        const open = param[0];
+        const close: u8 = if (open == '{') '}' else ']';
+        var depth: usize = 1;
+        i = 1;
+        while (i < param.len and depth > 0) : (i += 1) {
+            const c = param[i];
+            if (c == '\'' or c == '"' or c == '`') {
+                i = quotedValueEnd(param, i, c) - 1;
+                continue;
+            }
+            if (c == open) depth += 1 else if (c == close) depth -= 1;
+        }
+    } else {
+        while (i < param.len and module_specifiers.ident_char_table[param[i]]) i += 1;
+        if (i == 4 and std.mem.eql(u8, param[0..4], "this")) return .other;
+    }
+    while (i < param.len and param[i] <= 32) i += 1;
+    if (i < param.len and param[i] == '?') return .optional;
+    return .required;
+}
+
 pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     if (raw_params.len < 2) return "()";
     const inner = std.mem.trim(u8, raw_params[1 .. raw_params.len - 1], " \t\r\n");
@@ -1374,9 +1430,21 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     // object annotation. Materialize once and size from the emitted text.
     var total_len: usize = 2;
     var parameter_count: usize = 0;
+    var saw_optional = false;
+    var needs_order_norm = false;
     for (params_slice) |*param| {
         if (param.len == 0) continue;
         param.* = buildSingleDtsParam(s, param.*);
+        if (param.len == 0) continue;
+        if (!needs_order_norm) {
+            switch (builtParamKind(param.*)) {
+                .optional => saw_optional = true,
+                .required => if (saw_optional) {
+                    needs_order_norm = true;
+                },
+                .other => {},
+            }
+        }
         if (parameter_count > 0) total_len += 2;
         total_len += param.len;
         parameter_count += 1;
@@ -1401,6 +1469,7 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     }
     buf[pos] = ')';
     pos += 1;
+    if (!needs_order_norm) return buf[0..pos];
     const result = parameter_order.normalizeDefaultParameterOrder(s.allocator, buf[0..pos]) catch |err| {
         s.pending_error = err;
         return buf[0..pos];

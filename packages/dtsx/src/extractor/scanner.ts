@@ -1924,7 +1924,43 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       dtsParams.push(buildSingleDtsParam(cleanedParam))
     }
 
-    return normalizeDefaultParameterOrder(`(${dtsParams.join(', ')})`)
+    let sawOptional = false
+    let needsOrderNorm = false
+    for (let pi = 0; pi < dtsParams.length; pi++) {
+      const p = dtsParams[pi]
+      if (!p || p.startsWith('...')) continue
+      let ci = 0
+      const c0 = p.charCodeAt(0)
+      if (c0 === CH_LBRACE || c0 === CH_LBRACKET) {
+        const close = c0 === CH_LBRACE ? CH_RBRACE : CH_RBRACKET
+        let d = 1
+        ci = 1
+        while (ci < p.length && d > 0) {
+          const pc = p.charCodeAt(ci)
+          if (pc === CH_SQUOTE || pc === CH_DQUOTE || pc === CH_BACKTICK) {
+            ci = findQuotedValueEnd(p, ci, pc)
+            continue
+          }
+          if (pc === c0) d++
+          else if (pc === close) d--
+          ci++
+        }
+      }
+      else {
+        while (ci < p.length && isIdentChar(p.charCodeAt(ci))) ci++
+        if (ci === 4 && p.startsWith('this')) continue
+      }
+      while (ci < p.length && p.charCodeAt(ci) <= 32) ci++
+      if (ci < p.length && p.charCodeAt(ci) === CH_QUESTION) {
+        sawOptional = true
+      }
+      else if (sawOptional) {
+        needsOrderNorm = true
+        break
+      }
+    }
+    const joined = `(${dtsParams.join(', ')})`
+    return needsOrderNorm ? normalizeDefaultParameterOrder(joined) : joined
   }
 
   /** Clean a destructured parameter name: strip defaults and preserve rest bindings */

@@ -1628,15 +1628,25 @@ const CandidateWords = struct {
             }
             return mentions_value;
         }
+        const fb = &self.filter.first_byte_table;
+        const ident_tbl = &module_syntax.ident_char_table;
         var i: usize = 0;
         while (i < text.len) {
-            if (!self.filter.hasFirstByte(text[i]) or (i > 0 and module_syntax.ident_char_table[text[i - 1]])) {
+            const c = text[i];
+            if (!ident_tbl[c]) {
                 i += 1;
+                continue;
+            }
+            if (!fb[c]) {
+                // Skip the entire non-matching identifier in one tight loop
+                // instead of re-testing every interior byte.
+                i += 1;
+                while (i < text.len and ident_tbl[text[i]]) i += 1;
                 continue;
             }
             const start = i;
             i += 1;
-            while (i < text.len and module_syntax.ident_char_table[text[i]]) i += 1;
+            while (i < text.len and ident_tbl[text[i]]) i += 1;
             const word = text[start..i];
             if (!self.filter.mayContainLengthAndLast(word)) continue;
             const candidate = self.names.getPtr(word) orelse continue;
@@ -1657,6 +1667,7 @@ const CandidateFilter = struct {
     lengths: u64 = 0,
     first_bytes: [4]u64 = .{ 0, 0, 0, 0 },
     last_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    first_byte_table: [256]bool = @splat(false),
     first_chars: [4]u8 = .{ 0, 0, 0, 0 },
     first_char_count: u8 = 0,
     min_len: usize = std.math.maxInt(usize),
@@ -1688,6 +1699,7 @@ const CandidateFilter = struct {
             if (self.first_char_count < 5) self.first_char_count += 1;
         }
         self.first_bytes[first >> 6] |= @as(u64, 1) << @intCast(first & 63);
+        self.first_byte_table[first] = true;
         const last = name[name.len - 1];
         self.last_bytes[last >> 6] |= @as(u64, 1) << @intCast(last & 63);
     }
