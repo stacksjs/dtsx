@@ -44,7 +44,7 @@ fn describe(source: []const u8, tokens: []const Token) Segment {
 /// Borrow unchanged input; changed output belongs to allocator. A default
 /// before a required argument admits undefined while preserving its position.
 pub fn normalizeDefaultParameterOrder(allocator: Allocator, parameters: []const u8) syntax.SyntaxError![]const u8 {
-    if (std.mem.indexOfScalar(u8, parameters, '?') == null) return parameters;
+    if (std.mem.indexOfScalar(u8, parameters, '?') == null or std.mem.indexOfScalar(u8, parameters, ',') == null) return parameters;
     const stripped = std.mem.trim(u8, parameters, " \t\r\n");
     const wrapped = stripped.len >= 2 and stripped[0] == '(' and stripped[stripped.len - 1] == ')';
     const base = @intFromPtr(stripped.ptr) - @intFromPtr(parameters.ptr) + @as(usize, if (wrapped) 1 else 0);

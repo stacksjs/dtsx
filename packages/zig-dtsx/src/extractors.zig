@@ -475,13 +475,14 @@ pub fn extractReturnType(s: *Scanner) []const u8 {
         var depth: isize = 0;
         var last_type_token_end = start;
         while (s.pos < s.len) {
-            const token_start = s.pos;
-            if (s.skipNonCode()) {
-                // Literal types are significant; comments between tokens are trivia.
-                if (s.source[token_start] != ch.CH_SLASH) last_type_token_end = s.pos;
-                continue;
-            }
             const c = s.source[s.pos];
+            if (c == ch.CH_SQUOTE or c == ch.CH_DQUOTE or c == ch.CH_BACKTICK or c == ch.CH_SLASH) {
+                if (s.skipNonCode()) {
+                    // Literal types are significant; comments between tokens are trivia.
+                    if (c != ch.CH_SLASH) last_type_token_end = s.pos;
+                    continue;
+                }
+            }
             if (c == ch.CH_LPAREN or c == ch.CH_LBRACKET or c == ch.CH_LANGLE) {
                 depth += 1;
             } else if (c == ch.CH_RPAREN or c == ch.CH_RBRACKET or (c == ch.CH_RANGLE and !s.isArrowGT())) {
@@ -501,8 +502,9 @@ pub fn extractReturnType(s: *Scanner) []const u8 {
                 depth -= 1;
             } else if (depth == 0 and c == ch.CH_SEMI) {
                 break;
+            } else if (depth == 0 and (c == ch.CH_LF or c == ch.CH_CR)) {
+                if (s.checkASIMember() and !expectsReturnTypeOperand(ch.sliceTrimmed(s.source, start, last_type_token_end))) break;
             }
-            if (depth == 0 and s.checkASIMember() and !expectsReturnTypeOperand(ch.sliceTrimmed(s.source, start, last_type_token_end))) break;
             if (!ch.isWhitespace(c)) last_type_token_end = s.pos + 1;
             s.pos += 1;
         }
@@ -513,10 +515,15 @@ pub fn extractReturnType(s: *Scanner) []const u8 {
 
 /// A brace or newline after these tokens still belongs to the return type.
 fn expectsReturnTypeOperand(prefix: []const u8) bool {
-    return prefix.len == 0 or ch.endsWith(prefix, "=>") or ch.endsWith(prefix, "|") or
-        ch.endsWith(prefix, "&") or ch.endsWith(prefix, "?") or ch.endsWith(prefix, ":") or
-        endsWithWord(prefix, "is") or endsWithWord(prefix, "extends") or
-        endsWithWord(prefix, "keyof") or endsWithWord(prefix, "readonly");
+    if (prefix.len == 0) return true;
+    return switch (prefix[prefix.len - 1]) {
+        '|', '&', '?', ':' => true,
+        '>' => prefix.len >= 2 and prefix[prefix.len - 2] == '=',
+        's' => endsWithWord(prefix, "is") or endsWithWord(prefix, "extends"),
+        'f' => endsWithWord(prefix, "keyof"),
+        'y' => endsWithWord(prefix, "readonly"),
+        else => false,
+    };
 }
 
 fn endsWithWord(text: []const u8, word: []const u8) bool {
@@ -863,16 +870,29 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     if (inner.len == 0) return "()";
 
     // Fast path: single-pass analysis — allow { and [ in type positions (after colon).
-    // Only reject destructuring ({ or [ before colon), defaults (=), and decorators (@).
+    // Only reject destructuring ({ or [ before colon), defaults (=), decorators (@),
+    // comments (/* or //), and leading parameter modifiers (only checked before colon,
+    // so `readonly T[]` in a type annotation stays on the zero-alloc passthrough!).
     if (ch.indexOfChar(raw_params, '\n', 0) == null and inner.len > 0) {
         var depth: isize = 0;
         var seen_colon = false;
+        var at_param_start = true;
         var colons: usize = 0;
         var commas: usize = 0;
         var can_passthrough = true;
         var fp_i: usize = 0;
         while (fp_i < inner.len) : (fp_i += 1) {
             const c = inner[fp_i];
+            if (c == '\'' or c == '"' or c == '`') {
+                fp_i = quotedValueEnd(inner, fp_i, c);
+                if (fp_i == 0) break;
+                fp_i -= 1;
+                continue;
+            }
+            if (c == '/' and fp_i + 1 < inner.len and (inner[fp_i + 1] == '*' or inner[fp_i + 1] == '/')) {
+                can_passthrough = false;
+                break;
+            }
             if (c == ch.CH_LPAREN or c == ch.CH_LANGLE) {
                 depth += 1;
             } else if (c == ch.CH_RPAREN or (c == ch.CH_RANGLE and !(fp_i > 0 and inner[fp_i - 1] == ch.CH_EQUAL))) {
@@ -892,47 +912,43 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
                 if (c == ch.CH_COLON) {
                     colons += 1;
                     seen_colon = true;
+                    at_param_start = false;
                 } else if (c == ch.CH_COMMA) {
                     commas += 1;
                     seen_colon = false;
+                    at_param_start = true;
                 } else if (c == ch.CH_EQUAL and (fp_i + 1 >= inner.len or (inner[fp_i + 1] != ch.CH_RANGLE and inner[fp_i + 1] != ch.CH_EQUAL))) {
                     can_passthrough = false;
                     break;
                 } else if (c == ch.CH_AT) {
                     can_passthrough = false;
                     break;
-                }
-            }
-        }
-        if (can_passthrough and colons >= commas + 1) {
-            // Check for parameter modifiers in one pass: a modifier is a whole
-            // word, and all five start with `p`, `r` or `o`, so only those
-            // word starts are compared against the list.
-            var has_modifier = false;
-            var after_ident = false;
-            scan: for (inner, 0..) |c, word_start| {
-                if (!after_ident and (c == 'p' or c == 'r' or c == 'o')) {
-                    for (types.PARAM_MODIFIERS) |mod| {
-                        const word_end = word_start + mod.len;
-                        if (ch.startsWith(inner[word_start..], mod) and (word_end >= inner.len or !ch.isIdentChar(inner[word_end]))) {
-                            has_modifier = true;
-                            break :scan;
+                } else if (at_param_start and c != ' ' and c != '\t' and c != '\r') {
+                    if (c == 'p' or c == 'r' or c == 'o') {
+                        for (types.PARAM_MODIFIERS) |mod| {
+                            const word_end = fp_i + mod.len;
+                            if (ch.startsWith(inner[fp_i..], mod) and word_end < inner.len and !ch.isIdentChar(inner[word_end])) {
+                                const rest = std.mem.trimStart(u8, inner[word_end..], " \t\r");
+                                if (rest.len > 0 and rest[0] != ':' and rest[0] != '?' and rest[0] != '=' and rest[0] != ',') {
+                                    can_passthrough = false;
+                                    break;
+                                }
+                            }
                         }
+                        if (!can_passthrough) break;
                     }
+                    at_param_start = false;
                 }
-                after_ident = ch.isIdentChar(c);
             }
-            if (!has_modifier) return raw_params;
         }
+        if (can_passthrough and colons >= commas + 1) return raw_params;
     }
 
-    // Split parameters by comma at depth 0
-    var params = std.array_list.Managed([]const u8).init(s.allocator);
-    defer params.deinit();
-    params.ensureTotalCapacity(8) catch |err| {
-        s.pending_error = err;
-        return "()";
-    };
+    // Split parameters by comma at depth 0 (stack-buffered for <=16 params)
+    var stack_params: [16][]const u8 = undefined;
+    var stack_len: usize = 0;
+    var heap_params: ?std.array_list.Managed([]const u8) = null;
+    defer if (heap_params) |*hp| hp.deinit();
     var param_start: usize = 0;
     var depth: isize = 0;
     var in_str = false;
@@ -993,23 +1009,56 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
             // The `>` of an arrow (`=>`) closes nothing.
             depth -= 1;
         } else if (c == ch.CH_COMMA and depth == 0) {
-            params.append(stripParamComments(s, std.mem.trim(u8, inner[param_start..i], " \t\r\n"))) catch |err| {
-                s.pending_error = err;
-                return "()";
-            };
+            const item = stripParamComments(s, std.mem.trim(u8, inner[param_start..i], " \t\r\n"));
+            if (heap_params) |*hp| {
+                hp.append(item) catch |err| {
+                    s.pending_error = err;
+                    return "()";
+                };
+            } else if (stack_len < stack_params.len) {
+                stack_params[stack_len] = item;
+                stack_len += 1;
+            } else {
+                var hp = std.array_list.Managed([]const u8).init(s.allocator);
+                hp.ensureTotalCapacity(32) catch |err| {
+                    s.pending_error = err;
+                    return "()";
+                };
+                hp.appendSliceAssumeCapacity(&stack_params);
+                hp.appendAssumeCapacity(item);
+                heap_params = hp;
+            }
             param_start = i + 1;
         }
     }
-    params.append(stripParamComments(s, std.mem.trim(u8, inner[param_start..], " \t\r\n"))) catch |err| {
-        s.pending_error = err;
-        return "()";
+    const last_item = stripParamComments(s, std.mem.trim(u8, inner[param_start..], " \t\r\n"));
+    const params_slice: [][]const u8 = if (heap_params) |*hp| blk: {
+        hp.append(last_item) catch |err| {
+            s.pending_error = err;
+            return "()";
+        };
+        break :blk hp.items;
+    } else if (stack_len < stack_params.len) blk: {
+        stack_params[stack_len] = last_item;
+        stack_len += 1;
+        break :blk stack_params[0..stack_len];
+    } else blk: {
+        var hp = std.array_list.Managed([]const u8).init(s.allocator);
+        hp.ensureTotalCapacity(32) catch |err| {
+            s.pending_error = err;
+            return "()";
+        };
+        hp.appendSliceAssumeCapacity(&stack_params);
+        hp.appendAssumeCapacity(last_item);
+        heap_params = hp;
+        break :blk heap_params.?.items;
     };
 
     // Inferred defaults can expand a short call into an arbitrarily large
     // object annotation. Materialize once and size from the emitted text.
     var total_len: usize = 2;
     var parameter_count: usize = 0;
-    for (params.items) |*param| {
+    for (params_slice) |*param| {
         if (param.len == 0) continue;
         param.* = buildSingleDtsParam(s, param.*);
         if (parameter_count > 0) total_len += 2;
@@ -1024,7 +1073,7 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     buf[pos] = '(';
     pos += 1;
     var first = true;
-    for (params.items) |param| {
+    for (params_slice) |param| {
         if (param.len == 0) continue;
         if (!first) {
             @memcpy(buf[pos..][0..2], ", ");
