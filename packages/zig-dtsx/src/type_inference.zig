@@ -2671,13 +2671,15 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         return "new (...args: any[]) => unknown";
     }
 
-    // Array literals
-    if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+    // Array literals — verify the closing `]` matches the opening `[` so
+    // `[] as string[]` and `[1, 2][0]` fall through to assertion/access logic.
+    if (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']' and findMatchingBracket(trimmed, 0, '[', ']') == trimmed.len - 1) {
         return inferArrayTypeWithKeyConstants(alloc, trimmed, is_const, depth + 1, key_constants);
     }
 
-    // Object literals
-    if (trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+    // Object literals — verify the closing `}` matches the opening `{` so
+    // `{ a: 1 } as { a: number }` and `{ a: 1 } satisfies { a: number }` fall through.
+    if (trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}' and findMatchingBracket(trimmed, 0, '{', '}') == trimmed.len - 1) {
         return inferObjectTypeWithKeyConstants(alloc, trimmed, is_const, depth + 1, key_constants);
     }
 
@@ -2752,6 +2754,13 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
             };
             return unionOf(alloc, left, right);
         }
+    }
+
+    if (ch.contains(trimmed, "satisfies")) {
+        if (extractSatisfiesType(trimmed)) |sat| return sat;
+    }
+    if (ch.contains(trimmed, "as")) {
+        if (try return_scopes.assertion(alloc, trimmed)) |asserted| return asserted;
     }
 
     if (try hasTopLevelComparison(alloc, trimmed)) return "boolean";

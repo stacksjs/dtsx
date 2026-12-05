@@ -86,6 +86,7 @@ const cases: Array<[string, string, boolean, string]> = [
   ["class fields infer Set<T> and Map<K, V> from array literals unless shadowed", "export class Store {\n  ids = new Set([1, 2, 3])\n  scores = new Map([['a', 10]])\n  empty = new Set()\n}", false, "export declare class Store {\n  ids: Set<number>;\n  scores: Map<string, number>;\n  empty: InstanceType<typeof Set>;\n}"],
   ["shadowed Set class is preserved on class fields", "class Set { constructor(items: number[]) {} }\nexport class Custom {\n  ids = new Set([1, 2, 3])\n}", false, "declare class Set {\n  constructor(items: number[]);\n}\nexport declare class Custom {\n  ids: Set;\n}\nexport {};"],
   ["generic JSX components infer JSX.Element instead of boolean", "export const list = <List<string> items={[]} />\nexport const wrapped = <Select<Option>><span>ok</span></Select>", false, "export declare const list: JSX.Element;\nexport declare const wrapped: JSX.Element;"],
+  ["nested as and satisfies assertions inside object and array literals", "export interface Opts { a: number }\nexport const cfg = {\n  items: [] as string[],\n  inlineObj: { a: 1 } as { a: number },\n  opts: { a: 1 } satisfies Opts,\n  pair: [raw as number, 'x'],\n  cmp: (x as number) > 0,\n}", false, "export declare const cfg: {\n  items: string[];\n  inlineObj: { a: number };\n  opts: Opts;\n  pair: (number | string)[];\n  cmp: boolean\n};\nexport declare interface Opts { a: number }"],
 ]
 
 describeIf('native and TypeScript engine parity', () => {

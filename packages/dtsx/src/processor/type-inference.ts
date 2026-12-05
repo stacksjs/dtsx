@@ -276,13 +276,15 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   if (trimmed === 'undefined')
     return 'undefined'
 
-  // Array literals
-  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+  // Array literals — verify the closing `]` matches the opening `[` so
+  // `[] as string[]` and `[1, 2][0]` fall through to assertion/access logic.
+  if (trimmed.startsWith('[') && trimmed.endsWith(']') && findMatchingBracket(trimmed, 0, '[', ']') === trimmed.length - 1) {
     return inferArrayType(trimmed, isConst, _depth + 1, keyConstants)
   }
 
-  // Object literals
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  // Object literals — verify the closing `}` matches the opening `{` so
+  // `{ a: 1 } as { a: number }` and `{ a: 1 } satisfies { a: number }` fall through.
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && findMatchingBracket(trimmed, 0, '{', '}') === trimmed.length - 1) {
     return inferObjectType(trimmed, isConst, _depth + 1, keyConstants)
   }
 
@@ -412,6 +414,15 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
       }
       return unionOfTypes(left, right)
     }
+  }
+
+  if (trimmed.includes('satisfies')) {
+    const sat = extractSatisfiesType(trimmed)
+    if (sat) return sat
+  }
+  if (trimmed.includes('as')) {
+    const asserted = wholeReturnAssertion(trimmed)
+    if (asserted) return asserted
   }
 
   if (hasTopLevelComparison(trimmed)) return 'boolean'
@@ -1258,11 +1269,19 @@ function wholeReturnAssertion(value: string): string | undefined {
   if (type === 'const') return undefined
   depth = 0
   for (const token of tokens.slice(assertion + 1)) {
-    if (token.kind !== 'punctuation') continue
     const text = value.slice(token.start, token.end)
+    if (token.kind === 'word') {
+      if (!depth && (text === 'instanceof' || text === 'in')) return undefined
+      continue
+    }
+    if (token.kind !== 'punctuation') continue
     if (!depth && ['??', '||', '&&'].some(operator => value.startsWith(operator, token.start))) return undefined
     if (['(', '[', '{', '<'].includes(text)) depth++
-    else if ([')', ']', '}', '>'].includes(text)) depth--
+    else if ([')', ']', '}', '>'].includes(text)) {
+      if (!depth && text === '>' && value[token.start - 1] !== '=') return undefined
+      depth--
+      if (depth < 0) return undefined
+    }
     else if (!depth && ['+', '-', '*', '/', '%', '=', '!', ';'].includes(text)) return undefined
   }
   return type
@@ -1966,6 +1985,9 @@ export function inferArrayType(value: string, isConst: boolean, _depth: number =
         if (isPrimitiveLiteral(te) || te === 'null' || te === 'undefined') {
           cleanElems.push(te)
         }
+        else if (te.startsWith('...') && te.length > 3) {
+          cleanElems.push(te)
+        }
         else if (te.startsWith('[') && isSimpleArrayDefault(te)) {
           cleanElems.push(collapseWhitespace(te))
         }
@@ -2179,16 +2201,19 @@ function isSimpleArrayDefault(val: string): boolean {
     if (c === 61 /* = */ && i + 1 < len && val.charCodeAt(i + 1) === 62 /* > */) return false
     // A comment would be collapsed into the default text; rebuild from elements.
     if (c === 47 /* / */ && (val.charCodeAt(i + 1) === 47 || val.charCodeAt(i + 1) === 42)) return false
-    // Check for keywords at word boundary
-    if (c >= 97 && c <= 122) { // a-z
+    // Check for identifier tokens — only literal keywords (and object property keys before ':') belong in a simple array default.
+    if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 95 || c === 36) {
       const start = i
       while (i < len && ((val.charCodeAt(i) >= 97 && val.charCodeAt(i) <= 122) || (val.charCodeAt(i) >= 65 && val.charCodeAt(i) <= 90) || (val.charCodeAt(i) >= 48 && val.charCodeAt(i) <= 57) || val.charCodeAt(i) === 95 || val.charCodeAt(i) === 36)) i++
       const word = val.slice(start, i)
-      if (word === 'new' || word === 'async' || word === 'await' || word === 'function' || word === 'yield' || word === 'console' || word === 'process') return false
-      // Check if identifier is followed by '(' (function call)
       let j = i
       while (j < len && val.charCodeAt(j) <= 32) j++
+      if (j < len && val.charCodeAt(j) === 58 /* : */) {
+        i--
+        continue
+      }
       if (j < len && val.charCodeAt(j) === 40 /* ( */) return false
+      if (word !== 'true' && word !== 'false' && word !== 'null' && word !== 'undefined' && word !== 'const' && word !== 'as') return false
       i-- // for-loop will increment
     }
   }
