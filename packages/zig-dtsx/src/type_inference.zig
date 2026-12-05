@@ -117,12 +117,15 @@ fn isEntityName(value: []const u8) bool {
     return value.len > 0 and !expects_start;
 }
 
-fn isDeclarationType(value: []const u8) bool {
+fn isSimpleConstLiteral(value: []const u8) bool {
     if (value.len == 0) return false;
-    if (std.mem.eql(u8, value, "string") or std.mem.eql(u8, value, "number") or std.mem.eql(u8, value, "boolean") or
-        std.mem.eql(u8, value, "bigint") or std.mem.eql(u8, value, "symbol") or std.mem.eql(u8, value, "unknown") or
-        std.mem.eql(u8, value, "never") or std.mem.eql(u8, value, "void")) return true;
-    return (value[0] == '{' and !ch.contains(value, "return")) or value[0] == '[' or ch.contains(value, " | ") or ch.contains(value, " & ");
+    if (std.mem.eql(u8, value, "true") or std.mem.eql(u8, value, "false") or
+        std.mem.eql(u8, value, "null") or std.mem.eql(u8, value, "undefined")) return true;
+    const c = value[0];
+    if ((c == '\'' or c == '"' or c == '`') and value.len >= 2 and value[value.len - 1] == c and skipQuotedValue(value, 0, c) == value.len) return true;
+    if (isNumericLiteral(value)) return true;
+    if (isBigIntLiteral(value)) return true;
+    return false;
 }
 
 fn isRegexLiteral(value: []const u8) bool {
@@ -277,12 +280,7 @@ fn inferBodyCallType(alloc: std.mem.Allocator, value: []const u8, parameters: []
 
     const dot = std.mem.indexOfScalar(u8, callee, '.');
     const root = if (dot) |index| callee[0..index] else callee;
-    const root_type = findParameterType(parameters, root) orelse {
-        // Known Promise and primitive conversion builtins already have value-aware
-        // inference paths. A parameter with the same name keeps its declared type.
-        if (std.mem.eql(u8, root, "Promise") or std.mem.eql(u8, root, "BigInt") or std.mem.eql(u8, root, "Symbol")) return null;
-        return "unknown";
-    };
+    const root_type = findParameterType(parameters, root) orelse return null;
     if (dot == null) return try std.fmt.allocPrint(alloc, "ReturnType<{s}>", .{root_type});
     // A call on a primitive parameter: `value.toFixed(2)` is a string.
     if (primitiveMethodReturnType(trim(root_type), callee[dot.? + 1 ..])) |result| return result;
@@ -2385,30 +2383,79 @@ fn inferBodyExpressionTypeScoped(alloc: std.mem.Allocator, expression: []const u
         }
     }
 
-    if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']') spread_array: {
-        const elements = try parseArrayElements(alloc, value[1 .. value.len - 1]);
+    if (value.len > 8 and ch.endsWith(value, "as const") and !ch.isIdentChar(value[value.len - 9])) const_assert: {
+        const lhs = trim(value[0 .. value.len - 8]);
+        if (lhs.len >= 2 and lhs[0] == '[' and lhs[lhs.len - 1] == ']' and findMatchingBracket(lhs, 0, '[', ']') == lhs.len - 1) {
+            const inner = trim(lhs[1 .. lhs.len - 1]);
+            if (inner.len == 0) return "readonly []";
+            const elements = try parseArrayElements(alloc, inner);
+            var out = std.array_list.Managed(u8).init(alloc);
+            try out.appendSlice("readonly [");
+            for (elements, 0..) |element, idx| {
+                if (idx > 0) try out.appendSlice(", ");
+                const item = trim(element);
+                if (ch.startsWith(item, "...")) {
+                    const spread_t = try inferBodyExpressionTypeScoped(alloc, trim(item[3..]), parameters, depth + 1, class_scope, return_scope);
+                    if (ch.startsWith(spread_t, "readonly [") or ch.startsWith(spread_t, "[") or ch.endsWith(spread_t, "[]")) {
+                        try out.appendSlice("...");
+                        try out.appendSlice(spread_t);
+                    } else {
+                        try out.appendSlice("...unknown[]");
+                    }
+                } else if (isSimpleConstLiteral(item)) {
+                    try out.appendSlice(try inferNarrowType(alloc, item, true, false, depth + 1));
+                } else {
+                    try out.appendSlice(try inferBodyExpressionTypeScoped(alloc, item, parameters, depth + 1, class_scope, return_scope));
+                }
+            }
+            try out.append(']');
+            return try out.toOwnedSlice();
+        }
+        if (lhs.len >= 2 and lhs[0] == '{' and lhs[lhs.len - 1] == '}' and findMatchingBracket(lhs, 0, '{', '}') == lhs.len - 1) {
+            const obj = try inferObjectTypeContextual(alloc, lhs, true, depth + 1, null, parameters, class_scope, return_scope);
+            return substituteBodyQueries(alloc, obj, parameters);
+        }
+        break :const_assert;
+    }
+
+    if (value.len >= 2 and value[0] == '[' and value[value.len - 1] == ']' and findMatchingBracket(value, 0, '[', ']') == value.len - 1) {
+        const inner = trim(value[1 .. value.len - 1]);
+        if (inner.len == 0) return "never[]";
+        const elements = try parseArrayElements(alloc, inner);
         var has_spread = false;
         for (elements) |element| {
             if (ch.startsWith(trim(element), "...")) has_spread = true;
         }
-        if (!has_spread) break :spread_array;
-        var element_type: ?[]const u8 = null;
+        if (has_spread) {
+            var element_type: ?[]const u8 = null;
+            for (elements) |element| {
+                const item = trim(element);
+                const spread = ch.startsWith(item, "...");
+                const inferred_item = if (item.len == 0) "undefined" else try inferBodyExpressionTypeScoped(alloc, if (spread) trim(item[3..]) else item, parameters, depth + 1, class_scope, return_scope);
+                // A source-valid spread supplies an iterable, potentially narrowed
+                // by its enclosing branch. Its iteration value, not a readonly
+                // tuple or an optional indexed access, is the new array's element.
+                const item_type = if (spread)
+                    try std.fmt.allocPrint(alloc, "(NonNullable<{s}> extends Iterable<infer Element> ? Element : never)", .{inferred_item})
+                else
+                    inferred_item;
+                element_type = if (element_type) |previous| try unionOf(alloc, previous, item_type) else item_type;
+            }
+            return std.fmt.allocPrint(alloc, "({s})[]", .{element_type orelse "never"});
+        }
+        var combined: ?[]const u8 = null;
         for (elements) |element| {
             const item = trim(element);
-            const spread = ch.startsWith(item, "...");
-            const inferred_item = if (item.len == 0) "undefined" else try inferBodyExpressionTypeScoped(alloc, if (spread) trim(item[3..]) else item, parameters, depth + 1, class_scope, return_scope);
-            // A source-valid spread supplies an iterable, potentially narrowed
-            // by its enclosing branch. Its iteration value, not a readonly
-            // tuple or an optional indexed access, is the new array's element.
-            const item_type = if (spread)
-                try std.fmt.allocPrint(alloc, "(NonNullable<{s}> extends Iterable<infer Element> ? Element : never)", .{inferred_item})
-            else
-                inferred_item;
-            element_type = if (element_type) |previous| try unionOf(alloc, previous, item_type) else item_type;
+            const t = if (item.len == 0) "undefined" else try inferBodyExpressionTypeScoped(alloc, item, parameters, depth + 1, class_scope, return_scope);
+            combined = if (combined) |prev| try unionOf(alloc, prev, t) else t;
         }
-        return std.fmt.allocPrint(alloc, "({s})[]", .{element_type orelse "never"});
+        const elem = combined orelse return "never[]";
+        if (std.mem.indexOf(u8, elem, " | ") != null or std.mem.indexOf(u8, elem, " & ") != null or std.mem.indexOf(u8, elem, " => ") != null) {
+            return try std.fmt.allocPrint(alloc, "({s})[]", .{elem});
+        }
+        return try std.fmt.allocPrint(alloc, "{s}[]", .{elem});
     }
-    const inferred = if (value.len >= 2 and value[0] == '{' and value[value.len - 1] == '}')
+    const inferred = if (value.len >= 2 and value[0] == '{' and value[value.len - 1] == '}' and findMatchingBracket(value, 0, '{', '}') == value.len - 1)
         try inferObjectTypeContextual(alloc, value, false, depth + 1, null, parameters, class_scope, return_scope)
     else
         try inferNarrowType(alloc, value, false, false, depth + 1);
@@ -3257,8 +3304,9 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
 
     // Strip const assertions before classifying the underlying expression. This
     // prevents arrows nested inside asserted arrays or objects from making the
-    // whole initializer look like a function.
-    if (ch.endsWith(trimmed, "as const")) {
+    // whole initializer look like a function, while keeping `() => expr as const`
+    // intact so the arrow's return expression retains `as const`.
+    if (ch.endsWith(trimmed, "as const") and !isFunctionExpression(trimmed)) {
         const without_as_const = trim(trimmed[0 .. trimmed.len - 8]);
         if (without_as_const.len > 1 and without_as_const[0] == '[' and without_as_const[without_as_const.len - 1] == ']') {
             return inferArrayTypeWithKeyConstants(alloc, without_as_const, true, depth + 1, key_constants);
@@ -4872,8 +4920,6 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
                 return_type = explicit_return_type;
             } else if (body.len > 0 and body[0] == '{') {
                 return_type = try inferFunctionBodyReturnType(alloc, body, signature.params, depth + 1);
-            } else if (isDeclarationType(body)) {
-                return_type = body;
             } else if (isJsxExpression(body) or (body.len >= 2 and body[0] == '(' and body[body.len - 1] == ')' and
                 findMatchingBracket(body, 0, '(', ')') == body.len - 1 and isJsxExpression(trim(body[1 .. body.len - 1]))))
             {

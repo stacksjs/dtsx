@@ -4147,6 +4147,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
     // Fast dispatch on first character of keyword
     if (ch0 === 105 /* i */ && matchWord('import')) {
+      const afterImport = peekAfterWord('import')
+      if (afterImport === CH_LPAREN || afterImport === CH_DOT) {
+        skipToStatementEnd()
+        continue
+      }
       const aliasDecl = tryExtractImportAlias(stmtStart)
       if (aliasDecl) {
         nonExportedTypes.set(aliasDecl.name, aliasDecl)

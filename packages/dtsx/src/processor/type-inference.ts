@@ -292,8 +292,8 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     return inferNewExpressionType(trimmed)
   }
 
-  // As const assertions
-  if (trimmed.endsWith('as const')) {
+  // As const assertions (skip when the whole value is a function expression like `() => [1, 2] as const`)
+  if (trimmed.endsWith('as const') && !isFunctionExpression(trimmed)) {
     const withoutAsConst = trimmed.slice(0, -8).trim()
     if (withoutAsConst.startsWith('[') && withoutAsConst.endsWith(']')) {
       const content = withoutAsConst.slice(1, -1).trim()
@@ -1794,6 +1794,38 @@ function unwrapPromiseType(value: string): string {
   return result
 }
 
+function isSimpleConstLiteral(value: string): boolean {
+  if (!value) return false
+  if (value === 'true' || value === 'false' || value === 'null' || value === 'undefined') return true
+  const code = value.charCodeAt(0)
+  if ((code === 39 || code === 34 || code === 96) && value.length >= 2 && value.charCodeAt(value.length - 1) === code && skipQuotedValue(value, 0, code) === value.length) return true
+  if (isNumericLiteral(value)) return true
+  if (isBigIntLiteral(value)) return true
+  return false
+}
+
+function inferBodyCallType(value: string, parameterTypes: ReadonlyMap<string, string>): string | undefined {
+  if (value.length < 3 || !value.endsWith(')')) return undefined
+  const open = value.indexOf('(')
+  if (open === -1 || findMatchingBracket(value, open, '(', ')') !== value.length - 1) return undefined
+  const callee = value.slice(0, open).trim()
+  if (!isEntityName(callee)) return undefined
+  const dot = callee.indexOf('.')
+  const root = dot === -1 ? callee : callee.slice(0, dot)
+  const rootType = parameterTypes.get(root)
+  if (!rootType) return undefined
+  if (dot === -1) return `ReturnType<${rootType}>`
+  const rest = callee.slice(dot + 1)
+  const primitive = primitiveMethodReturnType(rootType.trim(), rest)
+  if (primitive) return primitive
+  let callableType = rootType
+  for (const prop of rest.split('.')) {
+    if (!isIdentifierName(prop)) return 'unknown'
+    callableType = `(${callableType})["${prop}"]`
+  }
+  return `ReturnType<${callableType}>`
+}
+
 function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap<string, string>, classExpression?: (value: string) => string | undefined, assertedType?: (type: string, position: number) => string, position = 0, inferenceDepth = 0): string {
   if (inferenceDepth >= MAX_INFERENCE_DEPTH) return 'unknown'
   let value = expression.trim()
@@ -1816,6 +1848,8 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
   }
   if (value.length > 1 && value.startsWith('!') && isUnaryOperand(value.slice(1))) return 'boolean'
   if (value.startsWith('fetch(')) return 'Promise<Response>'
+  const bodyCall = inferBodyCallType(value, parameterTypes)
+  if (bodyCall) return bodyCall
 
   // A callback's signature and body belong to that value, not to the
   // enclosing expression's comparison/conditional operators.
@@ -1871,8 +1905,37 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
     }
   }
 
-  if (value.startsWith('[') && value.endsWith(']')) {
-    const elements = parseArrayElements(value.slice(1, -1))
+  if (value.length > 8 && value.endsWith('as const') && !isWordChar(value.charCodeAt(value.length - 9))) {
+    const lhs = value.slice(0, -8).trim()
+    if (lhs.startsWith('[') && lhs.endsWith(']') && findMatchingBracket(lhs, 0, '[', ']') === lhs.length - 1) {
+      const inner = lhs.slice(1, -1).trim()
+      if (!inner) return 'readonly []'
+      const elements = parseArrayElements(inner)
+      const parts: string[] = []
+      for (const element of elements) {
+        const item = element.trim()
+        if (item.startsWith('...')) {
+          const spreadT = inferBodyExpressionType(item.slice(3).trim(), parameterTypes, classExpression, assertedType, position, inferenceDepth + 1)
+          parts.push(spreadT.startsWith('readonly [') || spreadT.startsWith('[') || spreadT.endsWith('[]') ? `...${spreadT}` : '...unknown[]')
+        }
+        else if (isSimpleConstLiteral(item)) {
+          parts.push(inferNarrowType(item, true))
+        }
+        else {
+          parts.push(inferBodyExpressionType(item, parameterTypes, classExpression, assertedType, position, inferenceDepth + 1))
+        }
+      }
+      return `readonly [${parts.join(', ')}]`
+    }
+    if (lhs.startsWith('{') && lhs.endsWith('}') && findMatchingBracket(lhs, 0, '{', '}') === lhs.length - 1) {
+      return inferObjectType(lhs, true, inferenceDepth + 1, undefined, item => inferBodyExpressionType(item, parameterTypes, classExpression, assertedType, position, inferenceDepth + 1))
+    }
+  }
+
+  if (value.startsWith('[') && value.endsWith(']') && findMatchingBracket(value, 0, '[', ']') === value.length - 1) {
+    const inner = value.slice(1, -1).trim()
+    if (!inner) return 'never[]'
+    const elements = parseArrayElements(inner)
     if (elements.some(element => element.trim().startsWith('...'))) {
       const types = elements.map((element) => {
         const item = element.trim()
@@ -1883,9 +1946,17 @@ function inferBodyExpressionType(expression: string, parameterTypes: ReadonlyMap
       })
       return `(${[...new Set(types)].join(' | ') || 'never'})[]`
     }
+    let combined: string | undefined
+    for (const element of elements) {
+      const item = element.trim()
+      const t = item ? inferBodyExpressionType(item, parameterTypes, classExpression, assertedType, position, inferenceDepth + 1) : 'undefined'
+      combined = combined ? unionOfTypes(combined, t) : t
+    }
+    if (!combined) return 'never[]'
+    return formatArrayOfTypes([combined])
   }
 
-  const inferred = memberQuery ?? (value.startsWith('{') && value.endsWith('}')
+  const inferred = memberQuery ?? (value.startsWith('{') && value.endsWith('}') && findMatchingBracket(value, 0, '{', '}') === value.length - 1
     ? inferObjectType(value, false, inferenceDepth + 1, undefined, item => inferBodyExpressionType(item, parameterTypes, classExpression, assertedType, position, inferenceDepth + 1))
     : inferNarrowType(value, false))
   if (inferred === 'unknown' && isIdentifierName(value) && assertedType) return assertedType(`typeof ${value}`, position)
