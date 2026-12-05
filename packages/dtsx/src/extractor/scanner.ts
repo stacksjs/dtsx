@@ -3345,11 +3345,17 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             // fields narrow, as does any readonly field holding a primitive
             // literal (tsc types `readonly name = 'x'` as `'x'`), and plain
             // fields widen.
-            const isConstAssertion = initText.endsWith('as const')
-            const isConstLike = isReadonly && (isStatic || isPrimitiveLiteralText(initText))
-            type = (isConstAssertion || isConstLike) ? inferLiteralType(initText) : inferTypeFromDefault(initText)
-            if (isConstLike && type === 'unknown') type = inferTypeFromDefault(initText)
-            if (type === 'unknown' && isEntityNameText(initText) && !initText.includes('.')) type = deferClassInitializer(initText, true)
+            const isConstAssertion = initText.endsWith(' as const')
+            const inferredValue = isConstAssertion ? initText.slice(0, -' as const'.length).trim() : initText
+            if (isConstAssertion && inferredValue.length >= 2 && (inferredValue[0] === '{' || inferredValue[0] === '[')) {
+              type = indentNestedType(inferNarrowType(initText, true, false, 0))
+            }
+            else {
+              const isConstLike = isReadonly && (isStatic || isPrimitiveLiteralText(inferredValue))
+              type = (isConstAssertion || isConstLike) ? inferLiteralType(inferredValue) : inferTypeFromDefault(inferredValue)
+              if ((isConstAssertion || isConstLike) && type === 'unknown') type = inferTypeFromDefault(inferredValue)
+              if (type === 'unknown' && isEntityNameText(inferredValue) && !inferredValue.includes('.')) type = deferClassInitializer(inferredValue, true)
+            }
           }
         }
         else {

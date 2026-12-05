@@ -2959,18 +2959,23 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                 } else {
                     const has_const_assertion = ch.endsWith(init_text, " as const");
                     const inferred_value = if (has_const_assertion) std.mem.trim(u8, init_text[0 .. init_text.len - " as const".len], " \t\r\n") else init_text;
-                    // static-readonly fields narrow, as does any readonly field holding a
-                    // primitive literal: tsc types `readonly name = 'x'` as `'x'`.
-                    const is_const_like = has_const_assertion or (is_readonly and (is_static or isPrimitiveLiteralText(inferred_value)));
-                    prop_type = if (is_const_like or ch.endsWith(inferred_value, "as const")) inferLiteralType(s.allocator, inferred_value) else inferTypeFromDefault(s, inferred_value);
-                    if (is_const_like and std.mem.eql(u8, prop_type, "unknown")) prop_type = inferTypeFromDefault(s, inferred_value);
-                    if (std.mem.eql(u8, prop_type, "unknown") and inferred_value.len > 0 and ch.isIdentStart(inferred_value[0])) {
-                        var identifier = true;
-                        for (inferred_value[1..]) |byte| if (!ch.isIdentChar(byte)) {
-                            identifier = false;
-                            break;
-                        };
-                        if (identifier) prop_type = try @import("semantic_context.zig").deferClassInitializer(s, inferred_value, true);
+                    // `as const` on an object or array literal narrows to a readonly object or tuple.
+                    if (has_const_assertion and inferred_value.len >= 2 and (inferred_value[0] == '{' or inferred_value[0] == '[')) {
+                        prop_type = try type_inf.indentNestedType(s.allocator, try type_inf.inferNarrowType(s.allocator, init_text, true, false, 0));
+                    } else {
+                        // static-readonly fields narrow, as does any readonly field holding a
+                        // primitive literal: tsc types `readonly name = 'x'` as `'x'`.
+                        const is_const_like = has_const_assertion or (is_readonly and (is_static or isPrimitiveLiteralText(inferred_value)));
+                        prop_type = if (is_const_like or ch.endsWith(inferred_value, "as const")) inferLiteralType(s.allocator, inferred_value) else inferTypeFromDefault(s, inferred_value);
+                        if (is_const_like and std.mem.eql(u8, prop_type, "unknown")) prop_type = inferTypeFromDefault(s, inferred_value);
+                        if (std.mem.eql(u8, prop_type, "unknown") and inferred_value.len > 0 and ch.isIdentStart(inferred_value[0])) {
+                            var identifier = true;
+                            for (inferred_value[1..]) |byte| if (!ch.isIdentChar(byte)) {
+                                identifier = false;
+                                break;
+                            };
+                            if (identifier) prop_type = try @import("semantic_context.zig").deferClassInitializer(s, inferred_value, true);
+                        }
                     }
                 }
             } else {
