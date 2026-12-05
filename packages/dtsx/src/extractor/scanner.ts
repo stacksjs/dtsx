@@ -16,7 +16,7 @@ import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyn
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
 import { extractAllImportedItems } from '../processor/imports'
-import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, isRegexLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
+import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, isRegexLiteral, isValidTopLevelTypeTail, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
 
@@ -2312,23 +2312,60 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   function extractAssertion(initText: string): string | null {
     if (initText.endsWith('as const'))
       return null
-    // Find last ' as ' at depth 0 (not nested inside brackets/braces/parens)
+    if (!initText.includes(' as '))
+      return null
+    // Find last ' as ' at depth 0 (not nested inside brackets/braces/parens, strings, comments, or regexes)
     let depth = 0
     let lastAsIdx = -1
     for (let i = 0; i < initText.length; i++) {
       const ch = initText.charCodeAt(i)
       if (ch === CH_SQUOTE || ch === CH_DQUOTE || ch === CH_BACKTICK) {
         i = findQuotedValueEnd(initText, i, ch) - 1
+        continue
       }
-      else if (ch === 123 /* { */ || ch === 91 /* [ */ || ch === 40 /* ( */) depth++
+      if (ch === CH_SLASH && initText.charCodeAt(i + 1) === CH_SLASH) {
+        while (i < initText.length && initText.charCodeAt(i) !== CH_LF) i++
+        continue
+      }
+      if (ch === CH_SLASH && initText.charCodeAt(i + 1) === CH_STAR) {
+        const close = initText.indexOf('*/', i + 2)
+        i = close === -1 ? initText.length : close + 1
+        continue
+      }
+      if (ch === CH_SLASH) {
+        let previous = i - 1
+        while (previous >= 0 && initText.charCodeAt(previous) <= 32) previous--
+        if (previous < 0 || '([{:;,=!?&|+*-~>'.includes(initText[previous])) {
+          let inClass = false
+          for (i++; i < initText.length; i++) {
+            const rc = initText.charCodeAt(i)
+            if (rc === CH_BACKSLASH) i++
+            else if (rc === 91 /* [ */) inClass = true
+            else if (rc === 93 /* ] */) inClass = false
+            else if (rc === CH_SLASH && !inClass) break
+          }
+          continue
+        }
+      }
+      if (ch === 123 /* { */ || ch === 91 /* [ */ || ch === 40 /* ( */) depth++
       else if (ch === 125 /* } */ || ch === 93 /* ] */ || ch === 41 /* ) */) depth--
-      else if (depth === 0 && ch === 32 /* space */ && i + 4 <= initText.length && initText.substring(i, i + 4) === ' as ') {
-        lastAsIdx = i
+      else if (depth === 0) {
+        if (lastAsIdx === -1) {
+          const next = initText.charCodeAt(i + 1)
+          if (ch === 61 /* = */ && next === 62 /* > */) return null
+          if (ch === 63 /* ? */ && next !== 46 /* . */) return null
+          if (ch === 58 /* : */ || ch === 44 /* , */ || ch === 124 /* | */ || ch === 38 /* & */ || ch === 94 /* ^ */) return null
+          if ((ch === 61 /* = */ || ch === 33 /* ! */) && next === 61 /* = */) return null
+        }
+        if (ch === 32 /* space */ && i + 4 <= initText.length && initText.substring(i, i + 4) === ' as ') {
+          lastAsIdx = i
+        }
       }
     }
     if (lastAsIdx === -1) return null
-    const afterAs = initText.slice(lastAsIdx + 4).trim()
-    return afterAs || null
+    let afterAs = initText.slice(lastAsIdx + 4).trim()
+    if (afterAs.endsWith(';')) afterAs = afterAs.slice(0, -1).trim()
+    return afterAs && isValidTopLevelTypeTail(afterAs) ? afterAs : null
   }
 
   /** Extract return type annotation `: ReturnType` after params, before `{` or `;` */

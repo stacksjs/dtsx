@@ -4932,6 +4932,82 @@ export function isGenericType(typeAnnotation: string): boolean {
 }
 
 /**
+ * Verify that `typeStr` (the tail after a depth-0 `as` or `satisfies`) is a
+ * plausible top-level TypeScript type expression rather than a fragment cut
+ * through a ternary (`number : "a"`), binary operator (`number + 2`, `string || "x"`),
+ * or another `satisfies` clause (`const satisfies Foo`).
+ */
+export function isValidTopLevelTypeTail(typeStr: string): boolean {
+  if (!typeStr.length) return false
+  let depth = 0
+  let angleDepth = 0
+  let sawExtends = false
+  let sawQuestion = false
+  for (let i = 0; i < typeStr.length; i++) {
+    const ch = typeStr.charCodeAt(i)
+    if (ch === 34 || ch === 39 || ch === 96) {
+      i = skipQuotedValue(typeStr, i, ch) - 1
+      continue
+    }
+    if (ch === 47 && typeStr.charCodeAt(i + 1) === 47) {
+      while (i < typeStr.length && typeStr.charCodeAt(i) !== 10) i++
+      continue
+    }
+    if (ch === 47 && typeStr.charCodeAt(i + 1) === 42) {
+      const close = typeStr.indexOf('*/', i + 2)
+      i = close === -1 ? typeStr.length : close + 1
+      continue
+    }
+    if (ch === 40 || ch === 91 || ch === 123) { depth++; continue }
+    if (ch === 41 || ch === 93 || ch === 125) {
+      depth--
+      if (depth < 0) return false
+      continue
+    }
+    if (depth === 0) {
+      if (ch === 60 /* < */) { angleDepth++; continue }
+      if (ch === 62 /* > */) {
+        if (i > 0 && typeStr.charCodeAt(i - 1) === 61 /* = */) continue
+        if (angleDepth > 0) angleDepth--
+        continue
+      }
+      if (angleDepth === 0) {
+        const next = typeStr.charCodeAt(i + 1)
+        if (ch === 43 /* + */ || ch === 42 /* * */ || ch === 47 /* / */ || ch === 37 /* % */ || ch === 94 /* ^ */ || ch === 126 /* ~ */ || ch === 33 /* ! */ || ch === 44 /* , */) {
+          return false
+        }
+        if (ch === 61 /* = */) {
+          if (next !== 62 /* > */) return false
+          i++
+          continue
+        }
+        if ((ch === 124 /* | */ && next === 124) || (ch === 38 /* & */ && next === 38)) {
+          return false
+        }
+        if (ch === 63 /* ? */) {
+          if (next === 63 || next === 46 /* . */) return false
+          sawQuestion = true
+          continue
+        }
+        if (ch === 58 /* : */) {
+          if (!sawExtends && !sawQuestion) return false
+          continue
+        }
+        if (ch === 101 /* e */ && typeStr.startsWith('extends', i) && isWordBoundary(typeStr, i, 7)) {
+          sawExtends = true
+          i += 6
+          continue
+        }
+        if (ch === 115 /* s */ && typeStr.startsWith('satisfies', i) && isWordBoundary(typeStr, i, 9)) {
+          return false
+        }
+      }
+    }
+  }
+  return depth === 0 && angleDepth === 0
+}
+
+/**
  * Extract type from 'satisfies' operator
  * e.g., "{ port: 3000 } satisfies { port: number }" returns "{ port: number }"
  */
@@ -4970,8 +5046,18 @@ export function extractSatisfiesType(value: string): string | null {
     }
     if (char === 40 || char === 91 || char === 123) depth++
     else if (char === 41 || char === 93 || char === 125) depth--
-    else if (depth === 0 && value.startsWith('satisfies', i) && isWordBoundary(value, i, 9) && value[i - 1] !== '.') {
-      satisfiesIndex = i
+    else if (depth === 0) {
+      if (satisfiesIndex === -1) {
+        const next = value.charCodeAt(i + 1)
+        // Lower-precedence operators before `satisfies` mean `satisfies` does not govern the whole expression.
+        if (char === 61 /* = */ && next === 62 /* > */) return null
+        if (char === 63 /* ? */ && next !== 46 /* . */) return null
+        if (char === 58 /* : */ || char === 44 /* , */ || char === 124 /* | */ || char === 38 /* & */ || char === 94 /* ^ */) return null
+        if ((char === 61 /* = */ || char === 33 /* ! */) && next === 61 /* = */) return null
+      }
+      if (char === 115 /* s */ && value.startsWith('satisfies', i) && isWordBoundary(value, i, 9) && value[i - 1] !== '.') {
+        satisfiesIndex = i
+      }
     }
   }
   if (satisfiesIndex === -1) return null
@@ -4984,7 +5070,7 @@ export function extractSatisfiesType(value: string): string | null {
     typeStr = typeStr.slice(0, -1).trim()
   }
 
-  return typeStr || null
+  return typeStr && isValidTopLevelTypeTail(typeStr) ? typeStr : null
 }
 
 /**

@@ -883,9 +883,8 @@ pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
     // Cheap pre-check: if ` as ` doesn't appear anywhere, skip the entire walk.
     if (ch.indexOf(init_text, " as ", 0) == null) return null;
 
-    // The last ` as ` outside brackets, braces and parentheses, as in the
-    // TypeScript emitter. Angle brackets are not counted: the `>` of `=>`
-    // would unbalance them.
+    // The last ` as ` outside brackets, braces, parentheses, strings, comments,
+    // and regex literals, guarded against lower-precedence operators before `as`.
     var last_as: ?usize = null;
     var depth: isize = 0;
     var i: usize = 0;
@@ -893,19 +892,58 @@ pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
         const c = init_text[i];
         if (c == '\'' or c == '"' or c == '`') {
             i = quotedValueEnd(init_text, i, c) - 1;
-        } else if (c == '(' or c == '[' or c == '{') {
+            continue;
+        }
+        if (c == '/' and i + 1 < init_text.len and init_text[i + 1] == '/') {
+            while (i < init_text.len and init_text[i] != '\n') i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < init_text.len and init_text[i + 1] == '*') {
+            i = if (std.mem.indexOfPos(u8, init_text, i + 2, "*/")) |close| close + 1 else init_text.len;
+            continue;
+        }
+        if (c == '/') {
+            var previous: isize = @as(isize, @intCast(i)) - 1;
+            while (previous >= 0 and init_text[@intCast(previous)] <= 32) previous -= 1;
+            if (previous < 0 or std.mem.indexOfScalar(u8, "([{:;,=!?&|+*-~>", init_text[@intCast(previous)]) != null) {
+                var in_class = false;
+                i += 1;
+                while (i < init_text.len) : (i += 1) {
+                    const r = init_text[i];
+                    if (r == '\\') {
+                        i += 1;
+                    } else if (r == '[') {
+                        in_class = true;
+                    } else if (r == ']') {
+                        in_class = false;
+                    } else if (r == '/' and !in_class) break;
+                }
+                continue;
+            }
+        }
+        if (c == '(' or c == '[' or c == '{') {
             depth += 1;
         } else if (c == ')' or c == ']' or c == '}') {
             depth -= 1;
-        } else if (depth == 0 and c == ' ' and i + 4 <= init_text.len and
-            init_text[i + 1] == 'a' and init_text[i + 2] == 's' and init_text[i + 3] == ' ')
-        {
-            last_as = i;
+        } else if (depth == 0) {
+            if (last_as == null) {
+                const next: u8 = if (i + 1 < init_text.len) init_text[i + 1] else 0;
+                if (c == '=' and next == '>') return null;
+                if (c == '?' and next != '.') return null;
+                if (c == ':' or c == ',' or c == '|' or c == '&' or c == '^') return null;
+                if ((c == '=' or c == '!') and next == '=') return null;
+            }
+            if (c == ' ' and i + 4 <= init_text.len and
+                init_text[i + 1] == 'a' and init_text[i + 2] == 's' and init_text[i + 3] == ' ')
+            {
+                last_as = i;
+            }
         }
     }
     if (last_as) |idx| {
-        const after = std.mem.trim(u8, init_text[idx + 4 ..], " \t\r\n");
-        if (after.len > 0) return after;
+        var after = std.mem.trim(u8, init_text[idx + 4 ..], " \t\r\n");
+        if (after.len > 0 and after[after.len - 1] == ';') after = std.mem.trim(u8, after[0 .. after.len - 1], " \t\r\n");
+        if (after.len > 0 and type_inf.isValidTopLevelTypeTail(after)) return after;
     }
     return null;
 }

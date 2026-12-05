@@ -5283,6 +5283,92 @@ fn skipBalancedCodeBlock(value: []const u8, start: usize) usize {
     return i;
 }
 
+/// Verify that `type_str` (the tail after a depth-0 `as` or `satisfies`) is a
+/// plausible top-level TypeScript type expression rather than a fragment cut
+/// through a ternary (`number : "a"`), binary operator (`number + 2`, `string || "x"`),
+/// or another `satisfies` clause (`const satisfies Foo`).
+pub fn isValidTopLevelTypeTail(type_str: []const u8) bool {
+    if (type_str.len == 0) return false;
+    var depth: i32 = 0;
+    var angle_depth: i32 = 0;
+    var saw_extends = false;
+    var saw_question = false;
+    var i: usize = 0;
+    while (i < type_str.len) : (i += 1) {
+        const c = type_str[i];
+        if (c == '"' or c == '\'' or c == '`') {
+            i = skipQuotedValue(type_str, i, c) - 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < type_str.len and type_str[i + 1] == '/') {
+            while (i < type_str.len and type_str[i] != '\n') i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < type_str.len and type_str[i + 1] == '*') {
+            i = if (std.mem.indexOfPos(u8, type_str, i + 2, "*/")) |close| close + 1 else type_str.len;
+            continue;
+        }
+        if (c == '(' or c == '[' or c == '{') {
+            depth += 1;
+            continue;
+        }
+        if (c == ')' or c == ']' or c == '}') {
+            depth -= 1;
+            if (depth < 0) return false;
+            continue;
+        }
+        if (depth == 0) {
+            if (c == '<') {
+                angle_depth += 1;
+                continue;
+            }
+            if (c == '>') {
+                if (i > 0 and type_str[i - 1] == '=') continue;
+                if (angle_depth > 0) angle_depth -= 1;
+                continue;
+            }
+            if (angle_depth == 0) {
+                const next: u8 = if (i + 1 < type_str.len) type_str[i + 1] else 0;
+                if (c == '+' or c == '*' or c == '/' or c == '%' or c == '^' or c == '~' or c == '!' or c == ',') {
+                    return false;
+                }
+                if (c == '=') {
+                    if (next != '>') return false;
+                    i += 1;
+                    continue;
+                }
+                if ((c == '|' and next == '|') or (c == '&' and next == '&')) {
+                    return false;
+                }
+                if (c == '?') {
+                    if (next == '?' or next == '.') return false;
+                    saw_question = true;
+                    continue;
+                }
+                if (c == ':') {
+                    if (!saw_extends and !saw_question) return false;
+                    continue;
+                }
+                if (c == 'e' and ch.startsWith(type_str[i..], "extends") and
+                    (i == 0 or !ch.isIdentChar(type_str[i - 1])) and
+                    (i + 7 >= type_str.len or !ch.isIdentChar(type_str[i + 7])))
+                {
+                    saw_extends = true;
+                    i += 6;
+                    continue;
+                }
+                if (c == 's' and ch.startsWith(type_str[i..], "satisfies") and
+                    (i == 0 or !ch.isIdentChar(type_str[i - 1])) and
+                    (i + 9 >= type_str.len or !ch.isIdentChar(type_str[i + 9])))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    return depth == 0 and angle_depth == 0;
+}
+
 /// The type after the last top-level `satisfies`, skipping strings, template
 /// substitutions, comments and regex literals (mirrors the TypeScript emitter).
 pub fn extractSatisfiesType(value: []const u8) ?[]const u8 {
@@ -5326,18 +5412,27 @@ pub fn extractSatisfiesType(value: []const u8) ?[]const u8 {
             depth += 1;
         } else if (c == ')' or c == ']' or c == '}') {
             depth -= 1;
-        } else if (depth == 0 and ch.startsWith(value[i..], "satisfies") and
-            (i == 0 or !ch.isIdentChar(value[i - 1])) and
-            (i + 9 >= value.len or !ch.isIdentChar(value[i + 9])) and
-            (i == 0 or value[i - 1] != '.'))
-        {
-            satisfies_index = i;
+        } else if (depth == 0) {
+            if (satisfies_index == null) {
+                const next: u8 = if (i + 1 < value.len) value[i + 1] else 0;
+                if (c == '=' and next == '>') return null;
+                if (c == '?' and next != '.') return null;
+                if (c == ':' or c == ',' or c == '|' or c == '&' or c == '^') return null;
+                if ((c == '=' or c == '!') and next == '=') return null;
+            }
+            if (c == 's' and ch.startsWith(value[i..], "satisfies") and
+                (i == 0 or !ch.isIdentChar(value[i - 1])) and
+                (i + 9 >= value.len or !ch.isIdentChar(value[i + 9])) and
+                (i == 0 or value[i - 1] != '.'))
+            {
+                satisfies_index = i;
+            }
         }
     }
     const index = satisfies_index orelse return null;
     var type_str = trim(value[index + 9 ..]);
     if (type_str.len > 0 and type_str[type_str.len - 1] == ';') type_str = trim(type_str[0 .. type_str.len - 1]);
-    return if (type_str.len > 0) type_str else null;
+    return if (type_str.len > 0 and isValidTopLevelTypeTail(type_str)) type_str else null;
 }
 
 /// Check if a type annotation is a generic/broad type that should be replaced with narrow inference
