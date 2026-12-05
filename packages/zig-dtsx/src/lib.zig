@@ -52,9 +52,25 @@ export fn process_source_checked_v1(
     out_len: *u64,
     out_status: *u32,
 ) [*]const u8 {
+    return process_source_checked_v2(input, len, keep_comments, isolated_declarations, -1, out_len, out_status);
+}
+
+/// Additive error-aware source emission that carries the source's JSX syntax mode
+/// (`-1` = unspecified, `0` = TypeScript, `1` = TSX/JSX) without requiring a JSON
+/// context or SHA-256 verification when no module rewrites or inference sources exist.
+export fn process_source_checked_v2(
+    input: [*]const u8,
+    len: usize,
+    keep_comments: bool,
+    isolated_declarations: bool,
+    jsx_syntax: i8,
+    out_len: *u64,
+    out_status: *u32,
+) [*]const u8 {
     out_len.* = 0;
     out_status.* = 0;
-    const result = processSourceInternal(input, len, keep_comments, isolated_declarations) catch |err| {
+    const jsx_mode: ?bool = if (jsx_syntax < 0) null else jsx_syntax != 0;
+    const result = processSourceUsingArenaWithJsx(getOrInitArena(), input, len, keep_comments, isolated_declarations, null, jsx_mode) catch |err| {
         out_status.* = emissionStatus(err);
         return emptyResult().ptr;
     };
@@ -132,6 +148,18 @@ fn processSourceUsingArena(
     isolated_declarations: bool,
     context_json: ?[]const u8,
 ) !ProcessResult {
+    return processSourceUsingArenaWithJsx(arena, input, len, keep_comments, isolated_declarations, context_json, null);
+}
+
+fn processSourceUsingArenaWithJsx(
+    arena: *std.heap.ArenaAllocator,
+    input: [*]const u8,
+    len: usize,
+    keep_comments: bool,
+    isolated_declarations: bool,
+    context_json: ?[]const u8,
+    jsx_syntax: ?bool,
+) !ProcessResult {
     if (len == 0 and context_json == null) return emptyResult();
     const source = input[0..len];
 
@@ -150,6 +178,7 @@ fn processSourceUsingArena(
 
     // Scan
     var scanner = Scanner.init(arena_alloc, source, keep_comments, isolated_declarations);
+    if (jsx_syntax) |jsx| scanner.jsx_syntax = jsx;
     if (context) |value| {
         scanner.inference_sources = value.wire.inferenceSources;
         scanner.setSourceFilename(value.wire.sourceFile);

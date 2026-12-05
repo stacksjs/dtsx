@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 
 interface NativeLibrary {
   checked: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
+  checkedV2: ((source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown) | null
   contextual: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, context: Uint8Array, contextLength: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   read: (result: unknown, length: number) => string
 }
@@ -118,10 +119,23 @@ function load(): NativeLibrary | null {
         free_result: { args: [FFIType.ptr, FFIType.u64], returns: FFIType.void },
       })
       const { symbols } = library
+      let checkedV2: NativeLibrary['checkedV2'] = null
+      try {
+        const v2 = dlopen(path, {
+          process_source_checked_v2: { args: [FFIType.ptr, FFIType.u64, FFIType.bool, FFIType.bool, FFIType.i8, FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+        })
+        const v2Fn = v2.symbols.process_source_checked_v2
+        checkedV2 = (source, length, keepComments, isolated, jsxSyntax, outLength, outStatus) =>
+          v2Fn(ptr(source), length, keepComments, isolated, jsxSyntax, ptr(outLength), ptr(outStatus))
+      }
+      catch {
+        // Older native library without v2; fall back to v1/contextual ABI.
+      }
       const decoder = new TextDecoder()
       return {
         checked: (source, length, keepComments, isolated, outLength, outStatus) =>
           symbols.process_source_checked_v1(ptr(source), length, keepComments, isolated, ptr(outLength), ptr(outStatus)),
+        checkedV2,
         contextual: (source, length, keepComments, isolated, context, contextLength, outLength, outStatus) =>
           symbols.process_source_with_context_v1(ptr(source), length, keepComments, isolated, ptr(context), contextLength, ptr(outLength), ptr(outStatus)),
         read: (result, length) => {
@@ -168,9 +182,9 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
   if (!native) return null
   if (source.length * 3 > input.length) input = new Uint8Array(source.length * 3)
   const { written } = encoder.encodeInto(source, input)
-  const needsContext = options.sourceFile !== undefined || (options.inferenceSources?.size ?? 0) > 0 || (options.augmentationImports?.size ?? 0) > 0
+  const hasRichContext = (options.inferenceSources?.size ?? 0) > 0 || (options.augmentationImports?.size ?? 0) > 0
   let result: unknown
-  if (needsContext) {
+  if (hasRichContext || (options.sourceFile !== undefined && !native.checkedV2)) {
     const sourceFile = options.sourceFile ?? 'source.ts'
     const context = encoder.encode(JSON.stringify({
       version: 1,
@@ -183,6 +197,12 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
       inferenceSources: [...(options.inferenceSources ?? [])].map(([specifier, text]) => ({ specifier, source: text })),
     }))
     result = native.contextual(input, written, options.keepComments, options.isolatedDeclarations, context, context.length, outLength, outStatus)
+  }
+  else if (native.checkedV2) {
+    const jsxSyntax = options.sourceFile === undefined
+      ? -1
+      : (options.sourceFile.endsWith('.tsx') || options.sourceFile.endsWith('.jsx') ? 1 : 0)
+    result = native.checkedV2(input, written, options.keepComments, options.isolatedDeclarations, jsxSyntax, outLength, outStatus)
   }
   else {
     result = native.checked(input, written, options.keepComments, options.isolatedDeclarations, outLength, outStatus)

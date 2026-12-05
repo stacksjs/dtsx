@@ -44,7 +44,9 @@ export function processSource(
 ): string {
   // Check result cache first — avoids both extraction AND processing on hit
   const contentHash = hashContent(sourceCode)
-  const cacheKey = JSON.stringify([filename, keepComments, isolatedDeclarations, importOrder, resolveDeclarationEngine(engine)])
+  const resolvedEngine = resolveDeclarationEngine(engine)
+  const orderKey = importOrder.length === 1 && importOrder[0] === 'bun' ? 'bun' : importOrder.join('\0')
+  const cacheKey = `${filename === undefined ? '\x01' : filename}\0${keepComments ? 1 : 0}${isolatedDeclarations ? 1 : 0}\0${resolvedEngine}\0${orderKey}`
   const cached = resultCache.get(cacheKey)
 
   if (cached && cached.contentHash === contentHash) {
