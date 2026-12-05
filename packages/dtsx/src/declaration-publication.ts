@@ -88,18 +88,26 @@ async function ensureDirectory(path: string, created: string[]): Promise<void> {
 }
 
 async function collectDeclarationOutputs(directory: string, lock: string, targets: Map<string, Stats>): Promise<void> {
-  for (const entry of (await readdir(directory, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name))) {
+  const entries = (await readdir(directory, { withFileTypes: true })).sort((left, right) => left.name.localeCompare(right.name))
+  const dirs: string[] = []
+  const files: string[] = []
+  for (const entry of entries) {
     const path = resolve(directory, entry.name)
     if (path === lock) continue
-    if (entry.isDirectory()) await collectDeclarationOutputs(path, lock, targets)
-    else if (isDeclarationOutput(entry.name)) {
+    if (entry.isDirectory()) dirs.push(path)
+    else if (isDeclarationOutput(entry.name)) files.push(path)
+  }
+  if (files.length > 0) {
+    const stats = await Promise.all(files.map(path => inspect(path)))
+    for (let i = 0; i < files.length; i++) {
       // Never follow an asset symlink while walking. A stale declaration
       // symlink itself can be backed up by rename without touching its target.
-      const existing = await inspect(path)
-      if (!existing) throw new Error(`Declaration output changed during inventory: ${path}`)
-      targets.set(path, existing)
+      const existing = stats[i]
+      if (!existing) throw new Error(`Declaration output changed during inventory: ${files[i]}`)
+      targets.set(files[i], existing)
     }
   }
+  for (const dir of dirs) await collectDeclarationOutputs(dir, lock, targets)
 }
 
 function publicationFailure(message: string, errors: unknown[], phase: string, recoveryDirectory: string | undefined, outputsCommitted: boolean): AggregateError {
@@ -213,14 +221,31 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
       }))
     }
 
+    const backupTargets: PublicationTarget[] = []
+    const backupVerifiedParents = new Set<string>()
     for (const target of targets.values()) {
       if (!target.existing) continue
-      await containedParent(target.path, canonicalOutdir)
-      const current = await inspect(target.path)
-      if (!current || !sameIdentity(current, target.existing)) throw new Error(`Declaration output changed before commit: ${target.path}`)
+      const parentDir = dirname(target.path)
+      if (!backupVerifiedParents.has(parentDir)) {
+        await containedParent(target.path, canonicalOutdir)
+        backupVerifiedParents.add(parentDir)
+      }
+      backupTargets.push(target)
+    }
+    const backupStats: Array<Stats | undefined> = []
+    for (let i = 0; i < backupTargets.length; i += STAGE_BATCH) {
+      const batchStats = await Promise.all(backupTargets.slice(i, i + STAGE_BATCH).map(target => inspect(target.path)))
+      for (const s of batchStats) backupStats.push(s)
+    }
+    for (let i = 0; i < backupTargets.length; i++) {
+      const target = backupTargets[i]
+      const current = backupStats[i]
+      if (!current || !sameIdentity(current, target.existing!)) throw new Error(`Declaration output changed before commit: ${target.path}`)
       await rename(target.path, target.backup)
       backups.push(target)
     }
+
+    const commitTargets: PublicationTarget[] = []
     const commitVerifiedParents = new Set<string>()
     const ensuredDirs = new Set<string>([outdir])
     for (const target of targets.values()) {
@@ -235,9 +260,18 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
         }
         commitVerifiedParents.add(parentDir)
       }
-      if (await inspect(target.path)) throw new Error(`Declaration output appeared during commit: ${target.path}`)
-      await rename(target.staged, target.path)
-      installed.push({ path: target.path, identity: target.stagedIdentity })
+      commitTargets.push(target)
+    }
+    const commitStats: Array<Stats | undefined> = []
+    for (let i = 0; i < commitTargets.length; i += STAGE_BATCH) {
+      const batchStats = await Promise.all(commitTargets.slice(i, i + STAGE_BATCH).map(target => inspect(target.path)))
+      for (const s of batchStats) commitStats.push(s)
+    }
+    for (let i = 0; i < commitTargets.length; i++) {
+      const target = commitTargets[i]
+      if (commitStats[i]) throw new Error(`Declaration output appeared during commit: ${target.path}`)
+      await rename(target.staged!, target.path)
+      installed.push({ path: target.path, identity: target.stagedIdentity! })
     }
     committed = true
     try { await removeTransaction() }
