@@ -1854,9 +1854,162 @@ fn unwrapYieldStarType(alloc: std.mem.Allocator, raw_type: []const u8) InferErro
 
 /// Infer `Generator<Y, R, unknown>` / `AsyncGenerator<Y, R, unknown>` from top-level
 /// `yield`, `yield*`, and `return` statements in a generator body.
+fn collectBindingNames(alloc: std.mem.Allocator, raw: []const u8, out: *std.array_list.Managed([]const u8)) InferError!void {
+    var b = trim(raw);
+    if (b.len == 0) return;
+    if (ch.startsWith(b, "...")) b = trim(b[3..]);
+    if (isIdentifierName(b)) {
+        try out.append(b);
+        return;
+    }
+    if (b.len >= 2 and b[0] == '[' and b[b.len - 1] == ']') {
+        const items = try parseArrayElements(alloc, b[1 .. b.len - 1]);
+        for (items) |item| {
+            var part = trim(item);
+            if (part.len == 0) continue;
+            var depth: i32 = 0;
+            for (part, 0..) |c, idx| {
+                if (c == '(' or c == '[' or c == '{' or c == '<') depth += 1 else if (c == ')' or c == ']' or c == '}' or c == '>') depth -= 1 else if (depth == 0 and c == '=') {
+                    part = trim(part[0..idx]);
+                    break;
+                }
+            }
+            try collectBindingNames(alloc, part, out);
+        }
+        return;
+    }
+    if (b.len >= 2 and b[0] == '{' and b[b.len - 1] == '}') {
+        const items = try parseArrayElements(alloc, b[1 .. b.len - 1]);
+        for (items) |item| {
+            var part = trim(item);
+            if (part.len == 0) continue;
+            var depth: i32 = 0;
+            var colon_idx: ?usize = null;
+            for (part, 0..) |c, idx| {
+                if (c == '(' or c == '[' or c == '{' or c == '<') depth += 1 else if (c == ')' or c == ']' or c == '}' or c == '>') depth -= 1 else if (depth == 0 and c == ':' and colon_idx == null) {
+                    colon_idx = idx;
+                } else if (depth == 0 and c == '=') {
+                    part = trim(part[0..idx]);
+                    break;
+                }
+            }
+            if (colon_idx) |ci| {
+                if (ci < part.len) part = trim(part[ci + 1 ..]);
+            }
+            try collectBindingNames(alloc, part, out);
+        }
+    }
+}
+
+/// Append `for (...)` and `catch (...)` header local bindings as `: unknown` so
+/// returning or yielding them does not leak invalid module-scope `typeof <local>`.
+fn appendHeaderLocalBindings(alloc: std.mem.Allocator, parameters: []const u8, content: []const u8) InferError![]const u8 {
+    if (ch.indexOf(content, "for", 0) == null and ch.indexOf(content, "catch", 0) == null) return parameters;
+    var names = std.array_list.Managed([]const u8).init(alloc);
+    var i: usize = 0;
+    while (i < content.len) {
+        const c = content[i];
+        if (c == '"' or c == '\'' or c == '`') {
+            i = skipQuotedValue(content, i, c);
+            continue;
+        }
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '/') {
+            i = ch.indexOfChar(content, '\n', i + 2) orelse content.len;
+            continue;
+        }
+        if (c == '/' and i + 1 < content.len and content[i + 1] == '*') {
+            i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
+            continue;
+        }
+        if (wordAt(content, i, "for")) {
+            var j = skipReturnTrivia(content, i + 3);
+            if (wordAt(content, j, "await")) j = skipReturnTrivia(content, j + 5);
+            if (j < content.len and content[j] == '(') {
+                if (findMatchingBracket(content, j, '(', ')')) |close| {
+                    var h = skipReturnTrivia(content, j + 1);
+                    const kw_len: usize = if (wordAt(content, h, "const")) 5 else if (wordAt(content, h, "let")) 3 else if (wordAt(content, h, "var")) 3 else if (wordAt(content, h, "using")) 5 else 0;
+                    if (kw_len > 0) {
+                        h = skipReturnTrivia(content, h + kw_len);
+                        const header = content[h..close];
+                        var depth: i32 = 0;
+                        var semi_pos: ?usize = null;
+                        var of_in_pos: ?usize = null;
+                        var k: usize = 0;
+                        while (k < header.len) {
+                            const hc = header[k];
+                            if (hc == '"' or hc == '\'' or hc == '`') {
+                                k = skipQuotedValue(header, k, hc);
+                                continue;
+                            }
+                            if (hc == '(' or hc == '[' or hc == '{' or hc == '<') depth += 1 else if (hc == ')' or hc == ']' or hc == '}' or hc == '>') depth -= 1 else if (depth == 0) {
+                                if (hc == ';') {
+                                    semi_pos = k;
+                                    break;
+                                }
+                                if (wordAt(header, k, "of") or wordAt(header, k, "in")) {
+                                    of_in_pos = k;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        if (of_in_pos) |end| {
+                            try collectBindingNames(alloc, header[0..end], &names);
+                        } else {
+                            const init_clause = header[0 .. semi_pos orelse header.len];
+                            const decls = try parseArrayElements(alloc, init_clause);
+                            for (decls) |decl| {
+                                var d = trim(decl);
+                                var ddepth: i32 = 0;
+                                for (d, 0..) |dc, idx| {
+                                    if (dc == '(' or dc == '[' or dc == '{' or dc == '<') ddepth += 1 else if (dc == ')' or dc == ']' or dc == '}' or dc == '>') ddepth -= 1 else if (ddepth == 0 and (dc == '=' or dc == ':')) {
+                                        d = trim(d[0..idx]);
+                                        break;
+                                    }
+                                }
+                                try collectBindingNames(alloc, d, &names);
+                            }
+                        }
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        } else if (wordAt(content, i, "catch")) {
+            const j = skipReturnTrivia(content, i + 5);
+            if (j < content.len and content[j] == '(') {
+                if (findMatchingBracket(content, j, '(', ')')) |close| {
+                    var param = trim(content[j + 1 .. close]);
+                    var depth: i32 = 0;
+                    for (param, 0..) |pc, idx| {
+                        if (pc == '(' or pc == '[' or pc == '{' or pc == '<') depth += 1 else if (pc == ')' or pc == ']' or pc == '}' or pc == '>') depth -= 1 else if (depth == 0 and pc == ':') {
+                            param = trim(param[0..idx]);
+                            break;
+                        }
+                    }
+                    try collectBindingNames(alloc, param, &names);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if (names.items.len == 0) return parameters;
+    var out = std.array_list.Managed(u8).init(alloc);
+    if (parameters.len > 0) try out.appendSlice(parameters);
+    for (names.items) |name| {
+        if (findParameterType(out.items, name) != null) continue;
+        if (out.items.len > 0) try out.appendSlice(", ");
+        try out.appendSlice(name);
+        try out.appendSlice(": unknown");
+    }
+    return try out.toOwnedSlice();
+}
+
 pub fn inferGeneratorBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []const u8, raw_parameters: []const u8, is_async: bool, depth: usize, class_scope: ?*ClassScope, generics: []const u8) InferError![]const u8 {
-    const parameters = try bodyParameters(alloc, raw_parameters, class_scope);
     const content = if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') body[1 .. body.len - 1] else body;
+    const parameters = try appendHeaderLocalBindings(alloc, try bodyParameters(alloc, raw_parameters, class_scope), content);
     var return_scope = return_scopes.Scope.init(alloc, class_scope, content, generics);
     defer return_scope.deinit();
     var yield_types = std.array_list.Managed([]const u8).init(alloc);
@@ -1985,7 +2138,7 @@ pub fn inferGeneratorBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []con
     };
     const return_type = try inferFunctionBodyReturnTypeGeneric(alloc, body, raw_parameters, depth, class_scope, generics);
     const wrapper: []const u8 = if (is_async) "AsyncGenerator" else "Generator";
-    return try std.fmt.allocPrint(alloc, "{s}<{s}, {s}, unknown>", .{ wrapper, yield_type, return_type });
+    return return_scope.finish(try std.fmt.allocPrint(alloc, "{s}<{s}, {s}, unknown>", .{ wrapper, yield_type, return_type }));
 }
 
 pub fn inferFunctionBodyReturnType(alloc: std.mem.Allocator, body: []const u8, parameters: []const u8, depth: usize) InferError![]const u8 {
@@ -1997,8 +2150,8 @@ pub fn inferFunctionBodyReturnTypeScoped(alloc: std.mem.Allocator, body: []const
 }
 
 pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []const u8, raw_parameters: []const u8, depth: usize, class_scope: ?*ClassScope, generics: []const u8) InferError![]const u8 {
-    const parameters = try bodyParameters(alloc, raw_parameters, class_scope);
     const content = if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') body[1 .. body.len - 1] else body;
+    const parameters = try appendHeaderLocalBindings(alloc, try bodyParameters(alloc, raw_parameters, class_scope), content);
     var return_scope = return_scopes.Scope.init(alloc, class_scope, content, generics);
     defer return_scope.deinit();
     var return_types = std.array_list.Managed([]const u8).init(alloc);

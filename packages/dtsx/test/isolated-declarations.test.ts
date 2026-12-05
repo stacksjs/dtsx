@@ -46,7 +46,7 @@ describe('Functions without return type annotations', () => {
       }
     `
     const result = processSource(source)
-    expect(result).toContain('export declare function stream(urls: string[]): AsyncGenerator<unknown, void, unknown>;')
+    expect(result).toContain('export declare function stream(urls: string[]): AsyncGenerator<Response, void, unknown>;')
   })
 
   it('should handle function with explicit return type', () => {

@@ -1042,6 +1042,7 @@ export function inferNarrowTypeInUnion(value: unknown, isConst: boolean = false,
  */
 export function inferFunctionBodyReturnType(body: string, isAsync: boolean = false, parameters: string = '', classExpression?: (value: string) => string | undefined, assertedType?: (type: string, position: number) => string): string {
   const parameterTypes = collectParameterTypes(parameters, classExpression)
+  collectHeaderLocalBindings(body, parameterTypes)
   const returnTypes: string[] = []
   let hasBareReturn = false
   let i = 0
@@ -1262,6 +1263,158 @@ function wordAt(source: string, index: number, word: string): boolean {
     && !isWordChar(source.charCodeAt(index + word.length))
 }
 
+function collectBindingNames(raw: string, out: string[]): void {
+  let b = raw.trim()
+  if (!b) return
+  if (b.startsWith('...')) b = b.slice(3).trim()
+  if (isIdentifierName(b)) {
+    out.push(b)
+    return
+  }
+  if (b.length >= 2 && b[0] === '[' && b[b.length - 1] === ']') {
+    for (const item of parseArrayElements(b.slice(1, -1))) {
+      let part = item.trim()
+      if (!part) continue
+      let depth = 0
+      for (let idx = 0; idx < part.length; idx++) {
+        const c = part[idx]
+        if (c === '(' || c === '[' || c === '{' || c === '<') depth++
+        else if (c === ')' || c === ']' || c === '}' || c === '>') depth--
+        else if (depth === 0 && c === '=') {
+          part = part.slice(0, idx).trim()
+          break
+        }
+      }
+      collectBindingNames(part, out)
+    }
+    return
+  }
+  if (b.length >= 2 && b[0] === '{' && b[b.length - 1] === '}') {
+    for (const item of parseArrayElements(b.slice(1, -1))) {
+      let part = item.trim()
+      if (!part) continue
+      let depth = 0
+      let colonIdx = -1
+      for (let idx = 0; idx < part.length; idx++) {
+        const c = part[idx]
+        if (c === '(' || c === '[' || c === '{' || c === '<') depth++
+        else if (c === ')' || c === ']' || c === '}' || c === '>') depth--
+        else if (depth === 0 && c === ':' && colonIdx === -1) colonIdx = idx
+        else if (depth === 0 && c === '=') {
+          part = part.slice(0, idx).trim()
+          break
+        }
+      }
+      if (colonIdx !== -1 && colonIdx < part.length) part = part.slice(colonIdx + 1).trim()
+      collectBindingNames(part, out)
+    }
+  }
+}
+
+/** Add `for (...)` and `catch (...)` header local bindings as `'unknown'` so returning/yielding them never leaks invalid module-scope `typeof <local>`. */
+function collectHeaderLocalBindings(body: string, parameterTypes: Map<string, string>): void {
+  if (!body.includes('for') && !body.includes('catch')) return
+  const names: string[] = []
+  let i = 0
+  while (i < body.length) {
+    const c = body.charCodeAt(i)
+    if (c === 34 || c === 39 || c === 96) {
+      i = skipQuotedValue(body, i, c)
+      continue
+    }
+    if (c === 47 && body.charCodeAt(i + 1) === 47) {
+      while (i < body.length && body.charCodeAt(i) !== 10) i++
+      continue
+    }
+    if (c === 47 && body.charCodeAt(i + 1) === 42) {
+      const close = body.indexOf('*/', i + 2)
+      i = close === -1 ? body.length : close + 2
+      continue
+    }
+    if (wordAt(body, i, 'for')) {
+      let j = skipCallableTrivia(body, i + 3)
+      if (wordAt(body, j, 'await')) j = skipCallableTrivia(body, j + 5)
+      if (body.charCodeAt(j) === 40) {
+        const close = findMatchingBracket(body, j, '(', ')')
+        if (close !== -1) {
+          let h = skipCallableTrivia(body, j + 1)
+          const kwLen = wordAt(body, h, 'const') ? 5 : wordAt(body, h, 'let') ? 3 : wordAt(body, h, 'var') ? 3 : wordAt(body, h, 'using') ? 5 : 0
+          if (kwLen > 0) {
+            h = skipCallableTrivia(body, h + kwLen)
+            const header = body.slice(h, close)
+            let depth = 0
+            let semiPos = -1
+            let ofInPos = -1
+            let k = 0
+            while (k < header.length) {
+              const hc = header.charCodeAt(k)
+              if (hc === 34 || hc === 39 || hc === 96) {
+                k = skipQuotedValue(header, k, hc)
+                continue
+              }
+              if (hc === 40 || hc === 91 || hc === 123 || hc === 60) depth++
+              else if (hc === 41 || hc === 93 || hc === 125 || hc === 62) depth--
+              else if (depth === 0) {
+                if (hc === 59) { semiPos = k; break }
+                if (wordAt(header, k, 'of') || wordAt(header, k, 'in')) { ofInPos = k; break }
+              }
+              k++
+            }
+            if (ofInPos !== -1) {
+              collectBindingNames(header.slice(0, ofInPos), names)
+            }
+            else {
+              const initClause = semiPos === -1 ? header : header.slice(0, semiPos)
+              for (const decl of parseArrayElements(initClause)) {
+                let d = decl.trim()
+                let ddepth = 0
+                for (let idx = 0; idx < d.length; idx++) {
+                  const dc = d[idx]
+                  if (dc === '(' || dc === '[' || dc === '{' || dc === '<') ddepth++
+                  else if (dc === ')' || dc === ']' || dc === '}' || dc === '>') ddepth--
+                  else if (ddepth === 0 && (dc === '=' || dc === ':')) {
+                    d = d.slice(0, idx).trim()
+                    break
+                  }
+                }
+                collectBindingNames(d, names)
+              }
+            }
+          }
+          i = close + 1
+          continue
+        }
+      }
+    }
+    else if (wordAt(body, i, 'catch')) {
+      const j = skipCallableTrivia(body, i + 5)
+      if (body.charCodeAt(j) === 40) {
+        const close = findMatchingBracket(body, j, '(', ')')
+        if (close !== -1) {
+          let param = body.slice(j + 1, close).trim()
+          let depth = 0
+          for (let idx = 0; idx < param.length; idx++) {
+            const pc = param[idx]
+            if (pc === '(' || pc === '[' || pc === '{' || pc === '<') depth++
+            else if (pc === ')' || pc === ']' || pc === '}' || pc === '>') depth--
+            else if (depth === 0 && pc === ':') {
+              param = param.slice(0, idx).trim()
+              break
+            }
+          }
+          collectBindingNames(param, names)
+          i = close + 1
+          continue
+        }
+      }
+    }
+    i++
+  }
+  for (const name of names) {
+    if (!parameterTypes.has(name)) parameterTypes.set(name, 'unknown')
+  }
+}
+
 /** Infer `Generator<Y, R, unknown>` / `AsyncGenerator<Y, R, unknown>` from top-level `yield` and `return` statements. */
 export function inferGeneratorBodyReturnType(
   body: string,
@@ -1271,6 +1424,7 @@ export function inferGeneratorBodyReturnType(
   assertedType?: (type: string, position: number) => string,
 ): string {
   const parameterTypes = collectParameterTypes(parameters, classExpression)
+  collectHeaderLocalBindings(body, parameterTypes)
   const yieldTypes: string[] = []
   let hasBareYield = false
   let i = 0
