@@ -98,7 +98,7 @@ fn skipTrivia(source: []const u8, start: usize) usize {
 /// Whether `source` can hold a module augmentation, `declare module '<name>'`
 /// with any whitespace or comments between the words. Text in a string or a
 /// comment can match too; only a source that cannot match skips the lexer.
-fn mayAugmentModule(source: []const u8) bool {
+pub fn mayAugmentModule(source: []const u8) bool {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, source, from, "declare")) |found| {
         from = found + 7;

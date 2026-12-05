@@ -507,16 +507,22 @@ const ReadCtx = struct {
     input_dir_fd: c_int,
     tasks: []FileTask,
     failures: []?anyerror,
+    has_potential_augmentation: *std.atomic.Value(bool),
 };
 
 /// Sources outlive the workers and are released with the process, so they
 /// come from the thread-safe C allocator instead of the setup arena.
 fn readWorkerFn(ctx: ReadCtx) void {
+    var local_aug = false;
     for (ctx.tasks, ctx.failures) |*task, *failure| {
         task.source = readProjectSource(std.heap.c_allocator, ctx.input_dir_fd, task.input_name_z) catch |err| {
             failure.* = err;
             continue;
         };
+        if (!local_aug and !ctx.has_potential_augmentation.load(.monotonic) and augmentation_graph.mayAugmentModule(task.source)) {
+            local_aug = true;
+            ctx.has_potential_augmentation.store(true, .monotonic);
+        }
     }
 }
 
@@ -627,18 +633,21 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
         }
     }
 
-    // The standalone CLI owns source snapshots and its activation graph. Do not
-    // plan one set of bytes and then re-read another set in worker threads.
-    const source_root = try platform.realPath(sa, project_dir);
-    const graph_files = try sa.alloc(augmentation_graph.File, tasks.len);
     // Every source is read exactly once, before planning, on as many threads
-    // as the emission below uses.
+    // as the emission below uses. Workers also pre-screen for `declare module '...'`
+    // in parallel so augmentation-free projects skip path resolution and graph setup.
     const thread_count = projectThreadCount(filenames.len);
+    var has_potential_augmentation = std.atomic.Value(bool).init(false);
     {
         const read_contexts = try sa.alloc(ReadCtx, thread_count);
         for (read_contexts, 0..) |*ctx, part| {
             const range = partitionRange(tasks.len, thread_count, part);
-            ctx.* = .{ .input_dir_fd = input_dir_fd, .tasks = tasks[range.start..range.end], .failures = failures[range.start..range.end] };
+            ctx.* = .{
+                .input_dir_fd = input_dir_fd,
+                .tasks = tasks[range.start..range.end],
+                .failures = failures[range.start..range.end],
+                .has_potential_augmentation = &has_potential_augmentation,
+            };
         }
         try platform.runOnThreads(ReadCtx, readWorkerFn, sa, read_contexts);
     }
@@ -652,39 +661,43 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
             return err;
         }
     }
-    for (tasks, filenames, 0..) |task, filename, index| {
-        graph_files[index] = .{ .path = try std.fs.path.resolveAlloc(sa, &.{ source_root, filename }), .source = task.source };
-    }
-    var failed_source: ?[]const u8 = null;
-    const required = augmentation_graph.plan(sa, graph_files, .{ .isolated_declarations = isolated_declarations, .failure_file = &failed_source }) catch |err| {
-        if (failed_source) |path| {
-            writeErr("error: ");
-            writeErr(path);
-            writeErr(": ");
-            writeErr(@errorName(err));
-            writeErr("\n");
+    if (has_potential_augmentation.load(.monotonic)) {
+        const source_root = try platform.realPath(sa, project_dir);
+        const graph_files = try sa.alloc(augmentation_graph.File, tasks.len);
+        for (tasks, filenames, 0..) |task, filename, index| {
+            graph_files[index] = .{ .path = try std.fs.path.resolveAlloc(sa, &.{ source_root, filename }), .source = task.source };
         }
-        return err;
-    };
-    for (tasks, graph_files, required) |*task, file, imports| {
-        if (imports.len == 0) continue;
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(file.source, &digest, .{});
-        const hash = try sa.alloc(u8, 64);
-        const hex = "0123456789abcdef";
-        for (digest, 0..) |byte, index| {
-            hash[index * 2] = hex[byte >> 4];
-            hash[index * 2 + 1] = hex[byte & 15];
+        var failed_source: ?[]const u8 = null;
+        const required = augmentation_graph.plan(sa, graph_files, .{ .isolated_declarations = isolated_declarations, .failure_file = &failed_source }) catch |err| {
+            if (failed_source) |path| {
+                writeErr("error: ");
+                writeErr(path);
+                writeErr(": ");
+                writeErr(@errorName(err));
+                writeErr("\n");
+            }
+            return err;
+        };
+        for (tasks, graph_files, required) |*task, file, imports| {
+            if (imports.len == 0) continue;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(file.source, &digest, .{});
+            const hash = try sa.alloc(u8, 64);
+            const hex = "0123456789abcdef";
+            for (digest, 0..) |byte, index| {
+                hash[index * 2] = hex[byte >> 4];
+                hash[index * 2 + 1] = hex[byte & 15];
+            }
+            task.context = try module_specifiers.fromWire(.{
+                .version = 1,
+                .moduleSpecifierMode = "preserve",
+                .sourceFile = file.path,
+                .outputFile = std.mem.span(task.output_name_z),
+                .sourceHash = hash,
+                .rewrites = &.{},
+                .augmentationImports = imports,
+            }, file.source);
         }
-        task.context = try module_specifiers.fromWire(.{
-            .version = 1,
-            .moduleSpecifierMode = "preserve",
-            .sourceFile = file.path,
-            .outputFile = std.mem.span(task.output_name_z),
-            .sourceHash = hash,
-            .rewrites = &.{},
-            .augmentationImports = imports,
-        }, file.source);
     }
 
     // Emit and write on the same number of threads.
