@@ -47,7 +47,7 @@ pub fn namespaceHeaderIsAmbient(s: *Scanner, start: usize, end: usize) bool {
 pub fn deferClassInitializer(s: *Scanner, initializer: []const u8, binding: bool) ![]const u8 {
     var marker = try std.fmt.allocPrint(s.allocator, "__dtsx_constructor_field_{d}__", .{s.constructor_fields.items.len});
     if (!s.constructor_marker_names_loaded) {
-        if (std.mem.indexOf(u8, s.source, "__dtsx_constructor_field_") != null) {
+        if (s.hasDtsxPrefix() and ch.indexOf(s.source, "__dtsx_constructor_field_", 0) != null) {
             for (try s.sourceTokens()) |token| {
                 const name = s.source[token.start..token.end];
                 if (token.kind == .word and std.mem.startsWith(u8, name, "__dtsx_constructor_field_")) try s.occupied_constructor_markers.put(s.allocator, name, {});
@@ -267,11 +267,11 @@ pub fn deferReturn(s: *Scanner, body: []const u8, parameters: []const u8, generi
     const pending = s.class_returns orelse return null;
     if (!s.member_return_marker_checked) {
         s.member_return_marker_checked = true;
-        s.has_member_return_marker = std.mem.indexOf(u8, s.source, "__dtsx_member_return_") != null;
+        s.has_member_return_marker = s.hasDtsxPrefix() and ch.indexOf(s.source, "__dtsx_member_return_", 0) != null;
     }
     var marker = try std.fmt.allocPrint(s.allocator, "__dtsx_member_return_{d}__", .{pending.items.len});
     if (s.has_member_return_marker) {
-        while (std.mem.indexOf(u8, s.source, marker) != null) marker = try std.fmt.allocPrint(s.allocator, "{s}_", .{marker});
+        while (ch.indexOf(s.source, marker, 0) != null) marker = try std.fmt.allocPrint(s.allocator, "{s}_", .{marker});
     }
     try pending.append(.{ .marker = marker, .body = body, .parameters = parameters, .generics = generics, .is_async = is_async, .is_static = s.class_receiver_static });
     return marker;

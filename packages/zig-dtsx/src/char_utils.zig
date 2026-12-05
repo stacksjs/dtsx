@@ -59,7 +59,24 @@ pub inline fn isIdentChar(ch: u8) bool {
 /// End of a `//` comment whose text starts at `from`: the next LF or CR (a
 /// lone CR is a line terminator too), or the end of `source`.
 pub inline fn lineCommentEnd(source: []const u8, from: usize) usize {
-    return std.mem.indexOfAnyPos(u8, source, from, "\r\n") orelse source.len;
+    if (from >= source.len) return source.len;
+    const lf_vec: @Vector(16, u8) = @splat(CH_LF);
+    const cr_vec: @Vector(16, u8) = @splat(CH_CR);
+    var i = from;
+    while (i + 16 <= source.len) {
+        const chunk: @Vector(16, u8) = source[i..][0..16].*;
+        const match_mask = (chunk == lf_vec) | (chunk == cr_vec);
+        if (@reduce(.Or, match_mask)) {
+            const bits: u16 = @bitCast(match_mask);
+            return i + @ctz(bits);
+        }
+        i += 16;
+    }
+    while (i < source.len) : (i += 1) {
+        const c = source[i];
+        if (c == CH_LF or c == CH_CR) return i;
+    }
+    return source.len;
 }
 
 /// Check if a character is a digit (0-9)

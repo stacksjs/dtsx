@@ -754,7 +754,7 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
         while (names.next()) |name| {
             try context.functions.put(name.*, {});
             var inferred_name: []const u8 = "__dtsx_call_result";
-            while (std.mem.indexOf(u8, source, inferred_name) != null) inferred_name = try std.fmt.allocPrint(allocator, "{s}_", .{inferred_name});
+            while (ch.indexOf(source, inferred_name, 0) != null) inferred_name = try std.fmt.allocPrint(allocator, "{s}_", .{inferred_name});
             const call_type = try std.fmt.allocPrint(allocator, "(typeof {s}) extends (...args: never[]) => infer {s} ? {s} : never", .{ name.*, inferred_name, inferred_name });
             try context.local_calls.put(name.*, .{ .type = call_type, .flow = call_type });
         }
@@ -788,7 +788,7 @@ pub fn inferDeclarationValueAliasesWithImports(allocator: std.mem.Allocator, sou
             if (oneOf(piece, &.{ "{", "(", "[" })) depth += 1 else if (oneOf(piece, &.{ "}", ")", "]" })) depth -= 1;
         }
         var inferred_name: []const u8 = "__dtsx_call_result";
-        while (std.mem.indexOf(u8, source, inferred_name) != null) inferred_name = try std.fmt.allocPrint(allocator, "{s}_", .{inferred_name});
+        while (ch.indexOf(source, inferred_name, 0) != null) inferred_name = try std.fmt.allocPrint(allocator, "{s}_", .{inferred_name});
         for (ordered.items) |entry| {
             if (entry.kind != .function_decl or entry.generics.len > 0 or counts.get(entry.name) != 1) continue;
             const call_type = try std.fmt.allocPrint(allocator, "(typeof {s}) extends (...args: never[]) => infer {s} ? {s} : never", .{ entry.name, inferred_name, inferred_name });

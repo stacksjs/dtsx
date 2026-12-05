@@ -1,4 +1,5 @@
 const std = @import("std");
+const ch = @import("char_utils.zig");
 const scanner = @import("scanner.zig");
 const syntax = @import("module_specifiers.zig");
 const emitter = @import("emitter.zig");
@@ -38,10 +39,11 @@ pub const Scope = struct {
         const root = self.root orelse return null;
         const alloc = root.allocator;
         if (self.helper == null) {
+            const has_prefix = root.hasDtsxPrefix();
             while (true) {
                 const name = try std.fmt.allocPrint(alloc, "__dtsx_return_{d}", .{root.class_helper_counter});
                 root.class_helper_counter += 1;
-                if (std.mem.indexOf(u8, root.source, name) == null) {
+                if (!has_prefix or ch.indexOf(root.source, name, 0) == null) {
                     self.helper = name;
                     break;
                 }

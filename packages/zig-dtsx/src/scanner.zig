@@ -69,6 +69,7 @@ pub const Scanner = struct {
     constructor_marker_names_loaded: bool = false,
     member_return_marker_checked: bool = false,
     has_member_return_marker: bool = false,
+    has_dtsx_prefix: ?bool = null,
     /// Start offset of the class member being read, for lazy `@defaultValue` doc extraction.
     member_start_pos: ?usize = null,
     class_receiver_static: bool = false,
@@ -724,11 +725,23 @@ pub const Scanner = struct {
         return self.pos > 0 and self.source[self.pos - 1] == ch.CH_EQUAL;
     }
 
+    /// Cached SIMD check for whether the source contains any `__dtsx_` identifier
+    /// so synthetic helper name generation avoids repeated whole-file scans.
+    pub fn hasDtsxPrefix(self: *Scanner) bool {
+        if (self.has_dtsx_prefix) |cached| return cached;
+        const found = ch.indexOf(self.source, "__dtsx_", 0) != null;
+        self.has_dtsx_prefix = found;
+        return found;
+    }
+
     /// Find matching closing bracket, respecting nesting and strings/comments.
-    /// Uses SIMD to skip 16 "boring" bytes (alphanumeric/spaces) at a time.
+    /// Uses 32-byte unrolled SIMD gated by `@reduce(.Or, ...)` to avoid ARM64
+    /// NEON `@bitCast` overhead on boring chunks.
     pub fn findMatchingClose(self: *Scanner, open: u8, close: u8) usize {
         var depth: usize = 1;
-        self.pos += 1; // skip opening
+        const src = self.source;
+        const len = self.len;
+        var pos = self.pos + 1; // skip opening
 
         const open_vec: @Vector(16, u8) = @splat(open);
         const close_vec: @Vector(16, u8) = @splat(close);
@@ -737,58 +750,84 @@ pub const Scanner = struct {
         const btick_vec: @Vector(16, u8) = @splat(ch.CH_BACKTICK);
         const slash_vec: @Vector(16, u8) = @splat(ch.CH_SLASH);
 
-        while (self.pos < self.len) {
-            // SIMD fast-skip: skip 16 bytes at a time, jumping directly to the
-            // first structural byte via @ctz when one is found.
-            while (self.pos + 16 <= self.len) {
-                const chunk: @Vector(16, u8) = self.source[self.pos..][0..16].*;
+        while (pos < len) {
+            // 32-byte unrolled SIMD fast-skip: a single `@reduce(.Or, ...)`
+            // skips 32 boring bytes with no bitmask materialization.
+            while (pos + 32 <= len) {
+                const chunk0: @Vector(16, u8) = src[pos..][0..16].*;
+                const chunk1: @Vector(16, u8) = src[pos + 16 ..][0..16].*;
+                const hit0 = (chunk0 == open_vec) | (chunk0 == close_vec) |
+                    (chunk0 == squote_vec) | (chunk0 == dquote_vec) |
+                    (chunk0 == btick_vec) | (chunk0 == slash_vec);
+                const hit1 = (chunk1 == open_vec) | (chunk1 == close_vec) |
+                    (chunk1 == squote_vec) | (chunk1 == dquote_vec) |
+                    (chunk1 == btick_vec) | (chunk1 == slash_vec);
+                if (@reduce(.Or, hit0 | hit1)) {
+                    if (@reduce(.Or, hit0)) {
+                        const mask0: u16 = @bitCast(hit0);
+                        pos += @ctz(mask0);
+                    } else {
+                        const mask1: u16 = @bitCast(hit1);
+                        pos += 16 + @ctz(mask1);
+                    }
+                    break;
+                }
+                pos += 32;
+            }
+            if (pos + 16 <= len and pos + 32 > len) {
+                const chunk: @Vector(16, u8) = src[pos..][0..16].*;
                 const interesting = (chunk == open_vec) |
                     (chunk == close_vec) |
                     (chunk == squote_vec) |
                     (chunk == dquote_vec) |
                     (chunk == btick_vec) |
                     (chunk == slash_vec);
-                const mask: u16 = @bitCast(interesting);
-                if (mask == 0) {
-                    self.pos += 16;
+                if (@reduce(.Or, interesting)) {
+                    const mask: u16 = @bitCast(interesting);
+                    pos += @ctz(mask);
                 } else {
-                    self.pos += @ctz(mask);
-                    break;
+                    pos += 16;
+                    continue;
                 }
             }
-            if (self.pos >= self.len) break;
+            if (pos >= len) break;
 
-            const c = self.source[self.pos];
+            const c = src[pos];
 
             // Handle string/comment/template delimiters
             if (c == ch.CH_SQUOTE or c == ch.CH_DQUOTE) {
+                self.pos = pos;
                 self.skipString(c);
+                pos = self.pos;
                 continue;
             }
             if (c == ch.CH_BACKTICK) {
+                self.pos = pos;
                 self.skipTemplateLiteral();
+                pos = self.pos;
                 continue;
             }
-            if (c == ch.CH_SLASH and self.pos + 1 < self.len) {
-                // Inline slash handling — avoid skipNonCode overhead
-                const next = self.source[self.pos + 1];
+            if (c == ch.CH_SLASH and pos + 1 < len) {
+                const next = src[pos + 1];
                 if (next == ch.CH_SLASH) {
-                    self.pos = @min(ch.lineCommentEnd(self.source, self.pos + 2) + 1, self.len);
+                    pos = @min(ch.lineCommentEnd(src, pos + 2) + 1, len);
                     continue;
                 }
                 if (next == ch.CH_STAR) {
-                    const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
+                    const end_idx = ch.indexOf(src, "*/", pos + 2);
                     if (end_idx) |e| {
-                        self.pos = e + 2;
+                        pos = e + 2;
                     } else {
                         self.pending_error = error.InvalidContext;
-                        self.pos = self.len;
-                        return self.pos;
+                        self.pos = len;
+                        return len;
                     }
                     continue;
                 }
+                self.pos = pos;
                 if (self.isRegexStart()) {
                     self.skipRegex();
+                    pos = self.pos;
                     continue;
                 }
             }
@@ -797,19 +836,21 @@ pub const Scanner = struct {
                 depth += 1;
             } else if (c == close) {
                 // Don't match > that's part of =>
-                if (close == ch.CH_RANGLE and self.pos > 0 and self.source[self.pos - 1] == ch.CH_EQUAL) {
-                    self.pos += 1;
+                if (close == ch.CH_RANGLE and pos > 0 and src[pos - 1] == ch.CH_EQUAL) {
+                    pos += 1;
                     continue;
                 }
                 depth -= 1;
                 if (depth == 0) {
-                    self.pos += 1;
-                    return self.pos;
+                    pos += 1;
+                    self.pos = pos;
+                    return pos;
                 }
             }
-            self.pos += 1;
+            pos += 1;
         }
-        return self.pos;
+        self.pos = pos;
+        return pos;
     }
 
     /// Skip one runtime statement without consuming a declaration after its block.
@@ -907,13 +948,12 @@ pub const Scanner = struct {
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_DQUOTE))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_BACKTICK))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_SLASH)));
-                    const mask: u16 = @bitCast(interesting);
-                    if (mask == 0) {
-                        self.pos += 16;
-                    } else {
+                    if (@reduce(.Or, interesting)) {
+                        const mask: u16 = @bitCast(interesting);
                         self.pos += @ctz(mask);
                         break;
                     }
+                    self.pos += 16;
                 }
             } else {
                 // At depth 0: also look for ; \n \r (statement terminators)
@@ -933,13 +973,12 @@ pub const Scanner = struct {
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_SEMI))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_LF))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_CR)));
-                    const mask: u16 = @bitCast(interesting);
-                    if (mask == 0) {
-                        self.pos += 16;
-                    } else {
+                    if (@reduce(.Or, interesting)) {
+                        const mask: u16 = @bitCast(interesting);
                         self.pos += @ctz(mask);
                         break;
                     }
+                    self.pos += 16;
                 }
             }
             if (self.pos >= self.len) break;
@@ -1583,13 +1622,12 @@ const CandidateWords = struct {
                         3 => (chunk == v0) | (chunk == v1) | (chunk == v2),
                         else => (chunk == v0) | (chunk == v1) | (chunk == v2) | (chunk == v3),
                     };
-                    const mask: u16 = @bitCast(interesting);
-                    if (mask == 0) {
-                        i += 16;
-                    } else {
+                    if (@reduce(.Or, interesting)) {
+                        const mask: u16 = @bitCast(interesting);
                         i += @ctz(mask);
                         break;
                     }
+                    i += 16;
                 }
                 if (i >= text.len) break;
                 if (!self.filter.hasFirstByte(text[i]) or (i > 0 and module_syntax.ident_char_table[text[i - 1]])) {

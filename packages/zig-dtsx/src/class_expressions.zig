@@ -1,4 +1,5 @@
 const std = @import("std");
+const ch = @import("char_utils.zig");
 const syntax = @import("module_specifiers.zig");
 const scanner = @import("scanner.zig");
 const extractors = @import("extractors.zig");
@@ -13,10 +14,11 @@ pub fn resolve(root: *scanner.Scanner, expression: []const u8) Error!?[]const u8
     defer root.allocator.free(tokens);
     if (tokens.len == 0 or tokens[0].kind != .word or !std.mem.eql(u8, source[tokens[0].start..tokens[0].end], "class")) return null;
     var helper: []const u8 = undefined;
+    const has_prefix = root.hasDtsxPrefix();
     while (true) {
         helper = try std.fmt.allocPrint(root.allocator, "__dtsx_class_{d}", .{root.class_helper_counter});
         root.class_helper_counter += 1;
-        if (std.mem.indexOf(u8, root.source, helper) == null) break;
+        if (!has_prefix or ch.indexOf(root.source, helper, 0) == null) break;
     }
     const candidate = if (tokens.len > 1) source[tokens[1].start..tokens[1].end] else "";
     const named = tokens.len > 1 and tokens[1].kind == .word and !std.mem.eql(u8, candidate, "extends") and !std.mem.eql(u8, candidate, "implements");

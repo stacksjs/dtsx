@@ -445,9 +445,11 @@ fn extractDefaultExpression(s: *Scanner, stmt_start: usize, expression_start: us
     }
 
     var helper_name: []const u8 = "__dtsx_default_export__";
-    var suffix: usize = 1;
-    while (std.mem.indexOf(u8, s.source, helper_name) != null) : (suffix += 1) {
-        helper_name = try std.fmt.allocPrint(s.allocator, "__dtsx_default_export_{d}__", .{suffix});
+    if (s.hasDtsxPrefix()) {
+        var suffix: usize = 1;
+        while (ch.indexOf(s.source, helper_name, 0) != null) : (suffix += 1) {
+            helper_name = try std.fmt.allocPrint(s.allocator, "__dtsx_default_export_{d}__", .{suffix});
+        }
     }
     // An asserted expression declares its contract: `hcl() as (t: number) => string`.
     // A dotted name is queried as written: `typeof namespace.value`.

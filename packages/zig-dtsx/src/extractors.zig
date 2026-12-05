@@ -2103,13 +2103,12 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_DQUOTE))) |
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_BACKTICK))) |
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_SLASH)));
-                                const mask: u16 = @bitCast(interesting);
-                                if (mask == 0) {
-                                    s.pos += 16;
-                                } else {
+                                if (@reduce(.Or, interesting)) {
+                                    const mask: u16 = @bitCast(interesting);
                                     s.pos += @ctz(mask);
                                     break;
                                 }
+                                s.pos += 16;
                             }
                         } else {
                             while (s.pos + 16 <= s.len) {
@@ -2130,13 +2129,12 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_COMMA))) |
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_LF))) |
                                     (chunk == @as(@Vector(16, u8), @splat(ch.CH_CR)));
-                                const mask: u16 = @bitCast(interesting);
-                                if (mask == 0) {
-                                    s.pos += 16;
-                                } else {
+                                if (@reduce(.Or, interesting)) {
+                                    const mask: u16 = @bitCast(interesting);
                                     s.pos += @ctz(mask);
                                     break;
                                 }
+                                s.pos += 16;
                             }
                         }
                         if (s.pos >= s.len) break;
