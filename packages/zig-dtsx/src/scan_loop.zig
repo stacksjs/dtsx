@@ -13,7 +13,10 @@ pub fn scanMainLoop(s: *Scanner) !void {
     while (s.pos < s.len and s.pending_error == null) {
         s.skipWhitespaceAndComments();
         if (s.pos >= s.len) break;
-        if (s.skipRuntimeStatement()) continue;
+        if (s.skipRuntimeStatement()) {
+            s.has_unknown_top_level_stmt = true;
+            continue;
+        }
 
         const stmt_start = s.pos;
         const ch0 = s.source[s.pos];
@@ -22,24 +25,35 @@ pub fn scanMainLoop(s: *Scanner) !void {
             // Combined dispatch for both 'i'-keywords ("import" / "interface") —
             // saves an extra first-char check vs the previous separate branches.
             if (s.matchWord("import")) {
-                const decl = ext.extractImport(s, stmt_start);
-                try s.declarations.append(decl);
+                const after_import = s.peekAfterWord("import");
+                if (after_import == '(' or after_import == '.') {
+                    s.has_unknown_top_level_stmt = true;
+                    s.pos += 6;
+                    s.skipToStatementEnd();
+                } else {
+                    s.external_module = true;
+                    const decl = ext.extractImport(s, stmt_start);
+                    try s.declarations.append(decl);
+                }
             } else if (s.matchWord("interface")) {
                 const decl = ext.extractInterface(s, stmt_start, false);
                 s.putNonExportedType(decl.name, decl);
             } else {
+                s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
                 s.skipToStatementEnd();
             }
         } else if (ch0 == 'e') {
             // Combined dispatch for "export" / "enum".
             if (s.matchWord("export")) {
+                s.external_module = true;
                 try handleExport(s, stmt_start);
             } else if (s.matchWord("enum")) {
                 const decl = ext.extractEnum(s, stmt_start, false, false);
                 s.putNonExportedType(decl.name, decl);
                 try s.declarations.append(decl);
             } else {
+                s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
                 s.skipToStatementEnd();
             }
@@ -62,6 +76,7 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     const decl = ext.extractFunction(s, stmt_start, false, true, false);
                     if (decl) |d| try s.putNonExportedFunction(d);
                 } else {
+                    s.has_unknown_top_level_stmt = true;
                     s.skipToStatementEnd();
                 }
             } else if (s.matchWord("abstract")) {
@@ -72,9 +87,11 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     s.putNonExportedType(decl.name, decl);
                     try s.declarations.append(decl);
                 } else {
+                    s.has_unknown_top_level_stmt = true;
                     s.skipToStatementEnd();
                 }
             } else {
+                s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
                 s.skipToStatementEnd();
             }
@@ -99,6 +116,7 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     for (decls) |decl| s.putNonExportedType(decl.name, decl);
                 }
             } else {
+                s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
                 s.skipToStatementEnd();
             }
@@ -138,6 +156,7 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
                 }
             } else {
+                s.has_unknown_top_level_stmt = true;
                 s.pos += 1;
                 s.skipToStatementEnd();
             }

@@ -55,6 +55,7 @@ pub const Scanner = struct {
     keep_comments: bool,
     isolated_declarations: bool,
     external_module: bool = false,
+    has_unknown_top_level_stmt: bool = false,
     pending_error: ?anyerror = null,
     binding_name_counter: usize = 0,
     inference_sources: []const module_syntax.InferenceSource = &.{},
@@ -218,7 +219,13 @@ pub const Scanner = struct {
                     // Block comment — `*/` is two specific bytes; the SIMD
                     // first-byte scan in indexOf handles this efficiently.
                     const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
-                    self.pos = if (end_idx) |e| e + 2 else self.len;
+                    if (end_idx) |e| {
+                        self.pos = e + 2;
+                    } else {
+                        self.pending_error = error.InvalidContext;
+                        self.pos = self.len;
+                        return;
+                    }
                     continue;
                 }
             }
@@ -259,11 +266,17 @@ pub const Scanner = struct {
                 return;
             }
             if (c == ch.CH_BACKSLASH) {
+                if (pos + 1 >= len) {
+                    self.pending_error = error.InvalidContext;
+                    self.pos = len;
+                    return;
+                }
                 pos += 2; // skip escaped character
                 continue;
             }
             pos += 1;
         }
+        self.pending_error = error.InvalidContext;
         self.pos = len;
     }
 
@@ -312,12 +325,29 @@ pub const Scanner = struct {
             if (pos >= len) break;
             const c = src[pos];
             if (c == ch.CH_BACKSLASH) {
+                if (pos + 1 >= len) {
+                    self.pending_error = error.InvalidContext;
+                    self.pos = len;
+                    return;
+                }
                 pos += 2; // skip escaped char
                 continue;
             }
             if (c == ch.CH_BACKTICK and depth == 0) {
                 self.pos = pos + 1;
                 return;
+            }
+            if (depth > 0 and (c == ch.CH_SQUOTE or c == ch.CH_DQUOTE)) {
+                self.pos = pos;
+                self.skipString(c);
+                pos = self.pos;
+                continue;
+            }
+            if (depth > 0 and c == ch.CH_BACKTICK) {
+                self.pos = pos;
+                self.skipTemplateLiteral();
+                pos = self.pos;
+                continue;
             }
             if (c == ch.CH_DOLLAR and pos + 1 < len and src[pos + 1] == ch.CH_LBRACE) {
                 pos += 2;
@@ -336,6 +366,7 @@ pub const Scanner = struct {
             }
             pos += 1;
         }
+        self.pending_error = error.InvalidContext;
         self.pos = len;
     }
 
@@ -369,7 +400,12 @@ pub const Scanner = struct {
             }
             if (next == ch.CH_STAR) {
                 const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
-                self.pos = if (end_idx) |e| e + 2 else self.len;
+                if (end_idx) |e| {
+                    self.pos = e + 2;
+                } else {
+                    self.pending_error = error.InvalidContext;
+                    self.pos = self.len;
+                }
                 return true;
             }
             if (self.isRegexStart()) {
@@ -452,7 +488,13 @@ pub const Scanner = struct {
                 }
                 if (next == ch.CH_STAR) {
                     const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
-                    self.pos = if (end_idx) |e| e + 2 else self.len;
+                    if (end_idx) |e| {
+                        self.pos = e + 2;
+                    } else {
+                        self.pending_error = error.InvalidContext;
+                        self.pos = saved;
+                        return true;
+                    }
                     continue;
                 }
             }
@@ -498,7 +540,74 @@ pub const Scanner = struct {
         }
         if (!line_break) return false;
 
-        const items = try self.sourceTokens();
+        // Check what follows the line break first: if it's a continuation token,
+        // we can return false without inspecting the preceding token at all.
+        if (look < self.len) {
+            // Calls, element access, tags, operators and assertions can continue a
+            // complete operand across a line break. A bare identifier cannot.
+            if (std.mem.indexOfScalar(u8, ".?:)]},+-*/%<>=&|^`([", self.source[look]) != null) return false;
+            const words = [_][]const u8{ "as", "satisfies", "instanceof", "in" };
+            for (words) |word| {
+                if (look + word.len <= self.len and std.mem.eql(u8, self.source[look .. look + word.len], word) and
+                    (look + word.len == self.len or !ch.isIdentChar(self.source[look + word.len]))) return false;
+            }
+        }
+
+        // Fast path: inspect the last token in initializer_start..self.pos without
+        // forcing whole-file tokenization when no comments/slashes interfere.
+        if (self.source_tokens == null) {
+            var end = self.pos;
+            while (end > initializer_start and ch.isWhitespace(self.source[end - 1])) end -= 1;
+            if (end == initializer_start) return false;
+            const last_ch = self.source[end - 1];
+            const line_start = if (std.mem.lastIndexOfScalar(u8, self.source[initializer_start..end], '\n')) |nl|
+                initializer_start + nl + 1
+            else
+                initializer_start;
+            const may_have_comment = last_ch == '/' or std.mem.indexOf(u8, self.source[line_start..end], "//") != null;
+            if (!may_have_comment) {
+                if (completed_operand_end != null and end == completed_operand_end.?) return true;
+                if (last_ch == '\'' or last_ch == '"' or last_ch == '`' or last_ch == '}' or last_ch == ']' or last_ch == ')' or (last_ch >= '0' and last_ch <= '9')) return true;
+                if (ch.isIdentChar(last_ch)) {
+                    var word_start = end - 1;
+                    while (word_start > initializer_start and ch.isIdentChar(self.source[word_start - 1])) word_start -= 1;
+                    const word = self.source[word_start..end];
+                    const is_op_word = switch (word[0]) {
+                        'a' => std.mem.eql(u8, word, "as") or std.mem.eql(u8, word, "await"),
+                        'i' => std.mem.eql(u8, word, "in") or std.mem.eql(u8, word, "instanceof"),
+                        'o' => std.mem.eql(u8, word, "of"),
+                        'n' => std.mem.eql(u8, word, "new"),
+                        't' => std.mem.eql(u8, word, "typeof"),
+                        'k' => std.mem.eql(u8, word, "keyof"),
+                        'e' => std.mem.eql(u8, word, "extends"),
+                        's' => std.mem.eql(u8, word, "satisfies"),
+                        'r' => std.mem.eql(u8, word, "return"),
+                        'y' => std.mem.eql(u8, word, "yield"),
+                        'v' => std.mem.eql(u8, word, "void"),
+                        else => false,
+                    };
+                    return !is_op_word;
+                }
+                return std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_ch) == null;
+            }
+            // Fallback: tokenize only the initializer slice rather than the entire source.
+            const slice = self.source[initializer_start..self.pos];
+            const slice_items = try module_syntax.tokenizeDeclarationSyntax(self.allocator, slice);
+            defer self.allocator.free(slice_items);
+            if (slice_items.len == 0) return false;
+            const last = slice_items[slice_items.len - 1];
+            const last_text = slice[last.start..last.end];
+            const complete_operand = completed_operand_end != null and (initializer_start + last.end) == completed_operand_end.?;
+            if (!complete_operand and last.kind == .punctuation and last_text.len == 1 and
+                std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_text[0]) != null) return false;
+            if (last.kind == .word) {
+                const operators = [_][]const u8{ "as", "in", "of", "new", "typeof", "keyof", "extends", "instanceof", "satisfies", "await", "return", "yield", "void" };
+                for (operators) |operator| if (std.mem.eql(u8, last_text, operator)) return false;
+            }
+            return true;
+        }
+
+        const items = self.source_tokens.?;
         var low: usize = 0;
         var high = items.len;
         while (low < high) {
@@ -514,15 +623,6 @@ pub const Scanner = struct {
         if (last.kind == .word) {
             const operators = [_][]const u8{ "as", "in", "of", "new", "typeof", "keyof", "extends", "instanceof", "satisfies", "await", "return", "yield", "void" };
             for (operators) |operator| if (std.mem.eql(u8, last_text, operator)) return false;
-        }
-        if (look >= self.len) return true;
-        // Calls, element access, tags, operators and assertions can continue a
-        // complete operand across a line break. A bare identifier cannot.
-        if (std.mem.indexOfScalar(u8, ".?:)]},+-*/%<>=&|^`([", self.source[look]) != null) return false;
-        const words = [_][]const u8{ "as", "satisfies", "instanceof", "in" };
-        for (words) |word| {
-            if (look + word.len <= self.len and std.mem.eql(u8, self.source[look .. look + word.len], word) and
-                (look + word.len == self.len or !ch.isIdentChar(self.source[look + word.len]))) return false;
         }
         return true;
     }
@@ -627,7 +727,13 @@ pub const Scanner = struct {
                 }
                 if (next == ch.CH_STAR) {
                     const end_idx = ch.indexOf(self.source, "*/", self.pos + 2);
-                    self.pos = if (end_idx) |e| e + 2 else self.len;
+                    if (end_idx) |e| {
+                        self.pos = e + 2;
+                    } else {
+                        self.pending_error = error.InvalidContext;
+                        self.pos = self.len;
+                        return self.pos;
+                    }
                     continue;
                 }
                 if (self.isRegexStart()) {
@@ -1013,9 +1119,23 @@ pub const Scanner = struct {
         return tokens;
     }
 
+    fn hasFunctionDeclaration(self: *const Scanner) bool {
+        if (self.non_exported_function_groups.count() > 0) return true;
+        for (self.declarations.items) |d| {
+            if (d.kind == .function_decl) return true;
+        }
+        if (self.non_exported_types_inited) {
+            var it = self.non_exported_types.valueIterator();
+            while (it.next()) |d| {
+                if (d.kind == .function_decl) return true;
+            }
+        }
+        return false;
+    }
+
     /// Scan TypeScript source and extract all declarations
     pub fn scan(self: *Scanner) !ScanResult {
-        self.external_module = declaration_refs.isExternalModuleTokens(self.source, try self.sourceTokens());
+        if (self.len > std.math.maxInt(u32)) return error.InvalidContext;
         // Skip UTF-8 BOM (EF BB BF). Check exact bytes — the previous `>= 0xEF`
         // guard was over-permissive, accepting non-BOM high bytes only to fall
         // through the strict triple-check.
@@ -1035,7 +1155,9 @@ pub const Scanner = struct {
             while (groups.next()) |group| removeOverloadImplementations(group);
         }
 
-        try @import("function_properties.zig").attach(self.allocator, self.source, try self.sourceTokens(), self.declarations.items, &self.non_exported_types, &self.non_exported_function_groups);
+        if (self.has_unknown_top_level_stmt and self.hasFunctionDeclaration()) {
+            try @import("function_properties.zig").attach(self.allocator, self.source, try self.sourceTokens(), self.declarations.items, &self.non_exported_types, &self.non_exported_function_groups);
+        }
         try @import("enum_declarations.zig").attach(self.allocator, self.declarations.items, &self.non_exported_types);
         try @import("computed_keys.zig").attach(self.allocator, self.declarations.items, &self.non_exported_types);
         if (self.isolated_declarations) {
@@ -1043,7 +1165,7 @@ pub const Scanner = struct {
         } else {
             var imports = try @import("semantic_context.zig").importedFunctions(self);
             defer imports.deinit();
-            try value_inference.inferDeclarationValueAliasesWithImports(self.allocator, self.source, try self.sourceTokens(), self.declarations.items, &self.non_exported_types, &imports);
+            try value_inference.inferDeclarationValueAliasesWithImports(self.allocator, self.source, self.source_tokens, self.declarations.items, &self.non_exported_types, &imports);
         }
 
         // Resolve referenced non-exported types from the surviving public signatures.
