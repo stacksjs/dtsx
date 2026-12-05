@@ -159,7 +159,13 @@ fn isJsxExpression(value: []const u8) bool {
     while (tag_end < expression.len and isJsxTagNameChar(expression[tag_end])) tag_end += 1;
     const tag_name = expression[1..tag_end];
     if (tag_name.len == 0 or tag_end >= expression.len) return false;
-    const delimiter = expression[tag_end];
+    var after_tag = tag_end;
+    if (expression[after_tag] == '<') {
+        const close_type_args = findMatchingBracket(expression, after_tag, '<', '>') orelse return false;
+        after_tag = close_type_args + 1;
+        if (after_tag >= expression.len) return false;
+    }
+    const delimiter = expression[after_tag];
     if (!ch.isWhitespace(delimiter) and delimiter != '>' and delimiter != '/') return false;
     if (ch.endsWith(expression, "/>")) return true;
 

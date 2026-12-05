@@ -124,7 +124,13 @@ function isJsxExpression(value: string): boolean {
   let tagEnd = 2
   while (tagEnd < expression.length && isJsxTagNameChar(expression.charCodeAt(tagEnd))) tagEnd++
   const tagName = expression.slice(1, tagEnd)
-  const delimiter = expression.charCodeAt(tagEnd)
+  let afterTag = tagEnd
+  if (afterTag < expression.length && expression.charCodeAt(afterTag) === 60) {
+    const closeTypeArgs = findMatchingBracket(expression, afterTag, '<', '>')
+    if (closeTypeArgs === -1) return false
+    afterTag = closeTypeArgs + 1
+  }
+  const delimiter = expression.charCodeAt(afterTag)
   if (delimiter > 32 && delimiter !== 62 && delimiter !== 47) return false
   if (expression.endsWith('/>')) return true
 
