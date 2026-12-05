@@ -27,7 +27,7 @@ export function assertNever(value: never, message?: string): never {
 
 export async function writeToFile(filePath: string, content: string, lineEnding: 'lf' | 'crlf' | 'auto' = 'lf'): Promise<void> {
   // Normalize line endings to LF and ensure trailing newline
-  let normalized = content.replace(/\r\n/g, '\n')
+  let normalized = content.includes('\r') ? content.replace(/\r\n/g, '\n') : content
   if (!normalized.endsWith('\n')) {
     normalized += '\n'
   }

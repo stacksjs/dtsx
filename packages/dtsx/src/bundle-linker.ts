@@ -156,11 +156,11 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
   }
 
   while (i < n) {
-    const c = text[i]
+    const c = text.charCodeAt(i)
     if (inTemplate) {
-      if (c === '\\') { i += 2; continue }
-      if (c === '`') { inTemplate = false; i++; continue }
-      if (c === '$' && text[i + 1] === '{') {
+      if (c === 92 /* \ */) { i += 2; continue }
+      if (c === 96 /* ` */) { inTemplate = false; i++; continue }
+      if (c === 36 /* $ */ && text.charCodeAt(i + 1) === 123 /* { */) {
         templates.push(depth)
         depth++
         inTemplate = false
@@ -170,42 +170,47 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
       i++
       continue
     }
-    if (c === '/' && text[i + 1] === '*') {
-      const end = text.indexOf('*/', i + 2)
-      i = end === -1 ? n : end + 2
-      continue
+    if (c === 47 /* / */) {
+      const next = text.charCodeAt(i + 1)
+      if (next === 42 /* * */) {
+        const end = text.indexOf('*/', i + 2)
+        i = end === -1 ? n : end + 2
+        continue
+      }
+      if (next === 47 /* / */) {
+        const end = text.indexOf('\n', i)
+        i = end === -1 ? n : end
+        continue
+      }
     }
-    if (c === '/' && text[i + 1] === '/') {
-      const end = text.indexOf('\n', i)
-      i = end === -1 ? n : end
-      continue
-    }
-    if (c === '\'' || c === '"') {
+    if (c === 39 /* ' */ || c === 34 /* " */) {
       i++
-      while (i < n && text[i] !== c && text[i] !== '\n') {
-        if (text[i] === '\\') i++
+      while (i < n) {
+        const sc = text.charCodeAt(i)
+        if (sc === c || sc === 10) break
+        if (sc === 92 /* \ */) i++
         i++
       }
       i++
       continue
     }
-    if (c === '`') { inTemplate = true; i++; continue }
-    if (c === '(' || c === '[' || c === '{') { depth++; i++; continue }
-    if (c === ')' || c === ']' || c === '}') {
+    if (c === 96 /* ` */) { inTemplate = true; i++; continue }
+    if (c === 40 /* ( */ || c === 91 /* [ */ || c === 123 /* { */) { depth++; i++; continue }
+    if (c === 41 /* ) */ || c === 93 /* ] */ || c === 125 /* } */) {
       depth--
-      if (templates.length > 0 && c === '}' && depth === templates[templates.length - 1]) {
+      if (templates.length > 0 && c === 125 && depth === templates[templates.length - 1]) {
         templates.pop()
         inTemplate = true
       }
       i++
       continue
     }
-    if (depth === 0 && c === ';') {
+    if (depth === 0 && c === 59 /* ; */) {
       flush(i + 1)
       i++
       continue
     }
-    if (depth === 0 && c === '\n') {
+    if (depth === 0 && c === 10 /* \n */) {
       if (i + 1 < n && isStmtStartChar(text.charCodeAt(i + 1))) flush(i + 1)
       i++
       continue
@@ -366,20 +371,65 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
   return info
 }
 
+const MEMBER_MODIFIERS = new Set([
+  'readonly', 'static', 'public', 'protected', 'private', 'abstract', 'override', 'accessor', 'get', 'set', 'async', 'declare',
+])
+
+const renameFilterCache = new WeakMap<Map<string, string>, { firstAscii: Uint8Array, hasNonAscii: boolean, minLen: number, maxLen: number }>()
+
+function hasAnyRenamedIdentifier(text: string, renames: Map<string, string>): boolean {
+  if (renames.size <= 16) {
+    for (const key of renames.keys()) {
+      if (text.includes(key)) return true
+    }
+    return false
+  }
+  let filter = renameFilterCache.get(renames)
+  if (!filter) {
+    const firstAscii = new Uint8Array(128)
+    let hasNonAscii = false
+    let minLen = Number.POSITIVE_INFINITY
+    let maxLen = 0
+    for (const key of renames.keys()) {
+      if (key.length === 0) continue
+      const c = key.charCodeAt(0)
+      if (c < 128) firstAscii[c] = 1
+      else hasNonAscii = true
+      if (!hasNonAscii) {
+        for (let k = 1; k < key.length; k++) {
+          if (key.charCodeAt(k) >= 128) { hasNonAscii = true; break }
+        }
+      }
+      if (key.length < minLen) minLen = key.length
+      if (key.length > maxLen) maxLen = key.length
+    }
+    filter = { firstAscii, hasNonAscii, minLen, maxLen }
+    renameFilterCache.set(renames, filter)
+  }
+  const { firstAscii, hasNonAscii, minLen, maxLen } = filter
+  if (hasNonAscii) return true
+  const n = text.length
+  if (n < minLen) return false
+  for (let i = 0; i < n; ) {
+    const c = text.charCodeAt(i)
+    if (!isIdentStartCode(c)) { i++; continue }
+    const start = i++
+    while (i < n && isIdentPartCode(text.charCodeAt(i))) i++
+    const len = i - start
+    if (len >= minLen && len <= maxLen && firstAscii[c] === 1) {
+      if (renames.has(text.slice(start, i))) return true
+    }
+  }
+  return false
+}
+
 /**
  * Rename identifier references in declaration text. Strings, comments,
  * qualified-name members (`a.b`) and property or parameter names (`{ b: T }`,
  * `(b: T)`) are left alone.
  */
 export function renameIdentifiers(text: string, renames: Map<string, string>): string {
-  if (renames.size === 0) return text
-  if (renames.size <= 16) {
-    let anyMatch = false
-    for (const key of renames.keys()) {
-      if (text.includes(key)) { anyMatch = true; break }
-    }
-    if (!anyMatch) return text
-  }
+  if (renames.size === 0 || !hasAnyRenamedIdentifier(text, renames)) return text
   const hasGenerics = text.includes('<')
   const hasNamespace = text.includes('namespace') || text.includes('module')
   const hasBacktick = text.includes('`')
@@ -494,9 +544,6 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
     }
   }
 
-  const MEMBER_MODIFIERS = new Set([
-    'readonly', 'static', 'public', 'protected', 'private', 'abstract', 'override', 'accessor', 'get', 'set', 'async', 'declare',
-  ])
   let out = ''
   let chunkStart = 0
   let i = 0

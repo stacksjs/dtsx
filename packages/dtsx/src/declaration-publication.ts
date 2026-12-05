@@ -241,8 +241,16 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
       const target = backupTargets[i]
       const current = backupStats[i]
       if (!current || !sameIdentity(current, target.existing!)) throw new Error(`Declaration output changed before commit: ${target.path}`)
-      await rename(target.path, target.backup)
-      backups.push(target)
+    }
+    for (let i = 0; i < backupTargets.length; i += STAGE_BATCH) {
+      const chunk = backupTargets.slice(i, i + STAGE_BATCH)
+      const results = await Promise.allSettled(chunk.map(target => rename(target.path, target.backup)))
+      let firstError: unknown
+      for (let j = 0; j < results.length; j++) {
+        if (results[j].status === 'fulfilled') backups.push(chunk[j])
+        else if (firstError === undefined) firstError = (results[j] as PromiseRejectedResult).reason
+      }
+      if (firstError !== undefined) throw firstError
     }
 
     const commitTargets: PublicationTarget[] = []
@@ -268,10 +276,17 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
       for (const s of batchStats) commitStats.push(s)
     }
     for (let i = 0; i < commitTargets.length; i++) {
-      const target = commitTargets[i]
-      if (commitStats[i]) throw new Error(`Declaration output appeared during commit: ${target.path}`)
-      await rename(target.staged!, target.path)
-      installed.push({ path: target.path, identity: target.stagedIdentity! })
+      if (commitStats[i]) throw new Error(`Declaration output appeared during commit: ${commitTargets[i].path}`)
+    }
+    for (let i = 0; i < commitTargets.length; i += STAGE_BATCH) {
+      const chunk = commitTargets.slice(i, i + STAGE_BATCH)
+      const results = await Promise.allSettled(chunk.map(target => rename(target.staged!, target.path)))
+      let firstError: unknown
+      for (let j = 0; j < results.length; j++) {
+        if (results[j].status === 'fulfilled') installed.push({ path: chunk[j].path, identity: chunk[j].stagedIdentity! })
+        else if (firstError === undefined) firstError = (results[j] as PromiseRejectedResult).reason
+      }
+      if (firstError !== undefined) throw firstError
     }
     committed = true
     try { await removeTransaction() }

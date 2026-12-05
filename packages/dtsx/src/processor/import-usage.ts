@@ -17,14 +17,26 @@ export function analyzeDeclarationImportUsage(declarations: readonly Declaration
     else if (declaration.kind !== 'unknown') {
       parts.push(declaration.text)
       if (declaration.kind === 'variable') {
-        if (declaration.typeAnnotation) parts.push(declaration.typeAnnotation)
-        else if (declaration.value) parts.push(processVariableDeclaration(declaration, false))
+        if (declaration.typeAnnotation && !declaration.text) parts.push(declaration.typeAnnotation)
+        else if (!declaration.typeAnnotation && declaration.value) parts.push(processVariableDeclaration(declaration, false))
       }
     }
   }
   const referenceText = parts.join('\n')
   const usedItems = new Set<string>()
   if (names.size > 0) {
+    const firstAscii = new Uint8Array(128)
+    let hasNonAscii = false
+    let minLen = Number.POSITIVE_INFINITY
+    let maxLen = 0
+    for (const name of names) {
+      if (name.length === 0) continue
+      const c = name.charCodeAt(0)
+      if (c < 128) firstAscii[c] = 1
+      else hasNonAscii = true
+      if (name.length < minLen) minLen = name.length
+      if (name.length > maxLen) maxLen = name.length
+    }
     let inTemplate = false
     let braceDepth = 0
     const templateDepths: number[] = []
@@ -80,10 +92,13 @@ export function analyzeDeclarationImportUsage(declarations: readonly Declaration
       if (!isIdentStart(ch)) { index++; continue }
       const start = index++
       while (index < referenceText.length && isIdentChar(referenceText.charCodeAt(index))) index++
-      const word = referenceText.slice(start, index)
-      if (names.has(word)) {
-        usedItems.add(word)
-        if (usedItems.size >= names.size) break
+      const len = index - start
+      if (len >= minLen && len <= maxLen && (ch < 128 ? firstAscii[ch] === 1 : hasNonAscii)) {
+        const word = referenceText.slice(start, index)
+        if (names.has(word)) {
+          usedItems.add(word)
+          if (usedItems.size >= names.size) break
+        }
       }
     }
   }

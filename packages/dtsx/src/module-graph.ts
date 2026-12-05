@@ -10,9 +10,9 @@
  * Graph discovery and rewriting share grammatical module literals, including
  * template substitutions and decoded quoted values, without running an emitter.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { builtinModules } from 'node:module'
-import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { readTextFile } from './compat'
 import { logger } from './logger'
 import { quoteModuleSpecifier, scanModuleReferences } from './module-references'
@@ -66,13 +66,36 @@ function isFile(path: string): boolean {
   }
 }
 
+type DirEntriesCache = Map<string, Set<string> | null>
+
+function getDirEntries(dir: string, cache: DirEntriesCache): Set<string> | null {
+  let entries = cache.get(dir)
+  if (entries !== undefined) return entries
+  try {
+    entries = new Set(readdirSync(dir))
+  }
+  catch {
+    entries = null
+  }
+  cache.set(dir, entries)
+  return entries
+}
+
+function isFileCached(path: string, dirCache?: DirEntriesCache): boolean {
+  if (dirCache) {
+    const entries = getDirEntries(dirname(path), dirCache)
+    if (!entries || !entries.has(basename(path))) return false
+  }
+  return isFile(path)
+}
+
 /**
  * Resolve a relative re-export specifier to an absolute path on disk.
  *
  * Resolves local specifiers to normalized absolute native paths. Bare
  * specifiers (e.g. `react`, `@scope/foo`) return `{ resolved: null }`.
  */
-export function resolveRelativeSpecifier(specifier: string, fromFile: string): ResolveResult {
+export function resolveRelativeSpecifier(specifier: string, fromFile: string, dirCache?: DirEntriesCache): ResolveResult {
   const pathSpecifier = specifier.replace(/[?#].*$/, '')
   const isRel = pathSpecifier.startsWith('./') || pathSpecifier.startsWith('../') || pathSpecifier === '.' || pathSpecifier === '..'
   if (!isRel && !isAbsolute(pathSpecifier)) {
@@ -83,7 +106,7 @@ export function resolveRelativeSpecifier(specifier: string, fromFile: string): R
   const candidate = resolve(baseDir, pathSpecifier)
 
   // 1. Specifier already includes its extension
-  if (isFile(candidate)) {
+  if (isFileCached(candidate, dirCache)) {
     return { resolved: candidate, isRelative: true }
   }
 
@@ -96,23 +119,24 @@ export function resolveRelativeSpecifier(specifier: string, fromFile: string): R
     const baseCandidate = candidate.slice(0, -runtimeExtension.length)
     for (const sourceExtension of sourceExtensions) {
       const sourceCandidate = baseCandidate + sourceExtension
-      if (isFile(sourceCandidate)) return { resolved: sourceCandidate, isRelative: true }
+      if (isFileCached(sourceCandidate, dirCache)) return { resolved: sourceCandidate, isRelative: true }
     }
   }
 
   // 2. Try each known TS extension
   for (const ext of TS_EXTENSIONS) {
     const withExt = candidate + ext
-    if (isFile(withExt)) {
+    if (isFileCached(withExt, dirCache)) {
       return { resolved: withExt, isRelative: true }
     }
   }
 
   // 3. Try as a directory with an index file
-  if (existsSync(candidate)) {
+  const hasDir = dirCache ? getDirEntries(candidate, dirCache) !== null : existsSync(candidate)
+  if (hasDir) {
     for (const ext of TS_EXTENSIONS) {
       const indexPath = join(candidate, `index${ext}`)
-      if (isFile(indexPath)) {
+      if (isFileCached(indexPath, dirCache)) {
         return { resolved: indexPath, isRelative: true }
       }
     }
@@ -180,12 +204,13 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
   const config = await readEffectiveTsconfig(resolve(options.cwd, options.tsconfigPath || 'tsconfig.json'))
   const mappings = Object.entries(config?.paths ?? {})
   const resolutionCache = new Map<string, ResolveResult>()
+  const dirCache: DirEntriesCache = new Map()
   if (mappings.length === 0) {
     const resolveModule: ModuleResolver = (specifier, fromFile) => {
       const key = `${fromFile}\0${specifier}`
       const cached = resolutionCache.get(key)
       if (cached !== undefined) return cached
-      const result = resolveRelativeSpecifier(specifier, fromFile)
+      const result = resolveRelativeSpecifier(specifier, fromFile, dirCache)
       resolutionCache.set(key, result)
       return result
     }
@@ -227,7 +252,7 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
   }
 
   const resolveUncached = (specifier: string, fromFile: string): ResolveResult => {
-    if (specifier.startsWith('.') || isAbsolute(specifier)) return resolveRelativeSpecifier(specifier, fromFile)
+    if (specifier.startsWith('.') || isAbsolute(specifier)) return resolveRelativeSpecifier(specifier, fromFile, dirCache)
     if (specifier.startsWith('node:') || specifier.startsWith('bun:') || builtins.has(specifier))
       return { resolved: null, isRelative: false }
 
@@ -256,7 +281,7 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
       // when a monorepo tsconfig points them at a sibling's source checkout.
       if (targetOwner && isPublicSelfSpecifier(targetOwner, specifier) && !targetOwner.private && targetOwner.directory !== owner?.directory)
         return { resolved: null, isRelative: false }
-      const found = resolveRelativeSpecifier(candidate, fromFile)
+      const found = resolveRelativeSpecifier(candidate, fromFile, dirCache)
       if (!found.resolved) continue
       const actual = realpathSync(found.resolved)
       const withinOutputRoot = options.outputStructure === 'flat' || (existsSync(configuredRoot) && containsPath(realpathSync(configuredRoot), actual))
