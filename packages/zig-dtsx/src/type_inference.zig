@@ -2702,6 +2702,7 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     if (ch.startsWith(trimmed, "Symbol(") or std.mem.eql(u8, trimmed, "Symbol.for")) return "symbol";
 
     if (try inferCallType(alloc, trimmed)) |call_type| return call_type;
+    if (try inferInstantiationExpressionType(alloc, trimmed)) |inst_type| return inst_type;
     // Element and member reads stay unknown, as in the TypeScript emitter: the
     // object may be an undeclared global (`$props['metadata']`), and a
     // declaration cannot query it.
@@ -3554,6 +3555,24 @@ fn nominalConstructor(alloc: std.mem.Allocator, scope: ConstructorScope, name: [
     }
     if (scope.qualified_bindings.get(name)) |binding| return binding == .nominal_class;
     return scope.names.contains(name);
+}
+
+pub fn inferInstantiationExpressionType(alloc: std.mem.Allocator, value: []const u8) InferError!?[]const u8 {
+    const trimmed = trim(value);
+    if (trimmed.len < 4 or trimmed[trimmed.len - 1] != '>') return null;
+    const lt = std.mem.indexOfScalar(u8, trimmed, '<') orelse return null;
+    if (lt == 0) return null;
+    const target = trim(trimmed[0..lt]);
+    if (!isEntityName(target)) return null;
+    const root = target[0 .. std.mem.indexOfScalar(u8, target, '.') orelse target.len];
+    for ([_][]const u8{ "new", "typeof", "void", "delete", "await", "return", "yield", "throw", "class", "function", "case", "in", "instanceof", "true", "false", "null" }) |kw| {
+        if (std.mem.eql(u8, root, kw)) return null;
+    }
+    var reader = try @import("initializer_type_spans.zig").Reader.initOwned(alloc, trimmed);
+    defer reader.deinit();
+    const span = (try reader.read(lt, 0, null)) orelse return null;
+    if (!span.complete_operand or span.parameters or span.end != trimmed.len) return null;
+    return try std.fmt.allocPrint(alloc, "typeof {s}{s}", .{ target, trimmed[lt..span.end] });
 }
 
 pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope: ?ConstructorScope) InferError![]const u8 {

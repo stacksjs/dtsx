@@ -367,6 +367,9 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   const callType = inferCallType(trimmed)
   if (callType !== null) return callType
 
+  const instType = inferInstantiationExpressionType(trimmed)
+  if (instType !== null) return instType
+
   // Conditional expressions (`cond ? a : b`) become the union of their branch types.
   const questionIdx = findTopLevelToken(trimmed, '?', 0)
   if (questionIdx !== -1 && questionIdx + 1 < trimmed.length && trimmed[questionIdx + 1] !== '?' && trimmed[questionIdx + 1] !== '.') {
@@ -441,6 +444,23 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Other expressions (method calls, property access, etc.)
   return 'unknown'
+}
+
+const INSTANTIATION_KEYWORDS = new Set(['new', 'typeof', 'void', 'delete', 'await', 'return', 'yield', 'throw', 'class', 'function', 'case', 'in', 'instanceof', 'true', 'false', 'null'])
+
+export function inferInstantiationExpressionType(value: string): string | null {
+  const trimmed = value.trim()
+  if (trimmed.length < 4 || !trimmed.endsWith('>')) return null
+  const lt = trimmed.indexOf('<')
+  if (lt <= 0) return null
+  const target = trimmed.slice(0, lt).trim()
+  if (!isEntityName(target)) return null
+  const dot = target.indexOf('.')
+  const root = dot === -1 ? target : target.slice(0, dot)
+  if (INSTANTIATION_KEYWORDS.has(root)) return null
+  const span = createInitializerTypeReader(trimmed)(lt, 0)
+  if (!span || !span.completeOperand || span.parameters || span.end !== trimmed.length) return null
+  return `typeof ${target}${trimmed.slice(lt, span.end)}`
 }
 
 function unionOfTypes(left: string, right: string): string {

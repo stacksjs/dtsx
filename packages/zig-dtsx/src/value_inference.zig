@@ -561,7 +561,8 @@ pub fn inferDeclarationCallTypes(allocator: std.mem.Allocator, declarations: []D
 
 fn inferDeclarationCallType(allocator: std.mem.Allocator, entry: *Declaration) !void {
     if (entry.kind != .variable_decl or entry.type_annotation.len > 0) return;
-    if (try type_inf.inferCallType(allocator, entry.value)) |call| {
+    const candidate = (try type_inf.inferCallType(allocator, entry.value)) orelse (try type_inf.inferInstantiationExpressionType(allocator, entry.value));
+    if (candidate) |call| {
         const inferred = try type_inf.inferNarrowType(allocator, entry.value, false, false, 0);
         if (std.mem.eql(u8, call, inferred)) {
             entry.inferred_type = call;
