@@ -2727,6 +2727,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     classFrames.push(frame)
     const members: string[] = []
     const privateMembers = new Set<string>()
+    let ctorOverloadSigs = 0
+    let methodOverloadSigs: Set<string> | undefined
 
     while (pos < len) {
       skipWhitespaceAndComments()
@@ -2838,13 +2840,20 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         // Parameter properties participate in class identity and public shape.
         extractParamProperties(rawParams, members)
 
-        // Skip constructor body
+        // Skip constructor body; strip implementation signature when overloads precede it.
+        let hasBody = false
         if (pos < len && source.charCodeAt(pos) === CH_LBRACE) {
+          hasBody = true
           findMatchingClose(CH_LBRACE, CH_RBRACE)
         }
         else if (pos < len && source.charCodeAt(pos) === CH_SEMI) {
           pos++
         }
+
+        if (hasBody && ctorOverloadSigs > 0)
+          continue
+        if (!hasBody)
+          ctorOverloadSigs++
 
         const dtsParams = buildDtsParams(rawParams)
         members.push(isPrivate ? '  private constructor();' : `  ${isProtected ? 'protected ' : ''}constructor${dtsParams};`)
@@ -2895,7 +2904,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
         else {
           // 'get' is used as a method name
-          handleMethodOrProperty('get', modPrefix, isStatic, isReadonly, isAsync, output)
+          if (!isPrivate) methodOverloadSigs ??= new Set<string>()
+          handleMethodOrProperty('get', modPrefix, isStatic, isReadonly, isAsync, output, isPrivate ? undefined : methodOverloadSigs)
         }
       }
       else if (matchWord('set')) {
@@ -2929,7 +2939,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           output.push(`${modPrefix}set ${memberName}${dtsParams};`)
         }
         else {
-          handleMethodOrProperty('set', modPrefix, isStatic, isReadonly, isAsync, output)
+          if (!isPrivate) methodOverloadSigs ??= new Set<string>()
+          handleMethodOrProperty('set', modPrefix, isStatic, isReadonly, isAsync, output, isPrivate ? undefined : methodOverloadSigs)
         }
       }
       else {
@@ -2940,7 +2951,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const memberName = readMemberName()
         if (!memberName) { skipClassMember(); continue }
 
-        handleMethodOrPropertyAfterName(memberName, modPrefix, isStatic, isReadonly, isGenerator, isAbstract, isAsync, output)
+        if (!isPrivate) methodOverloadSigs ??= new Set<string>()
+        handleMethodOrPropertyAfterName(memberName, modPrefix, isStatic, isReadonly, isGenerator, isAbstract, isAsync, output, isPrivate ? undefined : methodOverloadSigs)
       }
     }
 
@@ -3009,13 +3021,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   }
 
   /** Handle a method or property after we know it starts with a name-like word */
-  function handleMethodOrProperty(nameWord: string, modPrefix: string, isStatic: boolean, isReadonly: boolean, isAsync: boolean, members: string[]): void {
-    handleMethodOrPropertyAfterName(nameWord, modPrefix, isStatic, isReadonly, false, false, isAsync, members)
+  function handleMethodOrProperty(nameWord: string, modPrefix: string, isStatic: boolean, isReadonly: boolean, isAsync: boolean, members: string[], methodOverloadSigs?: Set<string>): void {
+    handleMethodOrPropertyAfterName(nameWord, modPrefix, isStatic, isReadonly, false, false, isAsync, members, methodOverloadSigs)
   }
 
   /** Handle method or property after reading the member name */
-  // eslint-disable-next-line pickier/no-unused-vars -- `isAbstract` is positional; the callers pass it and `isAsync` follows it
-  function handleMethodOrPropertyAfterName(memberName: string, modPrefix: string, isStatic: boolean, isReadonly: boolean, isGenerator: boolean, isAbstract: boolean, isAsync: boolean, members: string[]): void {
+  function handleMethodOrPropertyAfterName(memberName: string, modPrefix: string, isStatic: boolean, isReadonly: boolean, isGenerator: boolean, isAbstract: boolean, isAsync: boolean, members: string[], methodOverloadSigs?: Set<string>): void {
     const leadingComments = memberLeadingComments
     memberLeadingComments = undefined
     skipWhitespaceAndComments()
@@ -3065,6 +3076,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       if (pos < len && source.charCodeAt(pos) === CH_LBRACE) {
         const bodyStart = pos + 1
         findMatchingClose(CH_LBRACE, CH_RBRACE)
+        if (methodOverloadSigs?.has(isStatic ? `static:${memberName}` : memberName))
+          return
         // As for functions: an unannotated method returns what its body does,
         // in isolated mode too, rather than being declared `void` unread.
         if (!hasExplicitReturnType && !isGenerator) {
@@ -3072,8 +3085,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           retType = inferFunctionBodyReturnType(inferredBody, isAsync, rawParams, value => scopedMemberExpression(value, isStatic))
         }
       }
-      else if (pos < len && source.charCodeAt(pos) === CH_SEMI) {
-        pos++
+      else {
+        if (pos < len && source.charCodeAt(pos) === CH_SEMI) {
+          pos++
+        }
+        if (!isAbstract && methodOverloadSigs) {
+          methodOverloadSigs.add(isStatic ? `static:${memberName}` : memberName)
+        }
       }
 
       const dtsParams = buildDtsParams(rawParams)

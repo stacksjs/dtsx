@@ -2218,6 +2218,9 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     }
     var private_members = std.StringHashMap(void).init(s.allocator);
     defer private_members.deinit();
+    var ctor_overload_sigs: usize = 0;
+    var method_overload_sigs: ?std.StringHashMap(void) = null;
+    defer if (method_overload_sigs) |*map| map.deinit();
 
     while (s.pos < s.len) {
         s.skipWhitespaceAndComments();
@@ -2386,12 +2389,17 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             // Extract parameter properties
             try extractParamProperties(s, raw_params, &members);
 
-            // Skip constructor body
+            // Skip constructor body; strip implementation signature when overloads precede it.
+            var has_body = false;
             if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) {
+                has_body = true;
                 _ = s.findMatchingClose(ch.CH_LBRACE, ch.CH_RBRACE);
             } else if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
                 s.pos += 1;
             }
+
+            if (has_body and ctor_overload_sigs > 0) continue;
+            if (!has_body) ctor_overload_sigs += 1;
 
             const dts_params = if (is_private) "()" else buildDtsParams(s, raw_params);
             // Direct alloc — fixed-shape "  constructor<params>;".
@@ -2492,7 +2500,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
                 s.skipClassMember();
                 continue;
             }
-            try handleMethodOrPropertyAfterName(s, member_name, prefix, is_static, is_readonly, is_generator, is_abstract, is_async, output);
+            try handleMethodOrPropertyAfterName(s, member_name, prefix, is_static, is_readonly, is_generator, is_abstract, is_async, output, if (is_private) null else &method_overload_sigs);
         }
     }
 
@@ -2553,10 +2561,9 @@ fn skipAccessorBody(s: *Scanner) void {
 }
 
 /// Handle method or property after reading member name
-fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_prefix: []const u8, is_static: bool, is_readonly: bool, is_generator: bool, is_abstract: bool, is_async: bool, members: *std.array_list.Managed([]const u8)) !void {
+fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_prefix: []const u8, is_static: bool, is_readonly: bool, is_generator: bool, is_abstract: bool, is_async: bool, members: *std.array_list.Managed([]const u8), method_overload_sigs: ?*?std.StringHashMap(void)) !void {
     const member_start_pos = s.member_start_pos;
     s.member_start_pos = null;
-    _ = is_abstract;
     s.skipWhitespaceAndComments();
     if (s.pos >= s.len) return;
 
@@ -2598,6 +2605,12 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
         if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) {
             const body_start = s.pos;
             _ = s.findMatchingClose(ch.CH_LBRACE, ch.CH_RBRACE);
+            if (method_overload_sigs) |sigs_slot| {
+                if (sigs_slot.*) |*sigs| {
+                    const key = if (is_static) try std.fmt.allocPrint(s.allocator, "static:{s}", .{member_name}) else member_name;
+                    if (sigs.contains(key)) return;
+                }
+            }
             // Isolated mode reads an unannotated method's body too, as it does a function's.
             if (!has_explicit_return_type and !is_generator) {
                 const deferred = if (s.isolated_declarations) null else try @import("semantic_context.zig").deferReturn(s, s.source[body_start..s.pos], raw_params, generics, is_async);
@@ -2608,8 +2621,17 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                     ret_type = try type_inf.indentNestedType(s.allocator, if (is_async and !ch.startsWith(inferred, "Promise<")) try std.fmt.allocPrint(s.allocator, "Promise<{s}>", .{inferred}) else inferred);
                 }
             }
-        } else if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
-            s.pos += 1;
+        } else {
+            if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
+                s.pos += 1;
+            }
+            if (!is_abstract) {
+                if (method_overload_sigs) |sigs_slot| {
+                    if (sigs_slot.* == null) sigs_slot.* = std.StringHashMap(void).init(s.allocator);
+                    const key = if (is_static) try std.fmt.allocPrint(s.allocator, "static:{s}", .{member_name}) else member_name;
+                    try sigs_slot.*.?.put(key, {});
+                }
+            }
         }
         const dts_params = buildDtsParams(s, raw_params);
         const opt_mark: []const u8 = if (is_optional) "?" else "";

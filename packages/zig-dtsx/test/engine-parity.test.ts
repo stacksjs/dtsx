@@ -67,6 +67,7 @@ const cases: Array<[string, string, boolean, string]> = [
   ["export default interface and export as namespace", "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib", false, "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib;"],
   ["export equals retains private binding", "const lib = { version: '1.0' }\nexport = lib", false, "/** @defaultValue `{ version: '1.0' }` */\ndeclare const lib: {\n  /** @defaultValue '1.0' */\n  version: string\n};\nexport = lib;"],
   ["export equals retains ambient binding", "declare const lib: { version: string }\ndeclare const unused: number\nexport = lib", false, "declare const lib: { version: string };\nexport = lib;"],
+  ["class constructor and method overloads strip implementations", "export class Converter {\n  constructor(x: string);\n  constructor(x: number);\n  constructor(public raw: string | number) {}\n  static parse(x: string): number;\n  static parse(x: number): string;\n  static parse(x: string | number): string | number { return x }\n  parse(x: boolean): boolean { return x }\n}", false, "export declare class Converter {\n  constructor(x: string);\n  constructor(x: number);\n  public raw: string | number;\n  static parse(x: string): number;\n  static parse(x: number): string;\n  parse(x: boolean): boolean;\n}"],
 ]
 
 describeIf('native and TypeScript engine parity', () => {
