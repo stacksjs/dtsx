@@ -131,7 +131,7 @@ export interface ModuleResolutionOptions {
 export interface ModuleResolver {
   (specifier: string, fromFile: string): ResolveResult
   isPackageLocal?: (fromFile: string, target: string) => boolean
-  cacheKey?: (files: string[]) => string
+  cacheKey?: (files: readonly string[], knownSources?: ReadonlyMap<string, string>, knownRefs?: ReadonlyMap<string, readonly ReExportRef[]>) => string
 }
 
 interface PackageBoundary {
@@ -191,9 +191,9 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
     }
     // Final declaration output depends on resolved targets even without aliases.
     // In particular, an unchanged importer may resolve to a different file kind.
-    resolveModule.cacheKey = files => JSON.stringify(files.map(file => ({
+    resolveModule.cacheKey = (files, knownSources, knownRefs) => JSON.stringify(files.map(file => ({
       file,
-      references: scanReExportSpecifiers(readFileSync(file, 'utf8'), { includeImports: true })
+      references: (knownRefs?.get(file) ?? scanReExportSpecifiers(knownSources?.get(file) ?? readFileSync(file, 'utf8'), { includeImports: true }))
         .map(reference => ({ specifier: reference.specifier, resolution: resolveModule(reference.specifier, file) })),
     })))
     return resolveModule
@@ -286,10 +286,10 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
     const owner = packageAt(fromFile)
     return !!owner && packageAt(target)?.directory === owner.directory && containsPath(owner.directory, realpathSync(target))
   }
-  resolveModule.cacheKey = (files) => {
+  resolveModule.cacheKey = (files, knownSources, knownRefs) => {
     const edges = files.map(file => ({
       file,
-      references: scanReExportSpecifiers(readFileSync(file, 'utf8'), { includeImports: true })
+      references: (knownRefs?.get(file) ?? scanReExportSpecifiers(knownSources?.get(file) ?? readFileSync(file, 'utf8'), { includeImports: true }))
         .map(reference => ({ specifier: reference.specifier, resolution: resolveModule(reference.specifier, file) })),
     }))
     const boundaries = [...new Set(packages.values())].filter((owner): owner is PackageBoundary => owner !== undefined)

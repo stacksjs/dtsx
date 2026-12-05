@@ -153,7 +153,8 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
       for (const file of files) {
         const source = project.sources.get(file) ?? await readTextFile(file)
         functions.set(file, getMonomorphicExports(file, source))
-        for (const reference of scanReExportSpecifiers(source, { includeImports: true })) {
+        const refs = project.reExports.get(file) ?? scanReExportSpecifiers(source, { includeImports: true })
+        for (const reference of refs) {
           const target = resolveSpecifier(reference.specifier, file).resolved
           if (target && !target.split(/[/\\]/).includes('node_modules') && !seen.has(target)) {
             seen.add(target)
@@ -290,7 +291,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
       // Use pre-read source if available, otherwise read from disk
       sourceCode = preReadSource ?? await readTextFile(file)
-      const { content: dtsContent, declarationCount, importCount, exportCount } = await processFileWithStatsFromSource(file, sourceCode, config, pluginManager, typeMapper, project.augmentationImports.get(file), preReadSources, monomorphicExportsCache)
+      const { content: dtsContent, declarationCount, importCount, exportCount } = await processFileWithStatsFromSource(file, sourceCode, config, pluginManager, typeMapper, project.augmentationImports.get(file), preReadSources, monomorphicExportsCache, project.reExports.get(file))
       if (config.bundle) generatedDts.set(file, dtsContent)
 
       let finalDtsContent = dtsContent
@@ -434,7 +435,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   else {
     // Sequential processing (single file or explicitly disabled)
     for (const file of files) {
-      const result = await processSingleFile(file)
+      const result = await processSingleFile(file, preReadSources.get(file))
       updateStats(result)
 
       // Show progress
@@ -689,6 +690,7 @@ async function processFileWithStatsFromSource(
   augmentationImports?: ReadonlySet<string>,
   knownSources?: ReadonlyMap<string, string>,
   monomorphicExportsCache?: Map<string, ReturnType<typeof monomorphicExportedFunctions>>,
+  knownRefs?: ReadonlyArray<{ specifier: string, kind: string, isTypeOnly: boolean }>,
 ): Promise<{ content: string, declarationCount: number, importCount: number, exportCount: number }> {
   // Run onBeforeFile hooks (may modify source)
   let processedSource = sourceCode
@@ -714,7 +716,10 @@ async function processFileWithStatsFromSource(
       if (!exported.some(fn => fn.isDefault || processedSource.includes(fn.name))) return
       inferenceSources.set(specifier, depSource)
     }
-    for (const reference of scanReExportSpecifiers(processedSource, { includeImports: true })) {
+    const refs = (knownRefs && processedSource === sourceCode)
+      ? knownRefs
+      : scanReExportSpecifiers(processedSource, { includeImports: true })
+    for (const reference of refs) {
       if (reference.kind !== 'import' || reference.isTypeOnly) continue
       const resolved = resolver(reference.specifier, filePath).resolved
       if (!resolved || resolved.split(/[/\\]/).includes('node_modules')) continue

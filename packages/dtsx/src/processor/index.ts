@@ -199,14 +199,14 @@ export function processDeclarations(
         else if (usedNamedCount > 0) {
           importStatement += `{ ${usedNamedStr} }`
         }
-        const sourceLiteral = getImportSourceLiteral(imp.text)
+        const sourceLiteral = parsed.sourceLiteral ?? getImportSourceLiteral(imp.text)
         if (!sourceLiteral) throw new Error('Cannot locate a grammatical module literal in the import declaration')
         const attrSuffix = parsed.attributes ? ` ${parsed.attributes}` : ''
         importStatement += ` from ${sourceLiteral}${attrSuffix};`
         processedImports.push(importStatement)
       }
       else if (context.augmentationImports?.has(parsed.source)) {
-        const literal = getImportSourceLiteral(imp.text)
+        const literal = parsed.sourceLiteral ?? getImportSourceLiteral(imp.text)
         if (!literal) throw new Error('Cannot locate an augmentation import module literal')
         const attrSuffix = parsed.attributes ? ` ${parsed.attributes}` : ''
         processedImports.push(`import ${literal}${attrSuffix};`)

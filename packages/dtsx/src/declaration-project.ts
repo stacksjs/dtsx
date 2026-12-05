@@ -2,7 +2,7 @@
  * Shared read-only declaration project planning, output layout and resolved
  * reference decisions. Planning never cleans, caches or publishes outputs.
  */
-import type { ModuleResolver, ReachabilityResult } from './module-graph'
+import type { ModuleResolver, ReachabilityResult, ReExportRef } from './module-graph'
 import type { DtsGenerationConfig } from './types'
 import { existsSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, relative, resolve } from 'node:path'
@@ -18,6 +18,7 @@ export interface DeclarationProjectPlan {
   readonly resolver: ModuleResolver
   readonly reachability: ReachabilityResult | null
   readonly sources: ReadonlyMap<string, string>
+  readonly reExports: ReadonlyMap<string, readonly ReExportRef[]>
   readonly augmentationImports: ReadonlyMap<string, ReadonlySet<string>>
   /** Read the resolution fingerprint only when the caller needs a cache key. */
   getResolutionFingerprint: () => string | undefined
@@ -103,8 +104,9 @@ export async function planDeclarationProject(
     resolver: resolveSpecifier,
     reachability: reExportReachability,
     sources: augmentationReachability.sources,
+    reExports: augmentationReachability.reExports,
     augmentationImports,
-    getResolutionFingerprint: () => JSON.stringify({ resolution: resolveSpecifier.cacheKey?.(files), augmentations: augmentationFingerprint }),
+    getResolutionFingerprint: () => JSON.stringify({ resolution: resolveSpecifier.cacheKey?.(files, augmentationReachability.sources, augmentationReachability.reExports), augmentations: augmentationFingerprint }),
   })
 }
 

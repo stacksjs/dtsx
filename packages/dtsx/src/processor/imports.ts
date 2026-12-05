@@ -39,6 +39,8 @@ export interface ParsedImport {
   isImportEquals?: boolean
   /** Trailing import attributes clause (`with { ... }` or `assert { ... }`) */
   attributes?: string
+  /** Original quoted module specifier literal (avoids re-scanning imp.text) */
+  sourceLiteral?: string
 }
 
 function extractTrailingImportAttributes(importText: string, specifierEnd: number): string | undefined {
@@ -120,11 +122,127 @@ function splitImportItems(source: string): string[] {
   return result
 }
 
+function parseSimpleNamedItems(namedPart: string, isTypeOnly: boolean): ImportItem[] {
+  const namedItems: ImportItem[] = []
+  let pos = 0
+  while (pos <= namedPart.length) {
+    const comma = namedPart.indexOf(',', pos)
+    const end = comma === -1 ? namedPart.length : comma
+    const item = namedPart.slice(pos, end).trim()
+    pos = end + 1
+    if (!item) {
+      if (comma === -1) break
+      continue
+    }
+    const itemIsTypeOnly = item.startsWith('type ') && !item.slice(5).trimStart().startsWith('as ')
+    const cleanItem = itemIsTypeOnly ? item.slice(5).trim() : item
+    const asIndex = cleanItem.lastIndexOf(' as ')
+    const originalName = asIndex !== -1 ? cleanItem.slice(0, asIndex).trim() : cleanItem
+    const name = asIndex !== -1 ? cleanItem.slice(asIndex + 4).trim() : cleanItem
+    namedItems.push({
+      name,
+      originalName,
+      isTypeOnly: isTypeOnly || itemIsTypeOnly,
+      isDefault: false,
+    })
+    if (comma === -1) break
+  }
+  return namedItems
+}
+
 /**
  * Parse an import statement with detailed type-only information for each item
  * Handles: import type { X }, import { type X, Y }, import * as X, etc.
  */
 export function parseImportDetailed(rawImportText: string): ParsedImport | null {
+  // Zero-tokenization fast path for clean imports without comments, escapes, or `require(...)`.
+  if (!rawImportText.includes('/*') && !rawImportText.includes('//') && !rawImportText.includes('\\') && !rawImportText.includes('require')) {
+    const trimmed = rawImportText.trim()
+    if (trimmed.startsWith('import')) {
+      const noSemi = trimmed.endsWith(';') ? trimmed.slice(0, -1).trimEnd() : trimmed
+      // Locate module specifier quote immediately after `from` (before any trailing `with`/`assert` block).
+      let specEnd = noSemi.length
+      let attributes: string | undefined
+      if (noSemi.endsWith('}')) {
+        // Possible trailing `with { ... }` or `assert { ... }`
+        const openAttr = noSemi.lastIndexOf('{')
+        if (openAttr !== -1) {
+          const beforeAttr = noSemi.slice(0, openAttr).trimEnd()
+          const attrKw = beforeAttr.endsWith('with') ? 'with' : beforeAttr.endsWith('assert') ? 'assert' : ''
+          if (attrKw) {
+            const kwStart = beforeAttr.length - attrKw.length
+            if (kwStart === 0 || !/[\w$]/.test(beforeAttr[kwStart - 1])) {
+              attributes = noSemi.slice(kwStart).trim()
+              specEnd = kwStart
+              while (specEnd > 0 && noSemi.charCodeAt(specEnd - 1) <= 32) specEnd--
+            }
+          }
+        }
+      }
+      const q = specEnd > 0 ? noSemi.charCodeAt(specEnd - 1) : 0
+      if (q === 39 /* ' */ || q === 34 /* " */) {
+        const quoteStart = noSemi.lastIndexOf(q === 39 ? '\'' : '"', specEnd - 2)
+        if (quoteStart !== -1) {
+          const sourceLiteral = noSemi.slice(quoteStart, specEnd)
+          const source = noSemi.slice(quoteStart + 1, specEnd - 1)
+          let beforeQuote = quoteStart
+          while (beforeQuote > 0 && noSemi.charCodeAt(beforeQuote - 1) <= 32) beforeQuote--
+          if (beforeQuote >= 4 && noSemi.slice(beforeQuote - 4, beforeQuote) === 'from' && (beforeQuote === 4 || !/[\w$]/.test(noSemi[beforeQuote - 5]))) {
+            let importPart = noSemi.slice(0, beforeQuote - 4).trim()
+            if (importPart.startsWith('import')) {
+              const afterImp = importPart.slice(6)
+              if (afterImp.length > 0 && (afterImp.charCodeAt(0) <= 32 || afterImp.charCodeAt(0) === 123 || afterImp.charCodeAt(0) === 42)) {
+                importPart = afterImp.trim()
+                let isTypeOnly = false
+                if (importPart.startsWith('type') && importPart.length > 4 && (importPart.charCodeAt(4) <= 32 || importPart.charCodeAt(4) === 123 || importPart.charCodeAt(4) === 42)) {
+                  const afterType = importPart.slice(4).trim()
+                  if (!afterType.startsWith(',') && afterType.length > 0) {
+                    isTypeOnly = true
+                    importPart = afterType
+                  }
+                }
+                if (!isTypeOnly && importPart.startsWith('defer') && importPart.length > 5 && importPart.charCodeAt(5) <= 32) {
+                  const afterDefer = importPart.slice(5).trim()
+                  if (afterDefer.startsWith('*')) importPart = afterDefer
+                }
+                const braceStart = importPart.indexOf('{')
+                const braceEnd = braceStart !== -1 ? importPart.lastIndexOf('}') : -1
+                if (braceStart === -1) {
+                  const nsIdx = importPart.indexOf('* as ')
+                  if (nsIdx !== -1) {
+                    const namespaceName = importPart.slice(nsIdx + 5).trim()
+                    const beforeNs = importPart.slice(0, nsIdx).trim()
+                    const defaultName = (beforeNs.endsWith(',') ? beforeNs.slice(0, -1).trim() : beforeNs) || null
+                    return { defaultName, namedItems: [], source, sourceLiteral, isTypeOnly, isNamespace: true, namespaceName, attributes }
+                  }
+                  return { defaultName: importPart || null, namedItems: [], source, sourceLiteral, isTypeOnly, isNamespace: false, namespaceName: null, attributes }
+                }
+                if (braceEnd !== -1) {
+                  const namedPart = importPart.slice(braceStart + 1, braceEnd)
+                  // Fall back to tokenizer only if quoted string import names (`"foo" as bar`) appear inside braces.
+                  if (!namedPart.includes('\'') && !namedPart.includes('"')) {
+                    const beforeBrace = importPart.slice(0, braceStart).trim()
+                    const defaultName = beforeBrace.endsWith(',') ? (beforeBrace.slice(0, -1).trim() || null) : null
+                    return {
+                      defaultName,
+                      namedItems: parseSimpleNamedItems(namedPart, isTypeOnly),
+                      source,
+                      sourceLiteral,
+                      isTypeOnly,
+                      isNamespace: false,
+                      namespaceName: null,
+                      attributes,
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   const importText = normalizeImportSyntax(rawImportText)
   const importEquals = parseImportEquals(importText)
   if (importEquals) return {
@@ -145,6 +263,7 @@ export function parseImportDetailed(rawImportText: string): ParsedImport | null 
   if (!reference) return null
   const source = reference.specifier
   const rawRef = rawImportText === importText ? reference : getStaticImportReference(rawImportText)
+  const sourceLiteral = rawRef ? rawImportText.slice(rawRef.start, rawRef.end) : undefined
   const attributes = rawRef ? extractTrailingImportAttributes(rawImportText, rawRef.end) : undefined
 
   // Parse the import part (before 'from')
@@ -177,9 +296,11 @@ export function parseImportDetailed(rawImportText: string): ParsedImport | null 
       defaultName,
       namedItems: [],
       source,
+      sourceLiteral,
       isTypeOnly,
       isNamespace,
       namespaceName,
+      attributes,
     }
   }
 
@@ -233,6 +354,7 @@ export function parseImportDetailed(rawImportText: string): ParsedImport | null 
     defaultName,
     namedItems,
     source,
+    sourceLiteral,
     isTypeOnly,
     isNamespace,
     namespaceName,
@@ -376,10 +498,15 @@ export function parseExportDetailed(exportText: string): {
  * Check if an import item is type-only
  */
 export function isTypeOnlyImportItem(itemText: string): boolean {
-  const tokens = tokenizeDeclarationSyntax(itemText)
+  const trimmed = itemText.trimStart()
+  if (!trimmed.startsWith('type')) return false
+  if (trimmed.length === 4) return false
+  const nextCode = trimmed.charCodeAt(4)
+  if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122) || (nextCode >= 48 && nextCode <= 57) || nextCode === 95 || nextCode === 36) return false
+  const tokens = tokenizeDeclarationSyntax(trimmed)
   const first = tokens[0]
-  if (!first || first.kind !== 'word' || itemText.slice(first.start, first.end) !== 'type' || tokens.length < 2) return false
-  return !(tokens.length === 3 && itemText.slice(tokens[1].start, tokens[1].end) === 'as')
+  if (!first || first.kind !== 'word' || trimmed.slice(first.start, first.end) !== 'type' || tokens.length < 2) return false
+  return !(tokens.length === 3 && trimmed.slice(tokens[1].start, tokens[1].end) === 'as')
 }
 
 /**

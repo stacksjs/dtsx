@@ -58,7 +58,8 @@ export async function planNativeDeclarationProject(options?: Partial<DtsGenerati
     const outputFile = plan.outputBySource.get(sourceFile)!
     const resolveReference = createDeclarationReferenceResolver(sourceFile, config, plan.resolver)
     const rewrites: NativeSourceEmissionContext['rewrites'] = []
-    const specifiers = new Set(scanReExportSpecifiers(source, { includeImports: true }).map(reference => reference.specifier))
+    const refs = plan.reExports.get(sourceFile) ?? scanReExportSpecifiers(source, { includeImports: true })
+    const specifiers = new Set(refs.map(reference => reference.specifier))
     for (const specifier of specifiers) {
       const reference = resolveReference(specifier)
       if (reference.kind !== 'local') continue
