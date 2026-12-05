@@ -18,7 +18,7 @@ import { formatDts } from './formatter'
 import { monomorphicExportedFunctions, monomorphicImportFunctions } from './inferred-imports'
 import { logger, setLogLevel } from './logger'
 import { collectReachableViaReExports, createModuleResolver, rewriteModuleSpecifiers, scanReExportSpecifiers } from './module-graph'
-import { emitWithNativeEngine, parseDeclarationEngine } from './native-engine'
+import { emitBatchWithNativeEngine, emitWithNativeEngine, parseDeclarationEngine, resolveDeclarationEngine } from './native-engine'
 import { normalizeOutput as normalizeDtsOutput } from './output-normalizer'
 import { PluginManager } from './plugins'
 import { processDeclarations } from './processor'
@@ -213,6 +213,8 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
   // Helper function to process a single file
   // Accepts optional pre-read source to avoid redundant I/O when files are batch-read
+  const preEmittedNative = new Map<string, string>()
+  const preResolvedInferenceSources = new Map<string, Map<string, string>>()
   const processSingleFile = async (file: string, preReadSource?: string): Promise<{
     success: boolean
     file: string
@@ -291,7 +293,21 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
       // Use pre-read source if available, otherwise read from disk
       sourceCode = preReadSource ?? await readTextFile(file)
-      const { content: dtsContent, declarationCount, importCount, exportCount } = await processFileWithStatsFromSource(file, sourceCode, config, pluginManager, typeMapper, project.augmentationImports.get(file), preReadSources, monomorphicExportsCache, project.reExports.get(file))
+      const preEmitted = preEmittedNative.get(file)
+      const { content: dtsContent, declarationCount, importCount, exportCount } = preEmitted !== undefined
+        ? await finishFileContent(preEmitted, file, sourceCode, config, pluginManager, typeMapper, countDeclarationStatements(preEmitted))
+        : await processFileWithStatsFromSource(
+            file,
+            sourceCode,
+            config,
+            pluginManager,
+            typeMapper,
+            project.augmentationImports.get(file),
+            preReadSources,
+            monomorphicExportsCache,
+            project.reExports.get(file),
+            preResolvedInferenceSources.get(file),
+          )
       if (config.bundle) generatedDts.set(file, dtsContent)
 
       let finalDtsContent = dtsContent
@@ -373,6 +389,57 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
       })
       for (const result of await Promise.all(readPromises)) {
         if (result.source !== null) preReadSources.set(result.file, result.source)
+      }
+    }
+  }
+
+  // Emit independent files across native Zig worker threads in a single FFI
+  // batch call so multi-file builds parallelize CPU-bound scanning/emission.
+  const importOrder = config.importOrder ?? ['bun']
+  const canBatchNative = useParallel
+    && files.length >= 4
+    && !buildCache
+    && importOrder.length === 1
+    && importOrder[0] === 'bun'
+    && !pluginManager.hasDeclarationHooks()
+    && !pluginManager.hasBeforeFileHooks()
+    && resolveDeclarationEngine(config.engine) === 'native'
+  if (canBatchNative) {
+    const batchFiles: string[] = []
+    const batchItems: Array<{ source: string, sourceFile: string }> = []
+    for (const file of files) {
+      if (isVueFile(file) || isStxFile(file)) continue
+      if ((project.augmentationImports.get(file)?.size ?? 0) > 0) continue
+      const source = preReadSources.get(file)
+      if (source === undefined) continue
+      const inferenceSources = await resolveFileInferenceSources(
+        file,
+        source,
+        source,
+        config,
+        preReadSources,
+        monomorphicExportsCache,
+        project.reExports.get(file),
+      )
+      if (inferenceSources.size > 0) {
+        preResolvedInferenceSources.set(file, inferenceSources)
+        continue
+      }
+      batchFiles.push(file)
+      batchItems.push({ source, sourceFile: file })
+    }
+    if (batchItems.length >= 4) {
+      const batchResults = emitBatchWithNativeEngine(batchItems, {
+        keepComments: config.keepComments ?? true,
+        isolatedDeclarations: config.isolatedDeclarations ?? false,
+        engine: config.engine,
+        threadCount: concurrency,
+      })
+      if (batchResults) {
+        for (let i = 0; i < batchFiles.length; i++) {
+          const emitted = batchResults[i]
+          if (emitted !== null) preEmittedNative.set(batchFiles[i], emitted)
+        }
       }
     }
   }
@@ -681,6 +748,56 @@ async function processFileWithStats(
 /**
  * Process TypeScript source code and return DTS with statistics (for when source is already read)
  */
+async function resolveFileInferenceSources(
+  filePath: string,
+  processedSource: string,
+  sourceCode: string,
+  config: DtsGenerationConfig,
+  knownSources?: ReadonlyMap<string, string>,
+  monomorphicExportsCache?: Map<string, ReturnType<typeof monomorphicExportedFunctions>>,
+  knownRefs?: ReadonlyArray<{ specifier: string, kind: string, isTypeOnly: boolean }>,
+): Promise<Map<string, string>> {
+  const inferenceSources = new Map<string, string>()
+  if (config.isolatedDeclarations || !processedSource.includes('import') || !processedSource.includes('(')) {
+    return inferenceSources
+  }
+  const resolver = await getModuleResolver(config)
+  const toRead: Array<{ specifier: string, resolved: string }> = []
+  const maybeAdd = (specifier: string, resolved: string, depSource: string): void => {
+    let exported = monomorphicExportsCache?.get(resolved)
+    if (exported === undefined) {
+      exported = monomorphicExportedFunctions(depSource)
+      monomorphicExportsCache?.set(resolved, exported)
+    }
+    if (exported.length === 0) return
+    if (!exported.some(fn => fn.isDefault || processedSource.includes(fn.name))) return
+    inferenceSources.set(specifier, depSource)
+  }
+  const refs = (knownRefs && processedSource === sourceCode)
+    ? knownRefs
+    : scanReExportSpecifiers(processedSource, { includeImports: true })
+  for (const reference of refs) {
+    if (reference.kind !== 'import' || reference.isTypeOnly) continue
+    const resolved = resolver(reference.specifier, filePath).resolved
+    if (!resolved || resolved.split(/[/\\]/).includes('node_modules')) continue
+    const cached = knownSources?.get(resolved)
+    if (cached !== undefined) {
+      maybeAdd(reference.specifier, resolved, cached)
+    }
+    else {
+      toRead.push({ specifier: reference.specifier, resolved })
+    }
+  }
+  if (toRead.length === 1) {
+    maybeAdd(toRead[0].specifier, toRead[0].resolved, await readTextFile(toRead[0].resolved))
+  }
+  else if (toRead.length > 1) {
+    const loaded = await Promise.all(toRead.map(item => readTextFile(item.resolved)))
+    for (let i = 0; i < toRead.length; i++) maybeAdd(toRead[i].specifier, toRead[i].resolved, loaded[i])
+  }
+  return inferenceSources
+}
+
 async function processFileWithStatsFromSource(
   filePath: string,
   sourceCode: string,
@@ -691,6 +808,7 @@ async function processFileWithStatsFromSource(
   knownSources?: ReadonlyMap<string, string>,
   monomorphicExportsCache?: Map<string, ReturnType<typeof monomorphicExportedFunctions>>,
   knownRefs?: ReadonlyArray<{ specifier: string, kind: string, isTypeOnly: boolean }>,
+  preResolvedInference?: Map<string, string>,
 ): Promise<{ content: string, declarationCount: number, importCount: number, exportCount: number }> {
   // Run onBeforeFile hooks (may modify source)
   let processedSource = sourceCode
@@ -702,43 +820,9 @@ async function processFileWithStatsFromSource(
   // export monomorphic functions callable in this file can contribute to
   // ReturnType inference. Skipping non-contributing dependencies lets the
   // native engine take the zero-alloc `process_source_into_v2` fast path.
-  const inferenceSources = new Map<string, string>()
-  if (!config.isolatedDeclarations && processedSource.includes('import') && processedSource.includes('(')) {
-    const resolver = await getModuleResolver(config)
-    const toRead: Array<{ specifier: string, resolved: string }> = []
-    const maybeAdd = (specifier: string, resolved: string, depSource: string): void => {
-      let exported = monomorphicExportsCache?.get(resolved)
-      if (exported === undefined) {
-        exported = monomorphicExportedFunctions(depSource)
-        monomorphicExportsCache?.set(resolved, exported)
-      }
-      if (exported.length === 0) return
-      if (!exported.some(fn => fn.isDefault || processedSource.includes(fn.name))) return
-      inferenceSources.set(specifier, depSource)
-    }
-    const refs = (knownRefs && processedSource === sourceCode)
-      ? knownRefs
-      : scanReExportSpecifiers(processedSource, { includeImports: true })
-    for (const reference of refs) {
-      if (reference.kind !== 'import' || reference.isTypeOnly) continue
-      const resolved = resolver(reference.specifier, filePath).resolved
-      if (!resolved || resolved.split(/[/\\]/).includes('node_modules')) continue
-      const cached = knownSources?.get(resolved)
-      if (cached !== undefined) {
-        maybeAdd(reference.specifier, resolved, cached)
-      }
-      else {
-        toRead.push({ specifier: reference.specifier, resolved })
-      }
-    }
-    if (toRead.length === 1) {
-      maybeAdd(toRead[0].specifier, toRead[0].resolved, await readTextFile(toRead[0].resolved))
-    }
-    else if (toRead.length > 1) {
-      const loaded = await Promise.all(toRead.map(item => readTextFile(item.resolved)))
-      for (let i = 0; i < toRead.length; i++) maybeAdd(toRead[i].specifier, toRead[i].resolved, loaded[i])
-    }
-  }
+  const inferenceSources = (preResolvedInference && processedSource === sourceCode)
+    ? preResolvedInference
+    : await resolveFileInferenceSources(filePath, processedSource, sourceCode, config, knownSources, monomorphicExportsCache, knownRefs)
   // The native engine emits finished declaration text. It is used unless a
   // plugin needs the extracted declaration objects or the configuration asks
   // for an import order it does not implement; any native failure falls back.

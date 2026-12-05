@@ -344,6 +344,8 @@ const BatchTask = struct {
     input: [*]const u8,
     input_len: usize,
     keep_comments: bool,
+    isolated_declarations: bool = false,
+    jsx_syntax: ?bool = null,
     out_ptr: *usize, // where to write result pointer
     out_len: *u64, // where to write result length
     out_status: ?*u32 = null,
@@ -365,7 +367,7 @@ fn batchWorkerWithBacking(tasks: []const BatchTask, backing: std.mem.Allocator) 
 fn batchWorkerUsingArena(tasks: []const BatchTask, arena: *std.heap.ArenaAllocator) void {
     for (tasks) |task| {
         if (task.out_status) |status| status.* = 0;
-        const result = processSourceUsingArena(arena, task.input, task.input_len, task.keep_comments, false, null) catch |err| {
+        const result = processSourceUsingArenaWithJsx(arena, task.input, task.input_len, task.keep_comments, task.isolated_declarations, null, task.jsx_syntax) catch |err| {
             if (task.out_status) |status| status.* = emissionStatus(err);
             const empty = emptyResult();
             task.out_ptr.* = @intFromPtr(empty.ptr);
@@ -432,7 +434,7 @@ export fn process_batch(
     out_lens: [*]u64,
     thread_count: u32,
 ) void {
-    processBatchInternal(inputs, input_lens, count, keep_comments, out_ptrs, out_lens, thread_count, null);
+    processBatchInternal(inputs, input_lens, count, keep_comments, false, null, out_ptrs, out_lens, thread_count, null);
 }
 
 /// Checked batch emission retains native parallelism and reports each result's
@@ -447,7 +449,24 @@ export fn process_batch_checked_v1(
     thread_count: u32,
     out_statuses: [*]u32,
 ) void {
-    processBatchInternal(inputs, input_lens, count, keep_comments, out_ptrs, out_lens, thread_count, out_statuses);
+    processBatchInternal(inputs, input_lens, count, keep_comments, false, null, out_ptrs, out_lens, thread_count, out_statuses);
+}
+
+/// Checked batch emission with isolatedDeclarations and per-file JSX syntax mode
+/// (`-1` = unspecified, `0` = TypeScript, `1` = TSX/JSX).
+export fn process_batch_checked_v2(
+    inputs: [*]const [*]const u8,
+    input_lens: [*]const u64,
+    count: u32,
+    keep_comments: bool,
+    isolated_declarations: bool,
+    jsx_modes: ?[*]const i8,
+    out_ptrs: [*]usize,
+    out_lens: [*]u64,
+    thread_count: u32,
+    out_statuses: [*]u32,
+) void {
+    processBatchInternal(inputs, input_lens, count, keep_comments, isolated_declarations, jsx_modes, out_ptrs, out_lens, thread_count, out_statuses);
 }
 
 fn processBatchInternal(
@@ -455,6 +474,8 @@ fn processBatchInternal(
     input_lens: [*]const u64,
     count: u32,
     keep_comments: bool,
+    isolated_declarations: bool,
+    jsx_modes: ?[*]const i8,
     out_ptrs: [*]usize,
     out_lens: [*]u64,
     thread_count: u32,
@@ -473,10 +494,13 @@ fn processBatchInternal(
     defer std.heap.c_allocator.free(tasks);
 
     for (0..n) |i| {
+        const jsx_syntax: ?bool = if (jsx_modes) |modes| (if (modes[i] < 0) null else modes[i] != 0) else null;
         tasks[i] = .{
             .input = inputs[i],
             .input_len = @intCast(input_lens[i]),
             .keep_comments = keep_comments,
+            .isolated_declarations = isolated_declarations,
+            .jsx_syntax = jsx_syntax,
             .out_ptr = &out_ptrs[i],
             .out_len = &out_lens[i],
             .out_status = if (out_statuses) |statuses| &statuses[i] else null,
@@ -659,4 +683,39 @@ test "process_source_into_v2 writes directly into caller buffer and overflows sa
     try std.testing.expect(ptr_overflow != null);
     defer free_result(ptr_overflow.?, out_len);
     try std.testing.expect(std.mem.indexOf(u8, ptr_overflow.?[0..@intCast(out_len)], "export declare const answer: 42;") != null);
+}
+
+test "process_batch_checked_v2 respects per-file JSX mode and isolatedDeclarations across threads" {
+    const ts_cast = "export const value = <number>1;";
+    const tsx_elem = "export const View = () => <div />;";
+    const count = 8;
+    var inputs: [count][*]const u8 = undefined;
+    var lengths: [count]u64 = undefined;
+    var jsx_modes: [count]i8 = undefined;
+    for (0..count) |i| {
+        if (i % 2 == 0) {
+            inputs[i] = ts_cast.ptr;
+            lengths[i] = ts_cast.len;
+            jsx_modes[i] = 0;
+        } else {
+            inputs[i] = tsx_elem.ptr;
+            lengths[i] = tsx_elem.len;
+            jsx_modes[i] = 1;
+        }
+    }
+    var pointers: [count]usize = undefined;
+    var out_lens: [count]u64 = undefined;
+    var statuses: [count]u32 = undefined;
+    process_batch_checked_v2(&inputs, &lengths, count, true, false, &jsx_modes, &pointers, &out_lens, 2, &statuses);
+    defer free_batch_results(&pointers, &out_lens, count);
+    for (0..count) |i| {
+        try std.testing.expectEqual(@as(u32, 0), statuses[i]);
+        const out_ptr: [*]const u8 = @ptrFromInt(pointers[i]);
+        const out = out_ptr[0..@intCast(out_lens[i])];
+        if (i % 2 == 0) {
+            try std.testing.expect(std.mem.indexOf(u8, out, "export declare const value: number;") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, out, "JSX.Element") != null);
+        }
+    }
 }

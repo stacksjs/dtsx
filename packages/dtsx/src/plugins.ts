@@ -115,6 +115,11 @@ export class PluginManager {
     return this.plugins.some(plugin => plugin.onDeclarations !== undefined)
   }
 
+  /** Whether any registered plugin transforms source text before scanning. */
+  hasBeforeFileHooks(): boolean {
+    return this.plugins.some(plugin => plugin.onBeforeFile !== undefined)
+  }
+
   /**
    * Unregister a plugin by name
    */

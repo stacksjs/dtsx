@@ -20,10 +20,27 @@ interface NativeLibrary {
   checked: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   checkedV2: ((source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown) | null
   intoV2: ((sourcePtr: number, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outBufPtr: number, outBufCap: number, outLenPtr: number, outStatusPtr: number) => unknown) | null
-  ptrOf: (buf: Uint8Array | BigUint64Array | Uint32Array) => number
+  batchV2: ((inputPtrs: number, inputLens: number, count: number, keepComments: boolean, isolated: boolean, jsxModes: number, outPtrs: number, outLens: number, threadCount: number, outStatuses: number) => void) | null
+  freeBatch: ((outPtrs: number, outLens: number, count: number) => void) | null
+  ptrOf: (buf: Uint8Array | Int8Array | BigUint64Array | Uint32Array) => number
   contextual: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, context: Uint8Array, contextLength: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   read: (result: unknown, length: number) => string
   decode: (buf: Uint8Array) => string
+  decodePointer: (pointer: number, length: number) => string
+}
+
+/** One item in a parallel native emission batch. */
+export interface NativeBatchItem {
+  source: string
+  sourceFile?: string
+}
+
+/** Shared options for a parallel native emission batch. */
+export interface NativeBatchOptions {
+  keepComments: boolean
+  isolatedDeclarations: boolean
+  engine?: DeclarationEngine
+  threadCount?: number
 }
 
 /** Options for one native emission. */
@@ -142,12 +159,33 @@ function load(): NativeLibrary | null {
       catch {
         // Older native library without intoV2; fall back to checkedV2/v1 ABI.
       }
+      let batchV2: NativeLibrary['batchV2'] = null
+      let freeBatch: NativeLibrary['freeBatch'] = null
+      try {
+        const batch = dlopen(path, {
+          process_batch_checked_v2: {
+            args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.bool, FFIType.bool, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.ptr],
+            returns: FFIType.void,
+          },
+          free_batch_results: {
+            args: [FFIType.ptr, FFIType.ptr, FFIType.u32],
+            returns: FFIType.void,
+          },
+        })
+        batchV2 = batch.symbols.process_batch_checked_v2 as unknown as NativeLibrary['batchV2']
+        freeBatch = batch.symbols.free_batch_results as unknown as NativeLibrary['freeBatch']
+      }
+      catch {
+        // Older native library without batchV2; callers fall back to per-file emission.
+      }
       const decoder = new TextDecoder()
       return {
         checked: (source, length, keepComments, isolated, outLength, outStatus) =>
           symbols.process_source_checked_v1(ptr(source), length, keepComments, isolated, ptr(outLength), ptr(outStatus)),
         checkedV2,
         intoV2,
+        batchV2,
+        freeBatch,
         ptrOf: buf => ptr(buf) as unknown as number,
         contextual: (source, length, keepComments, isolated, context, contextLength, outLength, outStatus) =>
           symbols.process_source_with_context_v1(ptr(source), length, keepComments, isolated, ptr(context), contextLength, ptr(outLength), ptr(outStatus)),
@@ -158,6 +196,7 @@ function load(): NativeLibrary | null {
           return text
         },
         decode: buf => decoder.decode(buf),
+        decodePointer: (pointer, length) => (length ? decoder.decode(toArrayBuffer(pointer as any, 0, length)) : ''),
       }
     }
     catch {
@@ -262,4 +301,88 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
     return null
   }
   return native.read(result, length)
+}
+
+/**
+ * Emit a batch of independent source files across native Zig worker threads in
+ * a single FFI call. Returns `null` if native batching is unavailable; within a
+ * returned array, individual entries are `null` when that file failed natively
+ * and should fall back to the TypeScript engine.
+ */
+export function emitBatchWithNativeEngine(
+  items: readonly NativeBatchItem[],
+  options: NativeBatchOptions,
+): Array<string | null> | null {
+  if (items.length === 0) return []
+  if (options.engine === 'typescript' || (options.engine !== 'native' && resolveDeclarationEngine(options.engine) === 'typescript')) return null
+  const native = library()
+  if (!native || !native.batchV2 || !native.freeBatch) return null
+
+  const count = items.length
+  let totalMaxBytes = 1
+  for (let i = 0; i < count; i++) {
+    const src = items[i].source
+    if (src.length > 0) totalMaxBytes += src.length * 3
+  }
+  if (totalMaxBytes > input.length) {
+    input = new Uint8Array(totalMaxBytes)
+    inputPtr = 0
+  }
+  if (inputPtr === 0) inputPtr = native.ptrOf(input)
+
+  const basePtr = BigInt(inputPtr)
+  const inputPtrs = new BigUint64Array(count)
+  const inputLens = new BigUint64Array(count)
+  const jsxModes = new Int8Array(count)
+  let offset = 0
+  for (let i = 0; i < count; i++) {
+    const item = items[i]
+    inputPtrs[i] = basePtr + BigInt(offset)
+    jsxModes[i] = item.sourceFile === undefined
+      ? -1
+      : (item.sourceFile.endsWith('.tsx') || item.sourceFile.endsWith('.jsx') ? 1 : 0)
+    if (item.source.length === 0) {
+      inputLens[i] = 0n
+    }
+    else {
+      const { written } = encoder.encodeInto(item.source, input.subarray(offset))
+      inputLens[i] = BigInt(written)
+      offset += written
+    }
+  }
+
+  const outPtrs = new BigUint64Array(count)
+  const outLens = new BigUint64Array(count)
+  const outStatuses = new Uint32Array(count)
+  const outPtrsPtr = native.ptrOf(outPtrs)
+  const outLensPtr = native.ptrOf(outLens)
+
+  native.batchV2(
+    native.ptrOf(inputPtrs),
+    native.ptrOf(inputLens),
+    count,
+    options.keepComments,
+    options.isolatedDeclarations,
+    native.ptrOf(jsxModes),
+    outPtrsPtr,
+    outLensPtr,
+    options.threadCount ?? 0,
+    native.ptrOf(outStatuses),
+  )
+
+  try {
+    const results: Array<string | null> = new Array(count)
+    for (let i = 0; i < count; i++) {
+      if (outStatuses[i] !== 0) {
+        results[i] = null
+        continue
+      }
+      const resultLen = Number(outLens[i])
+      results[i] = resultLen === 0 ? '' : native.decodePointer(Number(outPtrs[i]), resultLen)
+    }
+    return results
+  }
+  finally {
+    native.freeBatch(outPtrsPtr, outLensPtr, count)
+  }
 }

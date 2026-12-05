@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generate } from '../src/generator'
-import { emitWithNativeEngine, nativeEngineAvailable } from '../src/native-engine'
+import { emitBatchWithNativeEngine, emitWithNativeEngine, nativeEngineAvailable } from '../src/native-engine'
 import { processSource, processSourceDirect, processSourceWithTypeScriptEngine } from '../src/process-source'
 
 const awaited = 'export const value = await Promise.resolve(1)'
@@ -70,6 +70,43 @@ describe.skipIf(!nativeEngineAvailable())('SDK native engine', () => {
       await generate({ ...base, plugins: [{ name: 'declarations', onDeclarations: (ctx) => { declarationsSeen = ctx.declarations.length } }] })
       expect(declarationsSeen).toBeGreaterThan(0)
       expect(await readFile(join(dir, 'out', 'awaited.d.ts'), 'utf8')).toContain(expectedOutput)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('emitBatchWithNativeEngine handles mixed TS/TSX files and per-item fallback', async () => {
+    const unsupported = 'let value: number | undefined = 7; if (Math.random() > 0.5) { value = undefined; } export const alias = value;'
+    const results = emitBatchWithNativeEngine([
+      { source: 'export const cast = <number>1;', sourceFile: 'cast.ts' },
+      { source: 'export const View = () => <div />;', sourceFile: 'view.tsx' },
+      { source: unsupported, sourceFile: 'unsupported.ts' },
+      { source: 'export const ok = 42;', sourceFile: 'ok.ts' },
+    ], {
+      keepComments: true,
+      isolatedDeclarations: false,
+      threadCount: 2,
+    })
+    expect(results).not.toBeNull()
+    expect(results![0]).toBe('export declare const cast: number;')
+    expect(results![1]).toContain('JSX.Element')
+    expect(results![2]).toBeNull()
+    expect(results![3]).toBe('export declare const ok: 42;')
+
+    // Parallel generate() with >= 10 files exercises native batch pre-emission end-to-end.
+    const dir = await mkdtemp(join(tmpdir(), 'dtsx-native-batch-'))
+    try {
+      const entries: string[] = []
+      for (let i = 0; i < 10; i++) {
+        const isTsx = i % 2 === 1
+        const file = join(dir, `mod${i}.${isTsx ? 'tsx' : 'ts'}`)
+        await writeFile(file, isTsx ? `export const View${i} = () => <span />;` : `export const n${i} = <number>${i};`)
+        entries.push(file)
+      }
+      await generate({ entrypoints: entries, outdir: join(dir, 'out'), clean: false, outputStructure: 'flat', logLevel: 'silent', parallel: true })
+      expect(await readFile(join(dir, 'out', 'mod0.d.ts'), 'utf8')).toContain('export declare const n0: number;')
+      expect(await readFile(join(dir, 'out', 'mod1.d.ts'), 'utf8')).toContain('JSX.Element')
     }
     finally {
       await rm(dir, { recursive: true, force: true })

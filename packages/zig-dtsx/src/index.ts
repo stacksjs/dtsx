@@ -339,14 +339,18 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
     throw new Error('Checked native batch emission is unavailable in the selected zig-dtsx library; build a library with checked batch ABI v1')
   }
 
-  // Pack all UTF-8 sources contiguously into one buffer instead of N 3x buffers.
+  // Pack all UTF-8 sources contiguously into the reused scratch buffer instead
+  // of allocating a fresh Uint8Array on every batch call.
   let totalMaxBytes = 1
   for (let i = 0; i < count; i++) {
     const src = sources[i]
     if (src && src.length > 0) totalMaxBytes += src.length * 3
   }
-  const packedBuf = new Uint8Array(totalMaxBytes)
-  const basePtr = BigInt(ptr(packedBuf))
+  if (totalMaxBytes > inputBuf.length) {
+    inputBuf = new Uint8Array(totalMaxBytes)
+    inputPtr = ptr(inputBuf)
+  }
+  const basePtr = BigInt(inputPtr)
   const inputPtrsArray = new BigUint64Array(count)
   const inputLensArray = new BigUint64Array(count)
   let offset = 0
@@ -357,7 +361,7 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
       inputLensArray[i] = 0n
     }
     else {
-      const { written } = encoder.encodeInto(src, packedBuf.subarray(offset))
+      const { written } = encoder.encodeInto(src, inputBuf.subarray(offset))
       inputLensArray[i] = BigInt(written)
       offset += written
     }
