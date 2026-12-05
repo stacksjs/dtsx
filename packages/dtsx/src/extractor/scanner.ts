@@ -2752,7 +2752,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     pos += 5 // skip 'class'
     skipWhitespaceAndComments()
 
-    const name = readIdent() || 'AnonymousClass'
+    const name = ((matchWord('extends') || matchWord('implements')) ? '' : readIdent()) || 'AnonymousClass'
     skipWhitespaceAndComments()
 
     const generics = extractGenerics()
@@ -2764,16 +2764,33 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       pos += 7
       skipWhitespaceAndComments()
       const extStart = pos
-      let depth = 0
+      let angleDepth = 0
+      let parenDepth = 0
+      let bracketDepth = 0
+      let braceDepth = 0
       while (pos < len) {
         if (skipNonCode())
           continue
         const ch = source.charCodeAt(pos)
         if (ch === CH_LANGLE)
-          depth++
-        else if (ch === CH_RANGLE && !isArrowGT())
-          depth--
-        else if (depth === 0 && (ch === CH_LBRACE || matchWord('implements')))
+          angleDepth++
+        else if (ch === CH_RANGLE && !isArrowGT() && angleDepth > 0)
+          angleDepth--
+        else if (ch === CH_LPAREN)
+          parenDepth++
+        else if (ch === CH_RPAREN && parenDepth > 0)
+          parenDepth--
+        else if (ch === CH_LBRACKET)
+          bracketDepth++
+        else if (ch === CH_RBRACKET && bracketDepth > 0)
+          bracketDepth--
+        else if (ch === CH_LBRACE) {
+          if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
+          braceDepth++
+        }
+        else if (ch === CH_RBRACE && braceDepth > 0)
+          braceDepth--
+        else if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && matchWord('implements'))
           break
         pos++
       }
@@ -2786,17 +2803,32 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       pos += 10
       skipWhitespaceAndComments()
       const implStart = pos
-      let depth = 0
+      let angleDepth = 0
+      let parenDepth = 0
+      let bracketDepth = 0
+      let braceDepth = 0
       while (pos < len) {
         if (skipNonCode())
           continue
         const ch = source.charCodeAt(pos)
         if (ch === CH_LANGLE)
-          depth++
-        else if (ch === CH_RANGLE && !isArrowGT())
-          depth--
-        else if (depth === 0 && ch === CH_LBRACE)
-          break
+          angleDepth++
+        else if (ch === CH_RANGLE && !isArrowGT() && angleDepth > 0)
+          angleDepth--
+        else if (ch === CH_LPAREN)
+          parenDepth++
+        else if (ch === CH_RPAREN && parenDepth > 0)
+          parenDepth--
+        else if (ch === CH_LBRACKET)
+          bracketDepth++
+        else if (ch === CH_RBRACKET && bracketDepth > 0)
+          bracketDepth--
+        else if (ch === CH_LBRACE) {
+          if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
+          braceDepth++
+        }
+        else if (ch === CH_RBRACE && braceDepth > 0)
+          braceDepth--
         pos++
       }
       const implText = sliceTrimmed(implStart, pos)
@@ -3590,6 +3622,15 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const kw = matchWord('const') ? 'const' : matchWord('let') ? 'let' : 'var'
         pos += kw.length
         skipWhitespaceAndComments()
+        if (kw === 'const' && matchWord('enum')) {
+          pos += 4
+          skipWhitespaceAndComments()
+          const ceName = readIdent()
+          skipWhitespaceAndComments()
+          const ceBody = (pos < len && source.charCodeAt(pos) === CH_LBRACE) ? extractBraceBlock() : '{}'
+          lines.push(`${indent}${prefix}const enum ${ceName} ${ceBody}`)
+          continue
+        }
         const vname = readIdent()
         scope.bindings.set(vname, 'value')
         if (hasExport || scope.ambient) scope.exports.add(vname)
@@ -3738,35 +3779,59 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           lines.push(`${indent}${prefix}type ${tname}${generics} = ${typeBody}`)
         }
       }
-      else if (matchWord('class')) {
-        pos += 5
-        skipWhitespaceAndComments()
-        const cname = readIdent()
-        skipWhitespaceAndComments()
-        const generics = extractGenerics()
-        skipWhitespaceAndComments()
-        const hStart = pos
-        // Angle-depth-aware scan so heritage types like `Container<{ x: number }>`
-        // don't end the clause at the '{' inside their type arguments.
-        let hDepth = 0
-        while (pos < len) {
-          if (skipNonCode())
-            continue
-          const hch = source.charCodeAt(pos)
-          if (hch === CH_LANGLE)
-            hDepth++
-          else if (hch === CH_RANGLE && !isArrowGT())
-            hDepth--
-          else if (hch === CH_LBRACE && hDepth === 0)
-            break
-          pos++
+      else if (matchWord('abstract') || matchWord('class')) {
+        let isAbs = false
+        if (matchWord('abstract')) {
+          isAbs = true
+          pos += 8
+          skipWhitespaceAndComments()
         }
-        const heritage = sliceTrimmed(hStart, pos)
-        const hText = heritage ? ` ${heritage}` : ''
-        scope.bindings.set(cname, 'class')
-        if (hasExport || scope.ambient) scope.exports.add(cname)
-        const body = buildClassBodyDts(cname)
-        lines.push(`${indent}${prefix}class ${cname}${generics}${hText} ${body}`)
+        if (matchWord('class')) {
+          pos += 5
+          skipWhitespaceAndComments()
+          const cname = readIdent()
+          skipWhitespaceAndComments()
+          const generics = extractGenerics()
+          skipWhitespaceAndComments()
+          const hStart = pos
+          let hAngle = 0
+          let hParen = 0
+          let hBracket = 0
+          let hBrace = 0
+          while (pos < len) {
+            if (skipNonCode())
+              continue
+            const hch = source.charCodeAt(pos)
+            if (hch === CH_LANGLE)
+              hAngle++
+            else if (hch === CH_RANGLE && !isArrowGT() && hAngle > 0)
+              hAngle--
+            else if (hch === CH_LPAREN)
+              hParen++
+            else if (hch === CH_RPAREN && hParen > 0)
+              hParen--
+            else if (hch === CH_LBRACKET)
+              hBracket++
+            else if (hch === CH_RBRACKET && hBracket > 0)
+              hBracket--
+            else if (hch === CH_LBRACE) {
+              if (hAngle === 0 && hParen === 0 && hBracket === 0 && hBrace === 0) break
+              hBrace++
+            }
+            else if (hch === CH_RBRACE && hBrace > 0)
+              hBrace--
+            pos++
+          }
+          const heritage = sliceTrimmed(hStart, pos)
+          const hText = heritage ? ` ${heritage}` : ''
+          scope.bindings.set(cname, 'class')
+          if (hasExport || scope.ambient) scope.exports.add(cname)
+          const body = buildClassBodyDts(cname)
+          lines.push(`${indent}${prefix}${isAbs ? 'abstract ' : ''}class ${cname}${generics}${hText} ${body}`)
+        }
+        else {
+          skipToStatementEnd(true)
+        }
       }
       else if (matchWord('enum')) {
         pos += 4

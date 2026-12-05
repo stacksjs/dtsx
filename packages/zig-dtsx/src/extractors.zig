@@ -2279,7 +2279,7 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
     s.pos += 5; // skip 'class'
     s.skipWhitespaceAndComments();
 
-    const name_raw = s.readIdent();
+    const name_raw = if (s.matchWord("extends") or s.matchWord("implements")) "" else s.readIdent();
     const name = if (name_raw.len > 0) name_raw else "AnonymousClass";
     s.skipWhitespaceAndComments();
 
@@ -2291,15 +2291,31 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
         s.pos += 7;
         s.skipWhitespaceAndComments();
         const ext_start = s.pos;
-        var depth: isize = 0;
+        var angle_depth: isize = 0;
+        var paren_depth: isize = 0;
+        var bracket_depth: isize = 0;
+        var brace_depth: isize = 0;
         while (s.pos < s.len) {
             if (s.skipNonCode()) continue;
             const c = s.source[s.pos];
             if (c == ch.CH_LANGLE) {
-                depth += 1;
-            } else if (c == ch.CH_RANGLE and !s.isArrowGT()) {
-                depth -= 1;
-            } else if (depth == 0 and (c == ch.CH_LBRACE or s.matchWord("implements"))) {
+                angle_depth += 1;
+            } else if (c == ch.CH_RANGLE and !s.isArrowGT() and angle_depth > 0) {
+                angle_depth -= 1;
+            } else if (c == ch.CH_LPAREN) {
+                paren_depth += 1;
+            } else if (c == ch.CH_RPAREN and paren_depth > 0) {
+                paren_depth -= 1;
+            } else if (c == ch.CH_LBRACKET) {
+                bracket_depth += 1;
+            } else if (c == ch.CH_RBRACKET and bracket_depth > 0) {
+                bracket_depth -= 1;
+            } else if (c == ch.CH_LBRACE) {
+                if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
+                brace_depth += 1;
+            } else if (c == ch.CH_RBRACE and brace_depth > 0) {
+                brace_depth -= 1;
+            } else if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and s.matchWord("implements")) {
                 break;
             }
             s.pos += 1;
@@ -2312,16 +2328,30 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
         s.pos += 10;
         s.skipWhitespaceAndComments();
         const impl_start = s.pos;
-        var depth: isize = 0;
+        var angle_depth: isize = 0;
+        var paren_depth: isize = 0;
+        var bracket_depth: isize = 0;
+        var brace_depth: isize = 0;
         while (s.pos < s.len) {
             if (s.skipNonCode()) continue;
             const c = s.source[s.pos];
             if (c == ch.CH_LANGLE) {
-                depth += 1;
-            } else if (c == ch.CH_RANGLE and !s.isArrowGT()) {
-                depth -= 1;
-            } else if (depth == 0 and c == ch.CH_LBRACE) {
-                break;
+                angle_depth += 1;
+            } else if (c == ch.CH_RANGLE and !s.isArrowGT() and angle_depth > 0) {
+                angle_depth -= 1;
+            } else if (c == ch.CH_LPAREN) {
+                paren_depth += 1;
+            } else if (c == ch.CH_RPAREN and paren_depth > 0) {
+                paren_depth -= 1;
+            } else if (c == ch.CH_LBRACKET) {
+                bracket_depth += 1;
+            } else if (c == ch.CH_RBRACKET and bracket_depth > 0) {
+                bracket_depth -= 1;
+            } else if (c == ch.CH_LBRACE) {
+                if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
+                brace_depth += 1;
+            } else if (c == ch.CH_RBRACE and brace_depth > 0) {
+                brace_depth -= 1;
             }
             s.pos += 1;
         }
@@ -3488,7 +3518,7 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                         break; // closes the namespace: `{ export const x = 1 }`
                     } else if (tc == ch.CH_RPAREN or tc == ch.CH_RBRACE or tc == ch.CH_RBRACKET or (tc == ch.CH_RANGLE and !s.isArrowGT())) {
                         depth -= 1;
-                    } else if (depth == 0 and (tc == ch.CH_EQUAL or tc == ch.CH_SEMI or tc == ch.CH_COMMA)) {
+                    } else if (depth == 0 and ((tc == ch.CH_EQUAL and !(s.pos + 1 < s.len and s.source[s.pos + 1] == ch.CH_RANGLE)) or tc == ch.CH_SEMI or tc == ch.CH_COMMA)) {
                         break;
                     }
                     if (depth == 0 and s.checkASITopLevel()) break;
@@ -3751,24 +3781,35 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                 s.skipWhitespaceAndComments();
                 const cgen = extractGenerics(s);
                 s.skipWhitespaceAndComments();
-                // Skip extends/implements — first-byte dispatch saves redundant
-                // matchWord calls (the previous code ran matchWord up to 4× per
-                // outer iteration just to determine the keyword length).
-                while (true) {
-                    if (s.pos >= s.len) break;
-                    const c0 = s.source[s.pos];
-                    var kw_len: usize = 0;
-                    if (c0 == 'e' and s.matchWord("extends")) kw_len = 7 else if (c0 == 'i' and s.matchWord("implements")) kw_len = 10 else break;
-                    s.pos += kw_len;
-                    s.skipWhitespaceAndComments();
-                    var depth: isize = 0;
-                    while (s.pos < s.len) {
-                        if (s.skipNonCode()) continue;
-                        const tc = s.source[s.pos];
-                        if (tc == ch.CH_LANGLE) depth += 1 else if (tc == ch.CH_RANGLE and !s.isArrowGT()) depth -= 1 else if (depth == 0 and (tc == ch.CH_LBRACE or (tc == 'i' and s.matchWord("implements")))) break;
-                        s.pos += 1;
+                const h_start = s.pos;
+                var h_angle: isize = 0;
+                var h_paren: isize = 0;
+                var h_bracket: isize = 0;
+                var h_brace: isize = 0;
+                while (s.pos < s.len) {
+                    if (s.skipNonCode()) continue;
+                    const tc = s.source[s.pos];
+                    if (tc == ch.CH_LANGLE) {
+                        h_angle += 1;
+                    } else if (tc == ch.CH_RANGLE and !s.isArrowGT() and h_angle > 0) {
+                        h_angle -= 1;
+                    } else if (tc == ch.CH_LPAREN) {
+                        h_paren += 1;
+                    } else if (tc == ch.CH_RPAREN and h_paren > 0) {
+                        h_paren -= 1;
+                    } else if (tc == ch.CH_LBRACKET) {
+                        h_bracket += 1;
+                    } else if (tc == ch.CH_RBRACKET and h_bracket > 0) {
+                        h_bracket -= 1;
+                    } else if (tc == ch.CH_LBRACE) {
+                        if (h_angle == 0 and h_paren == 0 and h_bracket == 0 and h_brace == 0) break;
+                        h_brace += 1;
+                    } else if (tc == ch.CH_RBRACE and h_brace > 0) {
+                        h_brace -= 1;
                     }
+                    s.pos += 1;
                 }
+                const heritage = s.sliceTrimmed(h_start, s.pos);
                 s.skipWhitespaceAndComments();
                 @import("semantic_context.zig").registerNamespaceConstructorBinding(s, cname, .nominal_class, has_export) catch |err| {
                     s.pending_error = err;
@@ -3776,11 +3817,12 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                     return "{}";
                 };
                 const cbody = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) buildClassBodyDts(s, cname) else "{}";
-                // Direct alloc — "<indent><prefix>[abstract ]class <name><gen> <body>".
+                // Direct alloc — "<indent><prefix>[abstract ]class <name><gen>[ <heritage>] <body>".
                 const abs_kw: []const u8 = if (is_abs) "abstract " else "";
                 const cl_kw = "class ";
+                const h_pad: usize = if (heritage.len > 0) 1 + heritage.len else 0;
                 const cl_total = indent.len + prefix.len + abs_kw.len + cl_kw.len +
-                    cname.len + cgen.len + 1 + cbody.len;
+                    cname.len + cgen.len + h_pad + 1 + cbody.len;
                 const cl_buf = s.allocator.alloc(u8, cl_total) catch continue;
                 var cp: usize = 0;
                 @memcpy(cl_buf[cp..][0..indent.len], indent);
@@ -3795,6 +3837,12 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                 cp += cname.len;
                 @memcpy(cl_buf[cp..][0..cgen.len], cgen);
                 cp += cgen.len;
+                if (heritage.len > 0) {
+                    cl_buf[cp] = ' ';
+                    cp += 1;
+                    @memcpy(cl_buf[cp..][0..heritage.len], heritage);
+                    cp += heritage.len;
+                }
                 cl_buf[cp] = ' ';
                 cp += 1;
                 @memcpy(cl_buf[cp..][0..cbody.len], cbody);

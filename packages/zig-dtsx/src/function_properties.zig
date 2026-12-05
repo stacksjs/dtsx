@@ -5,7 +5,20 @@ const inference = @import("type_inference.zig");
 const Allocator = std.mem.Allocator;
 const Declaration = types.Declaration;
 const TypeList = std.array_list.Managed([]const u8);
-const Members = std.StringHashMap(TypeList);
+const Members = struct {
+    map: std.StringHashMap(TypeList),
+    order: std.array_list.Managed([]const u8),
+
+    fn init(allocator: Allocator) Members {
+        return .{ .map = std.StringHashMap(TypeList).init(allocator), .order = std.array_list.Managed([]const u8).init(allocator) };
+    }
+
+    fn getOrPut(self: *Members, key: []const u8) !std.StringHashMap(TypeList).GetOrPutResult {
+        const gop = try self.map.getOrPut(key);
+        if (!gop.found_existing) try self.order.append(key);
+        return gop;
+    }
+};
 
 fn text(source: []const u8, tokens: []const syntax.SyntaxToken, index: usize) []const u8 {
     return if (index < tokens.len) source[tokens[index].start..tokens[index].end] else "";
@@ -106,14 +119,14 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
         try result.appendSlice(if (declaration.is_exported and !declaration.is_default) "\nexport declare namespace " else "\ndeclare namespace ");
         try result.appendSlice(entry.key_ptr.*);
         try result.appendSlice(" {\n");
-        var members = entry.value_ptr.iterator();
-        while (members.next()) |member| {
+        for (entry.value_ptr.order.items) |member_name| {
+            const types_list = entry.value_ptr.map.get(member_name).?;
             try result.appendSlice("  let ");
-            try result.appendSlice(member.key_ptr.*);
+            try result.appendSlice(member_name);
             try result.appendSlice(": ");
-            for (member.value_ptr.items, 0..) |value_type, i| {
+            for (types_list.items, 0..) |value_type, i| {
                 if (i > 0) try result.appendSlice(" | ");
-                const parenthesize = member.value_ptr.items.len > 1 and std.mem.indexOf(u8, value_type, "=>") != null;
+                const parenthesize = types_list.items.len > 1 and std.mem.indexOf(u8, value_type, "=>") != null;
                 if (parenthesize) try result.append('(');
                 try result.appendSlice(value_type);
                 if (parenthesize) try result.append(')');
