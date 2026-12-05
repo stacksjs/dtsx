@@ -1171,10 +1171,7 @@ fn findTopLevelToken(str: []const u8, token: []const u8, start: usize) ?usize {
     while (i + token.len <= str.len) : (i += 1) {
         const c = str[i];
         if (c == '"' or c == '\'' or c == '`') {
-            i += 1;
-            while (i < str.len and str[i] != c) : (i += 1) {
-                if (str[i] == '\\' and i + 1 < str.len) i += 1;
-            }
+            i = skipQuotedValue(str, i, c) - 1;
             continue;
         }
         // Comments are trivia: an apostrophe or bracket in one is not code.
@@ -1205,10 +1202,7 @@ fn findTopLevelComma(alloc: std.mem.Allocator, str: []const u8) InferError!?usiz
     while (i < str.len) : (i += 1) {
         const c = str[i];
         if (c == '"' or c == '\'' or c == '`') {
-            i += 1;
-            while (i < str.len and str[i] != c) : (i += 1) {
-                if (str[i] == '\\' and i + 1 < str.len) i += 1;
-            }
+            i = skipQuotedValue(str, i, c) - 1;
             continue;
         }
         // Comments are trivia: an apostrophe or bracket in one is not code.
@@ -3073,19 +3067,23 @@ pub fn collapseWhitespace(alloc: std.mem.Allocator, val: []const u8) ![]const u8
     {
         var prev_ws = false;
         var in_str = false;
+        var escaped = false;
         var qc: u8 = 0;
         for (val) |c| {
             if (in_str) {
-                if (c == '\\') {
-                    prev_ws = false;
-                    continue;
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == qc) {
+                    in_str = false;
                 }
-                if (c == qc) in_str = false;
                 prev_ws = false;
                 continue;
             }
             if (c == '\'' or c == '"' or c == '`') {
                 in_str = true;
+                escaped = false;
                 qc = c;
                 prev_ws = false;
                 continue;
@@ -3108,12 +3106,15 @@ pub fn collapseWhitespace(alloc: std.mem.Allocator, val: []const u8) ![]const u8
     try result.ensureTotalCapacity(val.len);
     var in_ws = false;
     var in_string = false;
+    var escaped = false;
     var quote_char: u8 = 0;
     for (val) |c| {
         if (in_string) {
             try result.append(c);
-            if (c == '\\') {
-                // next char is escaped, handled on next iteration
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
             } else if (c == quote_char) {
                 in_string = false;
             }
@@ -3121,6 +3122,7 @@ pub fn collapseWhitespace(alloc: std.mem.Allocator, val: []const u8) ![]const u8
         }
         if (c == '\'' or c == '"' or c == '`') {
             in_string = true;
+            escaped = false;
             quote_char = c;
             in_ws = false;
             try result.append(c);
@@ -4444,4 +4446,18 @@ test "nested object type literals indent by level" {
         try inferNarrowType(alloc, "{ a: { b: { c: 1 } } } as const", true, false, 0),
     );
     try std.testing.expectEqualStrings("number", try indentNestedType(alloc, "number"));
+}
+
+test "collapseWhitespace preserves spaces inside strings with escaped quotes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "{ a: 'it\\'s   spaced', b: 1 }",
+        try collapseWhitespace(alloc, "{\n  a: 'it\\'s   spaced',\n  b:   1\n}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{ a: 'path\\\\', b: 1 }",
+        try collapseWhitespace(alloc, "{ a: 'path\\\\',\n  b: 1 }"),
+    );
 }

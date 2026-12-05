@@ -196,9 +196,20 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   const trimmed = value.trim()
 
+  if (trimmed.length >= 2 && trimmed.charCodeAt(0) === 40 && trimmed.charCodeAt(trimmed.length - 1) === 41 && findMatchingBracket(trimmed, 0, '(', ')') === trimmed.length - 1) {
+    return inferNarrowType(trimmed.slice(1, -1), isConst, inUnion, _depth + 1, keyConstants)
+  }
+
   if (isJsxExpression(trimmed)) return 'JSX.Element'
   const prefixAssertion = inferPrefixAssertion(trimmed)
   if (prefixAssertion) return prefixAssertion
+
+  if (findMainArrowIndex(trimmed) === -1) {
+    const commaIdx = findTopLevelComma(trimmed)
+    if (commaIdx !== -1) {
+      return inferNarrowType(trimmed.slice(commaIdx + 1), isConst, inUnion, _depth + 1, keyConstants)
+    }
+  }
 
   // BigInt expressions (check early)
   if (trimmed.startsWith('BigInt(')) {
@@ -358,6 +369,57 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Other expressions (method calls, property access, etc.)
   return 'unknown'
+}
+
+/** Find the last top-level comma operator outside brackets, strings, templates, and comments. */
+function findTopLevelComma(str: string): number {
+  if (!str.includes(',')) return -1
+  let parenDepth = 0
+  let bracketDepth = 0
+  let braceDepth = 0
+  let lastComma = -1
+  let readType: ReturnType<typeof createInitializerTypeReader> | undefined
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i)
+    if (ch === 34 || ch === 39 || ch === 96) {
+      i = skipQuotedValue(str, i, ch) - 1
+      continue
+    }
+    if (ch === 47) {
+      if (str[i + 1] === '/') {
+        const nl = str.indexOf('\n', i + 2)
+        i = nl === -1 ? str.length : nl
+        continue
+      }
+      if (str[i + 1] === '*') {
+        const end = str.indexOf('*/', i + 2)
+        i = end === -1 ? str.length : end + 1
+        continue
+      }
+      if (isRegexStart(str, i)) {
+        i = skipRegexLiteral(str, i) - 1
+        continue
+      }
+    }
+    if (ch === 60 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      readType ??= createInitializerTypeReader(str)
+      const span = readType(i, 0)
+      if (span) {
+        i = span.end - 1
+        continue
+      }
+    }
+    if (ch === 40) parenDepth++
+    else if (ch === 41) parenDepth--
+    else if (ch === 91) bracketDepth++
+    else if (ch === 93) bracketDepth--
+    else if (ch === 123) braceDepth++
+    else if (ch === 125) braceDepth--
+    else if (ch === 44 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      lastComma = i
+    }
+  }
+  return lastComma
 }
 
 /** Check if the text is a single string literal with nothing after it. */
