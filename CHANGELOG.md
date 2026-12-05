@@ -1,5 +1,20 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/dtsx/compare/v0.11.56...v0.11.57)
+
+## 🐛 Bug Fixes
+
+- keep private abstract classes abstract and readonly literal fields literal ([ae3a745](https://github.com/stacksjs/dtsx/commit/ae3a745)) _(by Chris Breuer)_
+
+## 💚 Continuous Integration
+
+- name the Pantry publish token PANTRY_TOKEN ([3687205](https://github.com/stacksjs/dtsx/commit/3687205)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/dtsx/compare/v0.11.55...v0.11.56)
 
 ## 🐛 Bug Fixes
