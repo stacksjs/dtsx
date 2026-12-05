@@ -447,6 +447,7 @@ pub const JsxReader = struct {
     source: []const u8,
     allocator: std.mem.Allocator,
     indexed: bool = false,
+    has_no_jsx: bool = false,
     closing_tags: std.StringHashMapUnmanaged(usize) = .empty,
     headers: std.AutoHashMapUnmanaged(usize, ?JsxTagInfo) = .empty,
     syntax_slashes: std.AutoHashMapUnmanaged(usize, void) = .empty,
@@ -458,11 +459,15 @@ pub const JsxReader = struct {
     }
 
     pub fn isTagSlash(self: *const JsxReader, index: usize) bool {
+        if (self.syntax_slashes.count() == 0) return false;
         return self.syntax_slashes.contains(index);
     }
 
     pub fn read(self: *JsxReader, index: usize) std.mem.Allocator.Error!?JsxTagInfo {
-        if (self.headers.get(index)) |cached| return cached;
+        if (self.has_no_jsx) return null;
+        if (self.headers.count() > 0) {
+            if (self.headers.get(index)) |cached| return cached;
+        }
         if (!self.indexed) {
             var position: usize = 0;
             while (std.mem.indexOfPos(u8, self.source, position, "</")) |opening| {
@@ -474,6 +479,10 @@ pub const JsxReader = struct {
                 position = opening + 2;
             }
             self.indexed = true;
+            if (self.closing_tags.count() == 0 and std.mem.indexOf(u8, self.source, "/>") == null) {
+                self.has_no_jsx = true;
+                return null;
+            }
         }
         const tag = try jsxTagAt(self.source, index, &self.closing_tags, self);
         try self.headers.put(self.allocator, index, tag);

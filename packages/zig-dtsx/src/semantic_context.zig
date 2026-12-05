@@ -30,20 +30,16 @@ pub fn registerNamespaceConstructorBinding(s: *Scanner, name: []const u8, bindin
 }
 
 pub fn namespaceHeaderIsAmbient(s: *Scanner, start: usize, end: usize) bool {
-    const tokens = s.sourceTokens() catch |err| {
+    const header = s.source[start..end];
+    if (std.mem.indexOf(u8, header, "declare") == null) return false;
+    const tokens = syntax.tokenizeDeclarationSyntax(s.allocator, header) catch |err| {
         s.pending_error = err;
         return false;
     };
-    var low: usize = 0;
-    var high = tokens.len;
-    while (low < high) {
-        const middle = (low + high) / 2;
-        if (tokens[middle].start < start) low = middle + 1 else high = middle;
-    }
-    for (tokens[low..]) |token| {
-        if (token.start >= end) break;
-        if (token.kind == .word and std.mem.eql(u8, s.source[token.start..token.end], "declare")) return true;
-        if (token.kind == .word and (std.mem.eql(u8, s.source[token.start..token.end], "namespace") or std.mem.eql(u8, s.source[token.start..token.end], "module"))) return false;
+    defer s.allocator.free(tokens);
+    for (tokens) |token| {
+        if (token.kind == .word and std.mem.eql(u8, header[token.start..token.end], "declare")) return true;
+        if (token.kind == .word and (std.mem.eql(u8, header[token.start..token.end], "namespace") or std.mem.eql(u8, header[token.start..token.end], "module"))) return false;
     }
     return false;
 }
@@ -51,9 +47,11 @@ pub fn namespaceHeaderIsAmbient(s: *Scanner, start: usize, end: usize) bool {
 pub fn deferClassInitializer(s: *Scanner, initializer: []const u8, binding: bool) ![]const u8 {
     var marker = try std.fmt.allocPrint(s.allocator, "__dtsx_constructor_field_{d}__", .{s.constructor_fields.items.len});
     if (!s.constructor_marker_names_loaded) {
-        for (try s.sourceTokens()) |token| {
-            const name = s.source[token.start..token.end];
-            if (token.kind == .word and std.mem.startsWith(u8, name, "__dtsx_constructor_field_")) try s.occupied_constructor_markers.put(s.allocator, name, {});
+        if (std.mem.indexOf(u8, s.source, "__dtsx_constructor_field_") != null) {
+            for (try s.sourceTokens()) |token| {
+                const name = s.source[token.start..token.end];
+                if (token.kind == .word and std.mem.startsWith(u8, name, "__dtsx_constructor_field_")) try s.occupied_constructor_markers.put(s.allocator, name, {});
+            }
         }
         s.constructor_marker_names_loaded = true;
     }
@@ -184,14 +182,21 @@ pub fn expressionType(s: *Scanner, value: []const u8) inference.InferError!?[]co
         }
     }
     const name = try directCall(s.allocator, value) orelse return null;
-    if (functionCount(s.source, try s.sourceTokens(), name) != 1) return null;
+    var matched_text: ?[]const u8 = null;
     for (s.declarations.items) |declaration| {
-        if (declaration.kind == .function_decl and declaration.generics.len == 0 and std.mem.eql(u8, declaration.name, name)) return try @import("value_inference.zig").functionReturn(s.allocator, declaration.text);
+        if (declaration.kind == .function_decl and declaration.generics.len == 0 and std.mem.eql(u8, declaration.name, name)) {
+            matched_text = declaration.text;
+            break;
+        }
     }
-    if (s.non_exported_types.get(name)) |declaration| {
-        if (declaration.kind == .function_decl and declaration.generics.len == 0) return try @import("value_inference.zig").functionReturn(s.allocator, declaration.text);
+    if (matched_text == null and s.non_exported_types_inited) {
+        if (s.non_exported_types.get(name)) |declaration| {
+            if (declaration.kind == .function_decl and declaration.generics.len == 0) matched_text = declaration.text;
+        }
     }
-    return null;
+    const decl_text = matched_text orelse return null;
+    if (functionCount(s.source, try s.sourceTokens(), name) != 1) return null;
+    return try @import("value_inference.zig").functionReturn(s.allocator, decl_text);
 }
 
 pub fn deferReturn(s: *Scanner, body: []const u8, parameters: []const u8, generics: []const u8, is_async: bool) !?[]const u8 {
@@ -205,6 +210,7 @@ pub fn deferReturn(s: *Scanner, body: []const u8, parameters: []const u8, generi
 /// Parse resolved authored dependencies in native code, rejecting overload and generic guesses.
 pub fn importedFunctions(s: *Scanner) anyerror!std.StringHashMap(void) {
     var result = std.StringHashMap(void).init(s.allocator);
+    if (s.inference_sources.len == 0) return result;
     errdefer result.deinit();
     for (s.declarations.items) |declaration| {
         if (declaration.kind != .import_decl) continue;
