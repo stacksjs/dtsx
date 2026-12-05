@@ -4135,7 +4135,7 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
             if (return_type.len == 0 and body.len > 0 and body[0] == '{') {
                 return_type = try inferFunctionBodyReturnType(alloc, body, signature.params, depth + 1);
             } else if (return_type.len == 0 and body.len > 0) {
-                return_type = try inferBodyExpressionType(alloc, body, try bodyParameters(alloc, signature.params, null), depth + 1);
+                return_type = try withoutComments(alloc, try inferBodyExpressionType(alloc, body, try bodyParameters(alloc, signature.params, null), depth + 1));
             }
             if (return_type.len == 0) return_type = "unknown";
 
@@ -4212,7 +4212,7 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
                 const inner = try extractInnerFunctionSignature(alloc, body, generics);
                 return_type = inner;
             } else {
-                return_type = try inferBodyExpressionType(alloc, body, try bodyParameters(alloc, signature.params, null), depth + 1);
+                return_type = try withoutComments(alloc, try inferBodyExpressionType(alloc, body, try bodyParameters(alloc, signature.params, null), depth + 1));
             }
 
             var result = std.array_list.Managed(u8).init(alloc);

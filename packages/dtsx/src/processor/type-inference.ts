@@ -3782,8 +3782,8 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
       returnType = inferFunctionBodyReturnType(body.slice(1, body.endsWith('}') ? -1 : undefined), true, signature.params)
     }
     else {
-      // Expression body - try to infer
-      returnType = inferBodyExpressionType(body, collectParameterTypes(signature.params))
+      // Expression body - try to infer (strip JSDoc comments from returned literal types)
+      returnType = withoutComments(inferBodyExpressionType(body, collectParameterTypes(signature.params)))
     }
 
     const funcType = `${generics}${params} => ${explicitReturnType || returnType.startsWith('Promise<') ? returnType : `Promise<${returnType}>`}`
@@ -3882,7 +3882,7 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
     else {
       // An expression body returns its value, in a union as anywhere else:
       // `[() => 'a']` is `(() => string)[]`, as its `@defaultValue` shows.
-      returnType = inferBodyExpressionType(body, collectParameterTypes(signature.params))
+      returnType = withoutComments(inferBodyExpressionType(body, collectParameterTypes(signature.params)))
     }
 
     const funcType = `${generics}${params} => ${returnType}`
