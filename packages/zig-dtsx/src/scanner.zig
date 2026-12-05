@@ -312,7 +312,9 @@ pub const Scanner = struct {
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_BACKSLASH))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_DOLLAR))) |
                         (chunk == @as(@Vector(16, u8), @splat(ch.CH_LBRACE))) |
-                        (chunk == @as(@Vector(16, u8), @splat(ch.CH_RBRACE)));
+                        (chunk == @as(@Vector(16, u8), @splat(ch.CH_RBRACE))) |
+                        (chunk == @as(@Vector(16, u8), @splat(ch.CH_SQUOTE))) |
+                        (chunk == @as(@Vector(16, u8), @splat(ch.CH_DQUOTE)));
                     if (@reduce(.Or, match_mask)) {
                         const bits: u16 = @bitCast(match_mask);
                         pos += @ctz(bits);
@@ -1615,6 +1617,13 @@ test "scanner template literals balance nested interpolation braces" {
     defer s.deinit();
     s.skipTemplateLiteral();
     try std.testing.expectEqualStrings(" rest", source[s.pos..]);
+
+    const quoted = "`name:${import('./options').Name}` rest";
+    var s2 = Scanner.init(std.testing.allocator, quoted, true, false);
+    defer s2.deinit();
+    s2.skipTemplateLiteral();
+    try std.testing.expectEqual(@as(?anyerror, null), s2.pending_error);
+    try std.testing.expectEqualStrings(" rest", quoted[s2.pos..]);
 }
 
 test "scanner statement skipping does not treat JSX closing tags as regex" {
