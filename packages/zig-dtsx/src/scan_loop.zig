@@ -30,6 +30,8 @@ pub fn scanMainLoop(s: *Scanner) !void {
                     s.has_unknown_top_level_stmt = true;
                     s.pos += 6;
                     s.skipToStatementEnd();
+                } else if (try tryExtractImportAlias(s, stmt_start)) |alias_decl| {
+                    s.putNonExportedType(alias_decl.name, alias_decl);
                 } else {
                     s.external_module = true;
                     const decl = ext.extractImport(s, stmt_start);
@@ -439,6 +441,65 @@ fn extractDefaultExpression(s: *Scanner, stmt_start: usize, expression_start: us
         .start = stmt_start,
         .end = s.pos,
     });
+}
+
+fn tryExtractImportAlias(s: *Scanner, stmt_start: usize) !?types.Declaration {
+    const saved = s.pos;
+    s.pos += 6; // skip 'import'
+    s.skipWhitespaceAndComments();
+    if (s.pos >= s.len or !ch.isIdentStart(s.source[s.pos])) {
+        s.pos = saved;
+        return null;
+    }
+    const alias_name = s.readIdent();
+    if (alias_name.len == 0) {
+        s.pos = saved;
+        return null;
+    }
+    s.skipWhitespaceAndComments();
+    if (s.pos >= s.len or s.source[s.pos] != ch.CH_EQUAL) {
+        s.pos = saved;
+        return null;
+    }
+    s.pos += 1; // skip '='
+    s.skipWhitespaceAndComments();
+    // Distinguish `import x = require('...')` from `import x = Namespace.Target`.
+    if (s.matchWord("require") and s.peekAfterWord("require") == ch.CH_LPAREN) {
+        s.pos = saved;
+        return null;
+    }
+    const target_start = s.pos;
+    const first_part = s.readIdent();
+    if (first_part.len == 0) {
+        s.pos = saved;
+        return null;
+    }
+    while (true) {
+        const before_dot = s.pos;
+        s.skipWhitespaceAndComments();
+        if (s.pos < s.len and s.source[s.pos] == ch.CH_DOT) {
+            s.pos += 1;
+            s.skipWhitespaceAndComments();
+            _ = s.readIdent();
+        } else {
+            s.pos = before_dot;
+            break;
+        }
+    }
+    const target = s.sliceTrimmed(target_start, s.pos);
+    while (s.pos < s.len and (s.source[s.pos] == ch.CH_SPACE or s.source[s.pos] == ch.CH_TAB)) s.pos += 1;
+    if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
+    const comments = ext.extractLeadingComments(s, stmt_start);
+    const text = try std.fmt.allocPrint(s.allocator, "import {s} = {s};", .{ alias_name, target });
+    return .{
+        .kind = .type_decl,
+        .name = alias_name,
+        .text = text,
+        .is_exported = false,
+        .leading_comments = comments,
+        .start = stmt_start,
+        .end = s.pos,
+    };
 }
 
 fn isEntityName(value: []const u8) bool {

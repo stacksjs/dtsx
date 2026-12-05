@@ -531,6 +531,10 @@ fn processInterfaceDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep
 /// Process a type alias declaration for DTS output
 fn processTypeDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_comments: bool) ![]const u8 {
     const comments = try formatComments(alloc, decl.leading_comments, keep_comments);
+    if (ch.startsWith(decl.text, "import ")) {
+        if (comments.len == 0) return decl.text;
+        return std.fmt.allocPrint(alloc, "{s}{s}", .{ comments, decl.text });
+    }
 
     const export_prefix: []const u8 = if (decl.is_exported) "export " else "";
     const declare_prefix: []const u8 = if (!decl.is_exported and !ch.contains(decl.text, " from ")) "declare " else "";

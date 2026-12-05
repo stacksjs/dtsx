@@ -1179,6 +1179,65 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   // --- High-level extraction ---
 
+  /** Recognize a TypeScript import alias (`import Y = A.X`), distinguishing it from `import x = require(...)`. */
+  function tryExtractImportAlias(stmtStart: number): Declaration | null {
+    const saved = pos
+    pos += 6 // skip 'import'
+    skipWhitespaceAndComments()
+    if (pos >= len || !isIdentStart(source.charCodeAt(pos))) {
+      pos = saved
+      return null
+    }
+    const aliasName = readIdent()
+    if (!aliasName) {
+      pos = saved
+      return null
+    }
+    skipWhitespaceAndComments()
+    if (pos >= len || source.charCodeAt(pos) !== CH_EQUAL) {
+      pos = saved
+      return null
+    }
+    pos++ // skip '='
+    skipWhitespaceAndComments()
+    if (matchWord('require') && peekAfterWord('require') === CH_LPAREN) {
+      pos = saved
+      return null
+    }
+    const targetStart = pos
+    const firstPart = readIdent()
+    if (!firstPart) {
+      pos = saved
+      return null
+    }
+    while (true) {
+      const beforeDot = pos
+      skipWhitespaceAndComments()
+      if (pos < len && source.charCodeAt(pos) === CH_DOT) {
+        pos++
+        skipWhitespaceAndComments()
+        readIdent()
+      }
+      else {
+        pos = beforeDot
+        break
+      }
+    }
+    const target = sliceTrimmed(targetStart, pos)
+    while (pos < len && (source.charCodeAt(pos) === CH_SPACE || source.charCodeAt(pos) === CH_TAB)) pos++
+    if (pos < len && source.charCodeAt(pos) === CH_SEMI) pos++
+    const comments = extractLeadingComments(stmtStart)
+    return {
+      kind: 'type',
+      name: aliasName,
+      text: `import ${aliasName} = ${target};`,
+      isExported: false,
+      leadingComments: comments,
+      start: stmtStart,
+      end: pos,
+    }
+  }
+
   /** Extract import statement text from current position */
   function extractImport(start: number): Declaration {
     const stmtStart = start
@@ -3940,7 +3999,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
     // Fast dispatch on first character of keyword
     if (ch0 === 105 /* i */ && matchWord('import')) {
-      declarations.push(extractImport(stmtStart))
+      const aliasDecl = tryExtractImportAlias(stmtStart)
+      if (aliasDecl) {
+        nonExportedTypes.set(aliasDecl.name, aliasDecl)
+      }
+      else {
+        declarations.push(extractImport(stmtStart))
+      }
     }
     else if (ch0 === 101 /* e */ && matchWord('export')) {
       pos += 6 // skip 'export'

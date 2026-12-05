@@ -273,6 +273,11 @@ export function processTypeDeclaration(decl: Declaration, keepComments: boolean 
   // Add comments if present
   const comments = formatComments(decl.leadingComments, keepComments)
 
+  // Local namespace import alias (`import Y = A.X;`)
+  if (decl.text.startsWith('import ')) {
+    return comments + decl.text
+  }
+
   // For type exports like export type { Foo }
   if (decl.text.includes('{') && decl.text.includes('}') && decl.text.includes('from')) {
     return comments + decl.text
