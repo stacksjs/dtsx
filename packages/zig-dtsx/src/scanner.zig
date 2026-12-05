@@ -1227,25 +1227,10 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
         }
         declarations.shrinkRetainingCapacity(kept);
     }
-    var emitted = std.AutoHashMap(usize, void).init(declarations.allocator);
-    defer emitted.deinit();
-    for (declarations.items) |declaration| try emitted.put(declaration.start, {});
-    var resolved = std.StringHashMap(void).init(declarations.allocator);
-    defer resolved.deinit();
-    var decl_names = std.StringHashMap(void).init(declarations.allocator);
-    defer decl_names.deinit();
-
-    var value_decl_names = std.StringHashMap(void).init(declarations.allocator);
-    defer value_decl_names.deinit();
-    for (declarations.items) |d| {
-        try decl_names.put(d.name, {});
-        if (d.kind != .type_decl and d.kind != .interface_decl) try value_decl_names.put(d.name, {});
-    }
-
     // Only names of non-exported declarations are ever queried, so record
     // just those words instead of hashing every identifier occurrence. A
-    // length/first-byte prefilter rejects most words without hashing. The
-    // same pass notes whether a text names a private function/variable:
+    // length/first-byte/last-byte prefilter rejects almost all words without hashing.
+    // The same pass notes whether a text names a private function/variable:
     // every collected value reference is a word of the text, so texts naming
     // none of them are skipped without tokenizing.
     const words = CandidateWords{ .names = non_exported_types, .filter = CandidateFilter.init(non_exported_types) };
@@ -1259,6 +1244,27 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
             }
         }
     }
+    var emitted = std.AutoHashMap(usize, void).init(declarations.allocator);
+    defer emitted.deinit();
+    if (private_classes.count() > 0 or colliding_types.count() > 0) {
+        try emitted.ensureTotalCapacity(@intCast(declarations.items.len));
+        for (declarations.items) |declaration| try emitted.put(declaration.start, {});
+    }
+    var resolved = std.StringHashMap(void).init(declarations.allocator);
+    defer resolved.deinit();
+    var decl_names = std.StringHashMap(void).init(declarations.allocator);
+    defer decl_names.deinit();
+
+    var value_decl_names = std.StringHashMap(void).init(declarations.allocator);
+    defer value_decl_names.deinit();
+    // Only record declaration names that could collide with a non-exported candidate.
+    for (declarations.items) |d| {
+        if (words.filter.mayContain(d.name) and non_exported_types.contains(d.name)) {
+            try decl_names.put(d.name, {});
+            if (d.kind != .type_decl and d.kind != .interface_decl) try value_decl_names.put(d.name, {});
+        }
+    }
+
     var type_references = std.StringHashMap(void).init(declarations.allocator);
     defer type_references.deinit();
     var resolved_types = std.StringHashMap(void).init(declarations.allocator);
@@ -1271,18 +1277,16 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
     var initializer_references = std.StringHashMap(void).init(declarations.allocator);
     defer initializer_references.deinit();
     for (declarations.items) |d| {
-        if (d.value.len > 0) try addInitializerReferences(d.value, &initializer_references);
+        if (d.value.len > 0 and words.filter.has_non_function) try addInitializerReferences(d.value, words, &initializer_references);
         if (d.kind != .import_decl and try words.collect(d.text, &word_set))
             try declaration_refs.collectReferences(declarations.allocator, d, &value_references, type_capture);
     }
 
-    // Move outside loop — reuse across iterations
+    // Move outside loop — reuse across iterations (allocated lazily on first insertion)
     var to_insert = std.array_list.Managed(Declaration).init(declarations.allocator);
-    try to_insert.ensureTotalCapacity(non_exported_types.count());
     defer to_insert.deinit();
 
     var merged = std.array_list.Managed(Declaration).init(declarations.allocator);
-    try merged.ensureTotalCapacity(declarations.items.len + non_exported_types.count());
     defer merged.deinit();
 
     while (true) {
@@ -1361,7 +1365,7 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
         // Add new texts to search
         for (to_insert.items) |d| {
             if (d.kind != .import_decl) {
-                if (d.value.len > 0) try addInitializerReferences(d.value, &initializer_references);
+                if (d.value.len > 0 and words.filter.has_non_function) try addInitializerReferences(d.value, words, &initializer_references);
                 if (try words.collect(d.text, &word_set))
                     try declaration_refs.collectReferences(declarations.allocator, d, &value_references, type_capture);
             }
@@ -1378,8 +1382,21 @@ const CandidateWords = struct {
     /// included), which can only over-approximate the text's tokens. Returns
     /// whether any found name is a private function or variable.
     fn collect(self: CandidateWords, text: []const u8, found: *std.StringHashMap(void)) !bool {
-        if (self.names.count() == 0) return false;
+        const count = self.names.count();
+        if (count == 0 or text.len == 0) return false;
         var mentions_value = false;
+        // For a single candidate name, one SIMD indexOf beats scanning every word.
+        if (count == 1) {
+            var it = self.names.iterator();
+            if (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                if (isWordInText(name, text)) {
+                    try found.put(name, {});
+                    if (entry.value_ptr.kind == .function_decl or entry.value_ptr.kind == .variable_decl) mentions_value = true;
+                }
+            }
+            return mentions_value;
+        }
         var i: usize = 0;
         while (i < text.len) {
             if (!module_syntax.ident_start_table[text[i]]) {
@@ -1400,15 +1417,20 @@ const CandidateWords = struct {
 };
 
 /// Cheap membership prefilter over a fixed set of names: a word can only be in
-/// the set when both its length and its first byte occur among the names.
+/// the set when its length, first byte, and last byte all occur among the names.
 const CandidateFilter = struct {
     lengths: u64 = 0,
     first_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    last_bytes: [4]u64 = .{ 0, 0, 0, 0 },
+    has_non_function: bool = false,
 
     fn init(names: *const std.StringHashMap(Declaration)) CandidateFilter {
         var filter = CandidateFilter{};
-        var it = names.keyIterator();
-        while (it.next()) |name| filter.add(name.*);
+        var it = names.iterator();
+        while (it.next()) |entry| {
+            filter.add(entry.key_ptr.*);
+            if (entry.value_ptr.kind != .function_decl) filter.has_non_function = true;
+        }
         return filter;
     }
 
@@ -1416,6 +1438,8 @@ const CandidateFilter = struct {
         if (name.len == 0) return;
         self.lengths |= lengthBit(name.len);
         self.first_bytes[name[0] >> 6] |= @as(u64, 1) << @intCast(name[0] & 63);
+        const last = name[name.len - 1];
+        self.last_bytes[last >> 6] |= @as(u64, 1) << @intCast(last & 63);
     }
 
     inline fn lengthBit(len: usize) u64 {
@@ -1423,12 +1447,15 @@ const CandidateFilter = struct {
     }
 
     inline fn mayContain(self: CandidateFilter, word: []const u8) bool {
-        return word.len > 0 and self.lengths & lengthBit(word.len) != 0 and
-            self.first_bytes[word[0] >> 6] & (@as(u64, 1) << @intCast(word[0] & 63)) != 0;
+        if (word.len == 0) return false;
+        const last = word[word.len - 1];
+        return self.lengths & lengthBit(word.len) != 0 and
+            self.first_bytes[word[0] >> 6] & (@as(u64, 1) << @intCast(word[0] & 63)) != 0 and
+            self.last_bytes[last >> 6] & (@as(u64, 1) << @intCast(last & 63)) != 0;
     }
 };
 
-fn addInitializerReferences(value: []const u8, references: *std.StringHashMap(void)) !void {
+fn addInitializerReferences(value: []const u8, words: CandidateWords, references: *std.StringHashMap(void)) !void {
     var i: usize = 0;
     while (i < value.len) {
         const c = value[i];
@@ -1458,6 +1485,8 @@ fn addInitializerReferences(value: []const u8, references: *std.StringHashMap(vo
         const start = i;
         i += 1;
         while (i < value.len and ch.isIdentChar(value[i])) i += 1;
+        const word = value[start..i];
+        if (!words.filter.mayContain(word) or !words.names.contains(word)) continue;
         var before = start;
         while (before > 0 and ch.isWhitespace(value[before - 1])) before -= 1;
         var after = i;
@@ -1467,7 +1496,7 @@ fn addInitializerReferences(value: []const u8, references: *std.StringHashMap(vo
         const is_spread = start >= 3 and std.mem.eql(u8, value[start - 3 .. start], "...");
         if (next == ':' or (previous == '.' and !is_spread)) continue;
         if (next == '(' and (previous == '{' or previous == ',')) continue;
-        try references.put(value[start..i], {});
+        try references.put(word, {});
     }
 }
 
