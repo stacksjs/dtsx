@@ -184,6 +184,9 @@ fn handleExport(s: *Scanner, stmt_start: usize) !void {
         } else if (dch == 'c' and s.matchWord("class")) {
             const decl = ext.extractClass(s, stmt_start, true, false, true);
             try s.declarations.append(decl);
+        } else if (dch == 'i' and s.matchWord("interface")) {
+            const decl = ext.extractInterfaceDefault(s, stmt_start, true, true);
+            try s.declarations.append(decl);
         } else if (dch == 'a') {
             // Combined dispatch — both async and abstract start with 'a',
             // and only one matchWord runs per code path.
@@ -268,6 +271,21 @@ fn handleExport(s: *Scanner, stmt_start: usize) !void {
             if (s.matchWord("class")) {
                 const decl = ext.extractClass(s, stmt_start, true, true, false);
                 try s.declarations.append(decl);
+            }
+        } else if (s.matchWord("as")) {
+            s.skipToStatementEnd();
+            const text = s.sliceTrimmed(stmt_start, s.pos);
+            if (text.len > 0) {
+                const comments = ext.extractLeadingComments(s, stmt_start);
+                try s.declarations.append(.{
+                    .kind = .export_decl,
+                    .name = "",
+                    .text = text,
+                    .is_exported = true,
+                    .leading_comments = comments,
+                    .start = stmt_start,
+                    .end = s.pos,
+                });
             }
         } else {
             s.skipToStatementEnd();

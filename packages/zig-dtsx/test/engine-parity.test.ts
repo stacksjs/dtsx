@@ -64,6 +64,7 @@ const cases: Array<[string, string, boolean, string]> = [
   ["nested object literal indentation", "export const config = { port: 3000, features: { cache: true, limits: { max: 1 } }, list: [{ id: 1 }] }", false, "/** @defaultValue `{ port: 3000, features: { cache: true, limits: { max: 1 } }, list: [{ id: 1 }] }` */\nexport declare const config: {\n  /** @defaultValue 3000 */\n  port: number;\n  features: {\n    /** @defaultValue true */\n    cache: boolean;\n    limits: {\n      /** @defaultValue 1 */\n      max: number\n    }\n  };\n  list: {\n    /** @defaultValue 1 */\n    id: number\n  }[]\n};"],
   ["class method object return indentation", "export class K {\n  make() { return { a: 1, b: { c: 'x' } } }\n  get info() { return { ok: true } }\n}", false, "export declare class K {\n  make(): {\n    a: number;\n    b: {\n      c: string\n    }\n  };\n  get info(): {\n    ok: boolean\n  };\n}"],
   ["nested template literal and parenthesized comma operator", "export const s = `a${`b, c`}`\nexport const q = `a${`b ? c : d`}`\nexport const c = (1, 2, 'end')", false, "export declare const s: string;\nexport declare const q: string;\nexport declare const c: 'end';"],
+  ["export default interface and export as namespace", "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib", false, "export default interface Props<T = string> {\n  title: T\n}\nexport as namespace MyLib;"],
 ]
 
 describeIf('native and TypeScript engine parity', () => {

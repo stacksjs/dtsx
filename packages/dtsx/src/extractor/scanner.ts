@@ -2479,7 +2479,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
    * Extract interface declaration.
    * pos should be at 'interface' keyword.
    */
-  function extractInterface(declStart: number, isExported: boolean): Declaration {
+  function extractInterface(declStart: number, isExported: boolean, isDefault: boolean = false): Declaration {
     pos += 9 // skip 'interface'
     skipWhitespaceAndComments()
 
@@ -2518,7 +2518,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const body = cleanBraceBlock(rawBody)
 
     // Build DTS text
-    const text = `${isExported ? 'export ' : ''}declare interface ${name}${generics}${extendsClause ? ` extends ${extendsClause}` : ''} ${body}`
+    const prefix = isDefault ? 'export default interface ' : `${isExported ? 'export ' : ''}declare interface `
+    const text = `${prefix}${name}${generics}${extendsClause ? ` extends ${extendsClause}` : ''} ${body}`
     const comments = extractLeadingComments(declStart)
 
     return {
@@ -3894,6 +3895,10 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
         else if (dch === 99 /* c */ && matchWord('class')) {
           const decl = extractClass(stmtStart, true, false, true)
+          declarations.push(decl)
+        }
+        else if (dch === 105 /* i */ && matchWord('interface')) {
+          const decl = extractInterface(stmtStart, true, true)
           declarations.push(decl)
         }
         else if (dch === 97 /* a */ && matchWord('abstract')) {

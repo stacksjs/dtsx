@@ -226,7 +226,7 @@ export function processInterfaceDeclaration(decl: Declaration, keepComments: boo
   const text = decl.text
 
   // If the extractor's text already starts with proper keywords, use it
-  if (text.startsWith('export declare interface') || text.startsWith('declare interface')) {
+  if (text.startsWith('export declare interface') || text.startsWith('declare interface') || text.startsWith('export default interface')) {
     return comments + text
   }
 

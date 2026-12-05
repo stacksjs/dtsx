@@ -483,7 +483,7 @@ fn processInterfaceDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep
     const comments = try formatComments(alloc, decl.leading_comments, keep_comments);
 
     // If the text already starts with proper keywords, use it
-    if (ch.startsWith(decl.text, "export declare interface") or ch.startsWith(decl.text, "declare interface")) {
+    if (ch.startsWith(decl.text, "export declare interface") or ch.startsWith(decl.text, "declare interface") or ch.startsWith(decl.text, "export default interface")) {
         if (comments.len == 0) return decl.text;
         const buf = try alloc.alloc(u8, comments.len + decl.text.len);
         @memcpy(buf[0..comments.len], comments);
@@ -1252,7 +1252,8 @@ fn processDeclarationsInternal(
                 .interface_decl => {
                     // Fast path: text already has correct keywords → direct emit
                     if (decl.text.len > 0 and (ch.startsWith(decl.text, "export declare interface") or
-                        ch.startsWith(decl.text, "declare interface")))
+                        ch.startsWith(decl.text, "declare interface") or
+                        ch.startsWith(decl.text, "export default interface")))
                     {
                         if (result.items.len > 0) try result.append('\n');
                         if (keep_comments) {

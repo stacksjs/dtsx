@@ -1811,6 +1811,10 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
 
 /// Extract interface declaration
 pub fn extractInterface(s: *Scanner, decl_start: usize, is_exported: bool) Declaration {
+    return extractInterfaceDefault(s, decl_start, is_exported, false);
+}
+
+pub fn extractInterfaceDefault(s: *Scanner, decl_start: usize, is_exported: bool, is_default: bool) Declaration {
     s.pos += 9; // skip 'interface'
     s.skipWhitespaceAndComments();
 
@@ -1847,8 +1851,8 @@ pub fn extractInterface(s: *Scanner, decl_start: usize, is_exported: bool) Decla
 
     // Build DTS text — direct alloc + memcpy for better cache behavior on the
     // many-interfaces hot path.
-    const export_prefix: []const u8 = if (is_exported) "export " else "";
-    const declare_kw = "declare interface ";
+    const export_prefix: []const u8 = if (is_default) "export default " else if (is_exported) "export " else "";
+    const declare_kw: []const u8 = if (is_default) "interface " else "declare interface ";
     const extends_kw: []const u8 = if (extends_clause.len > 0) " extends " else "";
     const total = export_prefix.len + declare_kw.len + name.len + generics.len +
         extends_kw.len + extends_clause.len + 1 + body.len;
