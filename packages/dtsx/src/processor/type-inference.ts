@@ -246,6 +246,9 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     return 'symbol'
   }
 
+  const builtinType = inferBuiltinValueType(trimmed, _depth, keyConstants)
+  if (builtinType) return builtinType
+
   // Tagged template literals (check early). A template inside an array or
   // object literal is one of its members, not the kind of the whole value.
   const isBracketedLiteral = (firstCode === 91 && lastCode === 93) || (firstCode === 123 && lastCode === 125)
@@ -401,9 +404,15 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
       const rightExpr = trimmed.slice(idx + op.length).trim()
       const left = inferNarrowType(leftExpr, isConst, true, _depth + 1, keyConstants)
       const right = inferNarrowType(rightExpr, isConst, true, _depth + 1, keyConstants)
-      if (op === '??' && (left === 'null' || left === 'undefined')) return right
+      if (op === '??') {
+        if (left === 'null' || left === 'undefined') return right
+        const truthiness = staticTruthiness(leftExpr)
+        if (truthiness !== 'unknown') return left
+        const nonNullLeft = stripNullishFromUnion(left)
+        if (!nonNullLeft) return right
+        return unionOfTypes(nonNullLeft, right)
+      }
       const truthiness = staticTruthiness(leftExpr)
-      if (op === '??' && truthiness !== 'unknown') return left
       if (op === '&&') {
         if (truthiness === 'truthy') return inferNarrowType(rightExpr, isConst, inUnion, _depth + 1, keyConstants)
         if (truthiness === 'falsy') return left
@@ -1123,6 +1132,13 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
           i = close === -1 ? body.length : close + 2
           continue
         }
+        if (expressionChar === 47) {
+          const reEnd = skipBodyRegex(body, expressionStart, i)
+          if (reEnd !== -1) {
+            i = reEnd
+            continue
+          }
+        }
         if (expressionChar === 40) parenDepth++
         else if (expressionChar === 41) parenDepth--
         else if (expressionChar === 91) bracketDepth++
@@ -1415,6 +1431,103 @@ function collectHeaderLocalBindings(body: string, parameterTypes: Map<string, st
   }
 }
 
+const MATH_NUMBER_CONSTANTS = new Set(['PI', 'E', 'LN2', 'LN10', 'LOG2E', 'LOG10E', 'SQRT1_2', 'SQRT2'])
+const NUMBER_CONSTANTS = new Set(['MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'MAX_VALUE', 'MIN_VALUE', 'EPSILON', 'POSITIVE_INFINITY', 'NEGATIVE_INFINITY', 'NaN'])
+const WELL_KNOWN_SYMBOLS = new Set(['iterator', 'asyncIterator', 'dispose', 'asyncDispose', 'toStringTag', 'hasInstance', 'isConcatSpreadable', 'match', 'matchAll', 'replace', 'search', 'species', 'split', 'toPrimitive', 'unscopables'])
+
+function skipBodyRegex(content: string, expressionStart: number, index: number): number {
+  if (index >= content.length || content.charCodeAt(index) !== 47) return -1
+  const next = content.charCodeAt(index + 1)
+  if (next === 47 || next === 42) return -1
+  let canStart = false
+  let prev = index
+  while (prev > expressionStart && content.charCodeAt(prev - 1) <= 32) prev--
+  if (prev === expressionStart) {
+    canStart = true
+  }
+  else {
+    const pc = content[prev - 1]
+    if ('([{,;:=!?&|^~+-*%<>'.includes(pc)) {
+      canStart = true
+    }
+    else if (isWordChar(content.charCodeAt(prev - 1))) {
+      let ws = prev - 1
+      while (ws > expressionStart && isWordChar(content.charCodeAt(ws - 1))) ws--
+      const w = content.slice(ws, prev)
+      if (w === 'return' || w === 'yield' || w === 'typeof' || w === 'void' || w === 'in' || w === 'of' || w === 'await') {
+        canStart = true
+      }
+    }
+  }
+  if (!canStart) return -1
+  let i = index + 1
+  let inClass = false
+  while (i < content.length) {
+    const c = content.charCodeAt(i)
+    if (c === 10 || c === 13) return -1
+    if (c === 92) { i += 2; continue }
+    if (c === 91) inClass = true
+    else if (c === 93) inClass = false
+    else if (c === 47 && !inClass) {
+      i++
+      while (i < content.length && isWordChar(content.charCodeAt(i))) i++
+      return i
+    }
+    i++
+  }
+  return -1
+}
+
+function stripNullishFromUnion(left: string): string {
+  if (left === 'null' || left === 'undefined') return ''
+  if (!left.includes('|')) return left
+  const members = unionMembers(left)
+  if (!members) return left
+  const kept = members.filter(m => m !== 'null' && m !== 'undefined')
+  return kept.join(' | ')
+}
+
+function inferBuiltinValueType(trimmed: string, depth: number, keyConstants?: KeyConstants): string | undefined {
+  if (trimmed.length < 6) return undefined
+  const c0 = trimmed.charCodeAt(0)
+  if (c0 === 47) {
+    const reEnd = skipBodyRegex(trimmed, 0, 0)
+    if (reEnd !== -1 && reEnd < trimmed.length && trimmed.charCodeAt(reEnd) === 46) {
+      const rest = trimmed.slice(reEnd + 1)
+      if (rest.startsWith('test(') && findMatchingBracket(rest, 4, '(', ')') === rest.length - 1) return 'boolean'
+      if (rest.startsWith('exec(') && findMatchingBracket(rest, 4, '(', ')') === rest.length - 1) return 'RegExpExecArray | null'
+    }
+  }
+  if (c0 === 66 /* B */ && trimmed.startsWith('Boolean(') && findMatchingBracket(trimmed, 7, '(', ')') === trimmed.length - 1) return 'boolean'
+  if (c0 === 78 /* N */) {
+    if (trimmed.startsWith('Number(') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1) return 'number'
+    if (trimmed.startsWith('Number.') && NUMBER_CONSTANTS.has(trimmed.slice(7))) return 'number'
+  }
+  if (c0 === 83 /* S */) {
+    if (trimmed.startsWith('String(') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1) return 'string'
+    if (trimmed.startsWith('Symbol.') && WELL_KNOWN_SYMBOLS.has(trimmed.slice(7))) return `typeof ${trimmed}`
+  }
+  if (c0 === 77 /* M */ && trimmed.startsWith('Math.') && MATH_NUMBER_CONSTANTS.has(trimmed.slice(5))) return 'number'
+  if (c0 === 115 /* s */ && trimmed.startsWith('structuredClone(') && findMatchingBracket(trimmed, 15, '(', ')') === trimmed.length - 1) {
+    const args = parseArrayElements(trimmed.slice(16, -1).trim())
+    const arg = args[0]?.trim()
+    if (arg) {
+      if (isEntityName(arg) && !isReservedUtilityIdent(arg)) return `typeof ${arg}`
+      const t = inferNarrowType(arg, false, false, depth + 1, keyConstants)
+      if (t !== 'unknown') return t
+    }
+  }
+  if (c0 === 79 /* O */ && trimmed.startsWith('Object.seal(') && findMatchingBracket(trimmed, 11, '(', ')') === trimmed.length - 1) {
+    const arg = trimmed.slice(12, -1).trim()
+    if (arg) {
+      if (isEntityName(arg) && !isReservedUtilityIdent(arg)) return `typeof ${arg}`
+      const t = inferNarrowType(arg, false, false, depth + 1, keyConstants)
+      if (t !== 'unknown') return t
+    }
+  }
+  return undefined
+}
+
 /** Infer `Generator<Y, R, unknown>` / `AsyncGenerator<Y, R, unknown>` from top-level `yield` and `return` statements. */
 export function inferGeneratorBodyReturnType(
   body: string,
@@ -1499,6 +1612,13 @@ export function inferGeneratorBodyReturnType(
           const close = body.indexOf('*/', i + 2)
           i = close === -1 ? body.length : close + 2
           continue
+        }
+        if (ec === 47) {
+          const reEnd = skipBodyRegex(body, expressionStart, i)
+          if (reEnd !== -1) {
+            i = reEnd
+            continue
+          }
         }
         if (ec === 40) parenDepth++
         else if (ec === 41) {
@@ -2237,7 +2357,7 @@ function inferPrefixAssertion(value: string): string | undefined {
   return value.slice(1, span.end - 1).trim()
 }
 
-function isRegexLiteral(value: string): boolean {
+export function isRegexLiteral(value: string): boolean {
   if (value.length < 2 || value[0] !== '/') return false
   let inCharacterClass = false
   for (let i = 1; i < value.length; i++) {

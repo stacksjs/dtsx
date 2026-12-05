@@ -16,7 +16,7 @@ import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyn
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
 import { extractAllImportedItems } from '../processor/imports'
-import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
+import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, isRegexLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
 
@@ -2169,6 +2169,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       return 'unknown[]'
     if (v.startsWith('{'))
       return 'Record<string, unknown>'
+    if (v.startsWith('/') && isRegexLiteral(v))
+      return 'RegExp'
     if (isFunctionExpression(v))
       return inferFunctionType(v, false, 0, false)
     return inferCallType(v) ?? 'unknown'

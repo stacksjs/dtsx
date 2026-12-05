@@ -624,6 +624,7 @@ pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
         '\'', '"' => if (v.len >= 2 and v[v.len - 1] == v[0]) "string" else "unknown",
         '`' => if (isPlainTemplateLiteral(v)) "string" else "unknown",
         '-', '.', '0'...'9' => if (isNumericLiteral(v)) "number" else if (isBigIntLiteral(v)) "bigint" else "unknown",
+        '/' => if (type_inf.isRegexLiteral(v)) "RegExp" else "unknown",
         else => "unknown",
     };
     if (!std.mem.eql(u8, simple, "unknown")) return simple;

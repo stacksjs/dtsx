@@ -128,7 +128,7 @@ fn isSimpleConstLiteral(value: []const u8) bool {
     return false;
 }
 
-fn isRegexLiteral(value: []const u8) bool {
+pub fn isRegexLiteral(value: []const u8) bool {
     if (value.len < 2 or value[0] != '/') return false;
     var in_character_class = false;
     var i: usize = 1;
@@ -2005,6 +2005,140 @@ fn appendHeaderLocalBindings(alloc: std.mem.Allocator, parameters: []const u8, c
     return try out.toOwnedSlice();
 }
 
+/// Advance past a regex literal starting at `index` inside a return/yield expression,
+/// or return null if `/` is a division operator.
+fn skipBodyRegex(content: []const u8, expression_start: usize, index: usize) ?usize {
+    if (index >= content.len or content[index] != '/') return null;
+    if (index + 1 < content.len and (content[index + 1] == '/' or content[index + 1] == '*')) return null;
+    var can_start = false;
+    var prev = index;
+    while (prev > expression_start and (content[prev - 1] == ' ' or content[prev - 1] == '\t' or content[prev - 1] == '\n' or content[prev - 1] == '\r')) prev -= 1;
+    if (prev == expression_start) {
+        can_start = true;
+    } else {
+        const pc = content[prev - 1];
+        if (std.mem.indexOfScalar(u8, "([{,;:=!?&|^~+-*%<>", pc) != null) {
+            can_start = true;
+        } else if (ch.isIdentChar(pc)) {
+            var ws = prev - 1;
+            while (ws > expression_start and ch.isIdentChar(content[ws - 1])) ws -= 1;
+            const w = content[ws..prev];
+            if (std.mem.eql(u8, w, "return") or std.mem.eql(u8, w, "yield") or std.mem.eql(u8, w, "typeof") or std.mem.eql(u8, w, "void") or std.mem.eql(u8, w, "in") or std.mem.eql(u8, w, "of") or std.mem.eql(u8, w, "await")) {
+                can_start = true;
+            }
+        }
+    }
+    if (!can_start) return null;
+    var i = index + 1;
+    var in_class = false;
+    while (i < content.len) : (i += 1) {
+        const c = content[i];
+        if (c == '\n' or c == '\r') return null;
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '[') in_class = true else if (c == ']') in_class = false else if (c == '/' and !in_class) {
+            i += 1;
+            while (i < content.len and ch.isIdentChar(content[i])) i += 1;
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Remove `null` and `undefined` union members from `left` for `??` nullish coalescing.
+fn stripNullishFromUnion(alloc: std.mem.Allocator, left: []const u8) InferError!?[]const u8 {
+    if (std.mem.eql(u8, left, "null") or std.mem.eql(u8, left, "undefined")) return "";
+    if (std.mem.indexOf(u8, left, "|") == null) return left;
+    const members = (try unionMembers(alloc, left)) orelse return left;
+    var kept = std.array_list.Managed([]const u8).init(alloc);
+    for (members) |m| {
+        if (std.mem.eql(u8, m, "null") or std.mem.eql(u8, m, "undefined")) continue;
+        try kept.append(m);
+    }
+    if (kept.items.len == 0) return "";
+    if (kept.items.len == members.len) return left;
+    if (kept.items.len == 1) return kept.items[0];
+    var out = std.array_list.Managed(u8).init(alloc);
+    for (kept.items, 0..) |m, idx| {
+        if (idx > 0) try out.appendSlice(" | ");
+        try out.appendSlice(m);
+    }
+    return try out.toOwnedSlice();
+}
+
+fn inferBuiltinValueType(alloc: std.mem.Allocator, trimmed: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError!?[]const u8 {
+    if (trimmed.len < 6) return null;
+    if (trimmed[0] == '/') {
+        if (skipBodyRegex(trimmed, 0, 0)) |re_end| {
+            if (re_end < trimmed.len and trimmed[re_end] == '.') {
+                const rest = trimmed[re_end + 1 ..];
+                if (ch.startsWith(rest, "test(") and findMatchingBracket(rest, 4, '(', ')') == rest.len - 1) return "boolean";
+                if (ch.startsWith(rest, "exec(") and findMatchingBracket(rest, 4, '(', ')') == rest.len - 1) return "RegExpExecArray | null";
+            }
+        }
+    }
+    switch (trimmed[0]) {
+        'B' => if (ch.startsWith(trimmed, "Boolean(") and findMatchingBracket(trimmed, 7, '(', ')') == trimmed.len - 1) return "boolean",
+        'N' => {
+            if (ch.startsWith(trimmed, "Number(") and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1) return "number";
+            if (ch.startsWith(trimmed, "Number.")) {
+                const prop = trimmed[7..];
+                if (std.mem.eql(u8, prop, "MAX_SAFE_INTEGER") or std.mem.eql(u8, prop, "MIN_SAFE_INTEGER") or
+                    std.mem.eql(u8, prop, "MAX_VALUE") or std.mem.eql(u8, prop, "MIN_VALUE") or
+                    std.mem.eql(u8, prop, "EPSILON") or std.mem.eql(u8, prop, "POSITIVE_INFINITY") or
+                    std.mem.eql(u8, prop, "NEGATIVE_INFINITY") or std.mem.eql(u8, prop, "NaN")) return "number";
+            }
+        },
+        'S' => {
+            if (ch.startsWith(trimmed, "String(") and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1) return "string";
+            if (ch.startsWith(trimmed, "Symbol.")) {
+                const prop = trimmed[7..];
+                if (std.mem.eql(u8, prop, "iterator") or std.mem.eql(u8, prop, "asyncIterator") or
+                    std.mem.eql(u8, prop, "dispose") or std.mem.eql(u8, prop, "asyncDispose") or
+                    std.mem.eql(u8, prop, "toStringTag") or std.mem.eql(u8, prop, "hasInstance") or
+                    std.mem.eql(u8, prop, "isConcatSpreadable") or std.mem.eql(u8, prop, "match") or
+                    std.mem.eql(u8, prop, "matchAll") or std.mem.eql(u8, prop, "replace") or
+                    std.mem.eql(u8, prop, "search") or std.mem.eql(u8, prop, "species") or
+                    std.mem.eql(u8, prop, "split") or std.mem.eql(u8, prop, "toPrimitive") or
+                    std.mem.eql(u8, prop, "unscopables"))
+                {
+                    return try std.fmt.allocPrint(alloc, "typeof {s}", .{trimmed});
+                }
+            }
+        },
+        'M' => if (ch.startsWith(trimmed, "Math.")) {
+            const prop = trimmed[5..];
+            if (std.mem.eql(u8, prop, "PI") or std.mem.eql(u8, prop, "E") or
+                std.mem.eql(u8, prop, "LN2") or std.mem.eql(u8, prop, "LN10") or
+                std.mem.eql(u8, prop, "LOG2E") or std.mem.eql(u8, prop, "LOG10E") or
+                std.mem.eql(u8, prop, "SQRT1_2") or std.mem.eql(u8, prop, "SQRT2")) return "number";
+        },
+        's' => if (ch.startsWith(trimmed, "structuredClone(") and findMatchingBracket(trimmed, 15, '(', ')') == trimmed.len - 1) {
+            const args = try parseArrayElements(alloc, trim(trimmed[16 .. trimmed.len - 1]));
+            if (args.len >= 1) {
+                const arg = trim(args[0]);
+                if (arg.len > 0) {
+                    if (isEntityName(arg) and !isReservedUtilityIdent(arg)) return try std.fmt.allocPrint(alloc, "typeof {s}", .{arg});
+                    const t = try inferNarrowTypeWithKeyConstants(alloc, arg, false, false, depth + 1, key_constants);
+                    if (!std.mem.eql(u8, t, "unknown")) return t;
+                }
+            }
+        },
+        'O' => if (ch.startsWith(trimmed, "Object.seal(") and findMatchingBracket(trimmed, 11, '(', ')') == trimmed.len - 1) {
+            const arg = trim(trimmed[12 .. trimmed.len - 1]);
+            if (arg.len > 0) {
+                if (isEntityName(arg) and !isReservedUtilityIdent(arg)) return try std.fmt.allocPrint(alloc, "typeof {s}", .{arg});
+                const t = try inferNarrowTypeWithKeyConstants(alloc, arg, false, false, depth + 1, key_constants);
+                if (!std.mem.eql(u8, t, "unknown")) return t;
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
 pub fn inferGeneratorBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []const u8, raw_parameters: []const u8, is_async: bool, depth: usize, class_scope: ?*ClassScope, generics: []const u8) InferError![]const u8 {
     const content = if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') body[1 .. body.len - 1] else body;
     const parameters = try appendHeaderLocalBindings(alloc, try bodyParameters(alloc, raw_parameters, class_scope), content);
@@ -2089,6 +2223,12 @@ pub fn inferGeneratorBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []con
             if (c == '/' and i + 1 < content.len and content[i + 1] == '*') {
                 i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
                 continue;
+            }
+            if (c == '/') {
+                if (skipBodyRegex(content, expression_start, i)) |re_end| {
+                    i = re_end;
+                    continue;
+                }
             }
             if (c == '(') paren_depth += 1 else if (c == ')') {
                 if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
@@ -2229,6 +2369,12 @@ pub fn inferFunctionBodyReturnTypeGeneric(alloc: std.mem.Allocator, body: []cons
             if (c == '/' and i + 1 < content.len and content[i + 1] == '*') {
                 i = if (ch.indexOf(content, "*/", i + 2)) |end| end + 2 else content.len;
                 continue;
+            }
+            if (c == '/') {
+                if (skipBodyRegex(content, expression_start, i)) |re_end| {
+                    i = re_end;
+                    continue;
+                }
             }
             if (c == '(') paren_depth += 1 else if (c == ')') paren_depth -= 1 else if (c == '[') bracket_depth += 1 else if (c == ']') bracket_depth -= 1 else if (c == '{') brace_depth += 1 else if (c == '}') {
                 if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0) break;
@@ -3257,6 +3403,9 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // Symbol.for
     if (ch.startsWith(trimmed, "Symbol.for(")) return "symbol";
 
+    // Built-in conversions, Math/Number constants, well-known Symbols, structuredClone, Object.seal, regex method calls
+    if (try inferBuiltinValueType(alloc, trimmed, depth, key_constants)) |builtin_t| return builtin_t;
+
     // Single-pass scan for substring hints — skip for short values where hints can't appear
     const hints = if (trimmed.len >= 4) ValueHints.scan(trimmed) else ValueHints{};
 
@@ -3394,8 +3543,14 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
             const right_expression = trim(trimmed[index + operator.len ..]);
             const left = try inferNarrowTypeWithKeyConstants(alloc, left_expression, is_const, true, depth + 1, key_constants);
             const right = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[index + operator.len ..]), is_const, true, depth + 1, key_constants);
-            if (std.mem.eql(u8, operator, "??") and (std.mem.eql(u8, left, "null") or std.mem.eql(u8, left, "undefined"))) return right;
-            if (std.mem.eql(u8, operator, "??") and staticTruthiness(left_expression) != .unknown) return left;
+            if (std.mem.eql(u8, operator, "??")) {
+                if (std.mem.eql(u8, left, "null") or std.mem.eql(u8, left, "undefined")) return right;
+                if (staticTruthiness(left_expression) != .unknown) return left;
+                if (try stripNullishFromUnion(alloc, left)) |non_null_left| {
+                    if (non_null_left.len == 0) return right;
+                    return unionOf(alloc, non_null_left, right);
+                }
+            }
             if (std.mem.eql(u8, operator, "&&")) switch (staticTruthiness(left_expression)) {
                 .truthy => return inferNarrowTypeWithKeyConstants(alloc, right_expression, is_const, in_union, depth + 1, key_constants),
                 .falsy => return left,
