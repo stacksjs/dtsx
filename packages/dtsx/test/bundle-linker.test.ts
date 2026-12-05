@@ -40,4 +40,12 @@ describe('renameIdentifiers', () => {
     expect(renameIdentifiers('declare namespace Box { interface T { value: number } function make(value: T): T; }', renames)).toBe('declare namespace Box_1 { interface T { value: number } function make(value: T): T; }')
     expect(renameIdentifiers('type Label = `T-${T}`;', renames)).toBe('type Label = `T-${T_1}`;')
   })
+
+  it('preserves modified property names and method names while renaming multiline conditional branches', () => {
+    const renames = new Map([['Item', 'Item_1'], ['run', 'run_1'], ['Foo', 'Foo_1']])
+    expect(renameIdentifiers('declare interface Box {\n  readonly Item: string;\n  run(): Item;\n  run<T>(x: T): Item;\n}', renames))
+      .toBe('declare interface Box {\n  readonly Item: string;\n  run(): Item_1;\n  run<T>(x: T): Item_1;\n}')
+    expect(renameIdentifiers('type Pick<T> = T extends string ?\n  Foo : number;', renames))
+      .toBe('type Pick<T> = T extends string ?\n  Foo_1 : number;')
+  })
 })

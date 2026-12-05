@@ -3944,7 +3944,8 @@ fn inferMapLiteralArgs(alloc: std.mem.Allocator, args: []const u8) InferError!?[
 
 fn inferPromiseRaceType(alloc: std.mem.Allocator, value: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError![]const u8 {
     const paren_start = std.mem.indexOfScalar(u8, value, '(') orelse return "Promise<unknown>";
-    const paren_end = std.mem.lastIndexOfScalar(u8, value, ')') orelse return "Promise<unknown>";
+    const paren_end = findMatchingBracket(value, paren_start, '(', ')') orelse return "Promise<unknown>";
+    if (paren_end != value.len - 1) return "Promise<unknown>";
     if (paren_end <= paren_start + 1) return "Promise<never>";
     const argument = trim(value[paren_start + 1 .. paren_end]);
     if (argument.len < 2 or argument[0] != '[' or argument[argument.len - 1] != ']') return "Promise<unknown>";
@@ -3979,7 +3980,8 @@ fn unwrapPromiseType(value: []const u8) []const u8 {
 
 fn inferPromiseAllSettledType(alloc: std.mem.Allocator, value: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError![]const u8 {
     const paren_start = std.mem.indexOfScalar(u8, value, '(') orelse return "Promise<PromiseSettledResult<unknown>[]>";
-    const paren_end = std.mem.lastIndexOfScalar(u8, value, ')') orelse return "Promise<PromiseSettledResult<unknown>[]>";
+    const paren_end = findMatchingBracket(value, paren_start, '(', ')') orelse return "Promise<unknown>";
+    if (paren_end != value.len - 1) return "Promise<unknown>";
     if (paren_end <= paren_start + 1) return "Promise<[]>";
     const argument = trim(value[paren_start + 1 .. paren_end]);
     if (argument.len < 2 or argument[0] != '[' or argument[argument.len - 1] != ']') return "Promise<PromiseSettledResult<unknown>[]>";
@@ -4000,29 +4002,59 @@ fn inferPromiseAllSettledType(alloc: std.mem.Allocator, value: []const u8, depth
 
 /// Infer type from Promise expression
 fn inferPromiseType(alloc: std.mem.Allocator, value: []const u8, is_const: bool, depth: usize, key_constants: ?*const KeyConstants) InferError![]const u8 {
-    if (ch.startsWith(value, "Promise.resolve(")) {
-        // Extract argument — single-byte searches use the SIMD scalar paths.
-        const paren_start = std.mem.indexOfScalar(u8, value, '(') orelse return "Promise<unknown>";
-        const paren_end = std.mem.lastIndexOfScalar(u8, value, ')') orelse return "Promise<unknown>";
-        if (paren_end > paren_start + 1) {
-            const arg = trim(value[paren_start + 1 .. paren_end]);
-            // Promise resolved values are immutable, so preserve is_const from context
-            const arg_type = try inferNarrowTypeWithKeyConstants(alloc, arg, is_const, false, depth + 1, key_constants);
-            var result = std.array_list.Managed(u8).init(alloc);
-            try result.appendSlice("Promise<");
-            try result.appendSlice(arg_type);
-            try result.append('>');
-            return result.toOwnedSlice();
+    if (ch.startsWith(value, "Promise.withResolvers")) {
+        const after = value["Promise.withResolvers".len..];
+        if (after.len >= 2 and after[0] == '(' and findMatchingBracket(after, 0, '(', ')') == after.len - 1) {
+            return "PromiseWithResolvers<unknown>";
         }
-        return "Promise<unknown>";
+        if (after.len >= 4 and after[0] == '<') {
+            if (findMatchingBracket(after, 0, '<', '>')) |gt| {
+                const call = trim(after[gt + 1 ..]);
+                if (call.len >= 2 and call[0] == '(' and findMatchingBracket(call, 0, '(', ')') == call.len - 1) {
+                    const type_arg = trim(after[1..gt]);
+                    if (type_arg.len > 0) return std.fmt.allocPrint(alloc, "PromiseWithResolvers<{s}>", .{type_arg});
+                    return "PromiseWithResolvers<unknown>";
+                }
+            }
+        }
     }
-    if (ch.startsWith(value, "Promise.reject(")) return "Promise<never>";
+    if (ch.startsWith(value, "Promise.resolve<")) {
+        const lt = "Promise.resolve".len;
+        if (findMatchingBracket(value, lt, '<', '>')) |gt| {
+            const call = trim(value[gt + 1 ..]);
+            if (call.len >= 2 and call[0] == '(' and findMatchingBracket(call, 0, '(', ')') == call.len - 1) {
+                const type_arg = trim(value[lt + 1 .. gt]);
+                if (type_arg.len > 0) return std.fmt.allocPrint(alloc, "Promise<{s}>", .{type_arg});
+            }
+        }
+    }
+    if (ch.startsWith(value, "Promise.resolve(")) {
+        const paren_start = "Promise.resolve".len;
+        const paren_end = findMatchingBracket(value, paren_start, '(', ')') orelse return "Promise<unknown>";
+        if (paren_end != value.len - 1) return "Promise<unknown>";
+        const arg = trim(value[paren_start + 1 .. paren_end]);
+        if (arg.len == 0) return "Promise<void>";
+        // Promise resolved values are immutable, so preserve is_const from context
+        const arg_type = try inferNarrowTypeWithKeyConstants(alloc, arg, is_const, false, depth + 1, key_constants);
+        var result = std.array_list.Managed(u8).init(alloc);
+        try result.appendSlice("Promise<");
+        try result.appendSlice(arg_type);
+        try result.append('>');
+        return result.toOwnedSlice();
+    }
+    if (ch.startsWith(value, "Promise.reject(")) {
+        const paren_start = "Promise.reject".len;
+        const paren_end = findMatchingBracket(value, paren_start, '(', ')') orelse return "Promise<unknown>";
+        if (paren_end != value.len - 1) return "Promise<unknown>";
+        return "Promise<never>";
+    }
     if (ch.startsWith(value, "Promise.race(") or ch.startsWith(value, "Promise.any(")) return inferPromiseRaceType(alloc, value, depth, key_constants);
     if (ch.startsWith(value, "Promise.allSettled(")) return inferPromiseAllSettledType(alloc, value, depth, key_constants);
     if (ch.startsWith(value, "Promise.all(")) {
         // Extract the array argument and infer element types
-        const paren_start = std.mem.indexOfScalar(u8, value, '(') orelse return "Promise<unknown[]>";
-        const paren_end = std.mem.lastIndexOfScalar(u8, value, ')') orelse return "Promise<unknown[]>";
+        const paren_start = "Promise.all".len;
+        const paren_end = findMatchingBracket(value, paren_start, '(', ')') orelse return "Promise<unknown>";
+        if (paren_end != value.len - 1) return "Promise<unknown>";
         if (paren_end > paren_start + 1) {
             const arg = trim(value[paren_start + 1 .. paren_end]);
             if (arg.len > 1 and arg[0] == '[' and arg[arg.len - 1] == ']') {
@@ -4033,25 +4065,13 @@ fn inferPromiseType(alloc: std.mem.Allocator, value: []const u8, is_const: bool,
                     try result.appendSlice("Promise<[");
                     for (elements, 0..) |elem, idx| {
                         if (idx > 0) try result.appendSlice(", ");
+                        const elem_trimmed = trim(elem);
                         // For Promise.resolve(x), extract x's type
-                        if (ch.startsWith(elem, "Promise.resolve(")) {
-                            const ps = std.mem.indexOfScalar(u8, elem, '(') orelse {
-                                try result.appendSlice("unknown");
-                                continue;
-                            };
-                            const pe = std.mem.lastIndexOfScalar(u8, elem, ')') orelse {
-                                try result.appendSlice("unknown");
-                                continue;
-                            };
-                            if (pe > ps + 1) {
-                                const inner_arg = trim(elem[ps + 1 .. pe]);
-                                const inner_type = try inferNarrowTypeWithKeyConstants(alloc, inner_arg, is_const, false, depth + 1, key_constants);
-                                try result.appendSlice(inner_type);
-                            } else {
-                                try result.appendSlice("unknown");
-                            }
+                        if (ch.startsWith(elem_trimmed, "Promise.resolve(") or ch.startsWith(elem_trimmed, "Promise.resolve<")) {
+                            const resolved = try inferPromiseType(alloc, elem_trimmed, is_const, depth + 1, key_constants);
+                            try result.appendSlice(unwrapPromiseType(resolved));
                         } else {
-                            const elem_type = try inferNarrowTypeWithKeyConstants(alloc, elem, is_const, false, depth + 1, key_constants);
+                            const elem_type = try inferNarrowTypeWithKeyConstants(alloc, elem_trimmed, is_const, false, depth + 1, key_constants);
                             try result.appendSlice(elem_type);
                         }
                     }

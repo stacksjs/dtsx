@@ -494,17 +494,25 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
     }
   }
 
+  const MEMBER_MODIFIERS = new Set([
+    'readonly', 'static', 'public', 'protected', 'private', 'abstract', 'override', 'accessor', 'get', 'set', 'async', 'declare',
+  ])
   let out = ''
   let chunkStart = 0
   let i = 0
   const n = text.length
   let lastSignificant = 10 // '\n'
+  let lastNonNewline = 59 // ';'
+  let atMemberStart = true
+  const containers: number[] = []
   while (i < n) {
     if (literalEnds !== undefined) {
       const literalEnd = literalEnds.get(i)
       if (literalEnd !== undefined) {
         i = literalEnd
         lastSignificant = 96 // '`'
+        lastNonNewline = 96
+        atMemberStart = false
         continue
       }
     }
@@ -532,6 +540,8 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       }
       i = j + 1
       lastSignificant = code
+      lastNonNewline = code
+      atMemberStart = false
       continue
     }
     if (isIdentStartCode(code)) {
@@ -539,22 +549,69 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       while (j < n && isIdentPartCode(text.charCodeAt(j))) j++
       const word = text.slice(i, j)
       const replacement = renames.get(word)
+      const container = containers.length > 0 ? containers[containers.length - 1] : 0
+      const isModifierPos: boolean = atMemberStart && MEMBER_MODIFIERS.has(word)
       if (replacement !== undefined && lastSignificant !== 46 /* '.' */ && !shadowed?.has(i)) {
         let k = j
         while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k++
         const kc = text.charCodeAt(k)
-        const isKey = (kc === 58 /* ':' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 58))
-          && (lastSignificant === 123 || lastSignificant === 59 || lastSignificant === 44 || lastSignificant === 40 || lastSignificant === 10)
-        if (!isKey) {
+        const isPropOrParamKey = atMemberStart
+          && (kc === 58 /* ':' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 58))
+        let isMethodName = false
+        if (atMemberStart && container === 123 /* '{' */) {
+          if (kc === 40 /* '(' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 40)) {
+            isMethodName = true
+          }
+          else if (kc === 60 /* '<' */) {
+            let depth = 1
+            let m = k + 1
+            while (m < n && depth > 0) {
+              const mc = text.charCodeAt(m)
+              if (mc === 60) depth++
+              else if (mc === 62 && text.charCodeAt(m - 1) !== 61) depth--
+              m++
+            }
+            while (m < n && (text.charCodeAt(m) === 32 || text.charCodeAt(m) === 9)) m++
+            if (depth === 0 && text.charCodeAt(m) === 40 /* '(' */) isMethodName = true
+          }
+        }
+        if (!isPropOrParamKey && !isMethodName) {
           out += text.slice(chunkStart, i) + replacement
           chunkStart = j
         }
       }
       lastSignificant = 97 // 'a'
+      lastNonNewline = 97
+      atMemberStart = isModifierPos
       i = j
       continue
     }
-    if (code === 10 || !isWhitespaceCode(code)) lastSignificant = code
+    if (code === 123 /* '{' */ || code === 40 /* '(' */ || code === 91 /* '[' */) {
+      containers.push(code)
+      lastSignificant = code
+      lastNonNewline = code
+      atMemberStart = code === 123 || code === 40
+    }
+    else if (code === 125 /* '}' */ || code === 41 /* ')' */ || code === 93 /* ']' */) {
+      if (containers.length > 0) containers.pop()
+      lastSignificant = code
+      lastNonNewline = code
+      atMemberStart = code === 125
+    }
+    else if (code === 10) {
+      lastSignificant = 10
+      // A newline only begins a member when the previous token ended a
+      // statement/member, never after `?`, `:`, `=`, `|`, `&`, `>` (e.g.
+      // multiline conditional types `T extends string ?\n  Foo : number`).
+      if (lastNonNewline === 123 || lastNonNewline === 59 || lastNonNewline === 44 || lastNonNewline === 40 || lastNonNewline === 125) {
+        atMemberStart = true
+      }
+    }
+    else if (!isWhitespaceCode(code)) {
+      lastSignificant = code
+      lastNonNewline = code
+      atMemberStart = code === 59 /* ';' */ || code === 44 /* ',' */
+    }
     i++
   }
   return chunkStart === 0 ? text : out + text.slice(chunkStart)

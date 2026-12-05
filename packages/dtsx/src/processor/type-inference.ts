@@ -2001,47 +2001,117 @@ function inferClassExpressionType(_value: string): string {
   return '{ new (...args: any[]): any }'
 }
 
+function inferPromiseRaceType(value: string, _depth: number, keyConstants?: KeyConstants): string {
+  const parenStart = value.indexOf('(')
+  if (parenStart === -1) return 'Promise<unknown>'
+  const parenEnd = findMatchingBracket(value, parenStart, '(', ')')
+  if (parenEnd !== value.length - 1) return 'Promise<unknown>'
+  if (parenEnd <= parenStart + 1) return 'Promise<never>'
+  const argument = value.slice(parenStart + 1, parenEnd).trim()
+  if (argument.length < 2 || argument[0] !== '[' || argument[argument.length - 1] !== ']') return 'Promise<unknown>'
+  const elements = parseArrayElements(argument.slice(1, -1))
+  if (elements.length === 0) return 'Promise<never>'
+  const types: string[] = []
+  for (const element of elements) {
+    let elementType = inferNarrowType(element, false, true, _depth + 1, keyConstants)
+    if (elementType.startsWith('Promise<') && elementType.endsWith('>') && findMatchingBracket(elementType, 7, '<', '>') === elementType.length - 1) {
+      elementType = elementType.slice(8, -1)
+    }
+    if (elementType !== 'never' && !types.includes(elementType)) types.push(elementType)
+  }
+  return types.length === 0 ? 'Promise<never>' : `Promise<${types.join(' | ')}>`
+}
+
+function inferPromiseAllSettledType(value: string, _depth: number, keyConstants?: KeyConstants): string {
+  const parenStart = value.indexOf('(')
+  if (parenStart === -1) return 'Promise<PromiseSettledResult<unknown>[]>'
+  const parenEnd = findMatchingBracket(value, parenStart, '(', ')')
+  if (parenEnd !== value.length - 1) return 'Promise<unknown>'
+  if (parenEnd <= parenStart + 1) return 'Promise<[]>'
+  const argument = value.slice(parenStart + 1, parenEnd).trim()
+  if (argument.length < 2 || argument[0] !== '[' || argument[argument.length - 1] !== ']') return 'Promise<PromiseSettledResult<unknown>[]>'
+  const elements = parseArrayElements(argument.slice(1, -1))
+  const parts: string[] = []
+  for (const element of elements) {
+    const elementType = unwrapPromiseType(inferNarrowType(element, false, false, _depth + 1, keyConstants))
+    parts.push(`PromiseSettledResult<${elementType}>`)
+  }
+  return `Promise<[${parts.join(', ')}]>`
+}
+
 /**
  * Infer type from Promise expression
  */
 function inferPromiseType(value: string, isConst: boolean, _depth: number = 0, keyConstants?: KeyConstants): string {
-  if (value.startsWith('Promise.resolve(')) {
-    const openIdx = 16 // length of 'Promise.resolve('
-    const closeIdx = findMatchingBracket(value, openIdx - 1, '(', ')')
-    if (closeIdx !== -1) {
-      const arg = value.slice(openIdx, closeIdx).trim()
-      if (arg) {
-        const argType = inferNarrowType(arg, isConst, false, _depth + 1, keyConstants)
-        return `Promise<${argType}>`
+  if (value.startsWith('Promise.withResolvers')) {
+    const after = value.slice('Promise.withResolvers'.length)
+    if (after.length >= 2 && after[0] === '(' && findMatchingBracket(after, 0, '(', ')') === after.length - 1) {
+      return 'PromiseWithResolvers<unknown>'
+    }
+    if (after.length >= 4 && after[0] === '<') {
+      const gt = findMatchingBracket(after, 0, '<', '>')
+      if (gt !== -1) {
+        const call = after.slice(gt + 1).trim()
+        if (call.length >= 2 && call[0] === '(' && findMatchingBracket(call, 0, '(', ')') === call.length - 1) {
+          const typeArg = after.slice(1, gt).trim()
+          return typeArg ? `PromiseWithResolvers<${typeArg}>` : 'PromiseWithResolvers<unknown>'
+        }
       }
     }
-    return 'Promise<unknown>'
+  }
+  if (value.startsWith('Promise.resolve<')) {
+    const lt = 'Promise.resolve'.length
+    const gt = findMatchingBracket(value, lt, '<', '>')
+    if (gt !== -1) {
+      const call = value.slice(gt + 1).trim()
+      if (call.length >= 2 && call[0] === '(' && findMatchingBracket(call, 0, '(', ')') === call.length - 1) {
+        const typeArg = value.slice(lt + 1, gt).trim()
+        if (typeArg) return `Promise<${typeArg}>`
+      }
+    }
+  }
+  if (value.startsWith('Promise.resolve(')) {
+    const parenStart = 15 // index of '(' in 'Promise.resolve('
+    const closeIdx = findMatchingBracket(value, parenStart, '(', ')')
+    if (closeIdx !== value.length - 1) return 'Promise<unknown>'
+    const arg = value.slice(parenStart + 1, closeIdx).trim()
+    if (!arg) return 'Promise<void>'
+    const argType = inferNarrowType(arg, isConst, false, _depth + 1, keyConstants)
+    return `Promise<${argType}>`
   }
   if (value.startsWith('Promise.reject(')) {
+    const parenStart = 14
+    const closeIdx = findMatchingBracket(value, parenStart, '(', ')')
+    if (closeIdx !== value.length - 1) return 'Promise<unknown>'
     return 'Promise<never>'
   }
+  if (value.startsWith('Promise.race(') || value.startsWith('Promise.any(')) {
+    return inferPromiseRaceType(value, _depth, keyConstants)
+  }
+  if (value.startsWith('Promise.allSettled(')) {
+    return inferPromiseAllSettledType(value, _depth, keyConstants)
+  }
   if (value.startsWith('Promise.all(')) {
-    // Extract array content between Promise.all([ ... ])
-    const bracketStart = value.indexOf('[', 12)
-    const bracketEnd = value.lastIndexOf(']')
-    if (bracketStart !== -1 && bracketEnd > bracketStart) {
-      const arrayContent = value.slice(bracketStart + 1, bracketEnd).trim()
+    const parenStart = 11
+    const closeIdx = findMatchingBracket(value, parenStart, '(', ')')
+    if (closeIdx !== value.length - 1) return 'Promise<unknown>'
+    const arg = value.slice(parenStart + 1, closeIdx).trim()
+    if (arg.length > 1 && arg[0] === '[' && arg[arg.length - 1] === ']') {
+      const arrayContent = arg.slice(1, -1).trim()
       const elements = parseArrayElements(arrayContent)
-      const elementTypes: string[] = []
-      for (let i = 0; i < elements.length; i++) {
-        const trimmed = elements[i].trim()
-        if (trimmed.startsWith('Promise.resolve(')) {
-          const promiseType = inferPromiseType(trimmed, isConst, _depth + 1, keyConstants)
-          // Extract inner type from Promise<T> using indexOf
-          const ltIdx = promiseType.indexOf('<')
-          const gtIdx = promiseType.lastIndexOf('>')
-          elementTypes.push((ltIdx !== -1 && gtIdx > ltIdx) ? promiseType.slice(ltIdx + 1, gtIdx) : 'unknown')
+      if (elements.length > 0) {
+        const elementTypes: string[] = []
+        for (let i = 0; i < elements.length; i++) {
+          const trimmed = elements[i].trim()
+          if (trimmed.startsWith('Promise.resolve(') || trimmed.startsWith('Promise.resolve<')) {
+            elementTypes.push(unwrapPromiseType(inferPromiseType(trimmed, isConst, _depth + 1, keyConstants)))
+          }
+          else {
+            elementTypes.push(inferNarrowType(trimmed, isConst, false, _depth + 1, keyConstants))
+          }
         }
-        else {
-          elementTypes.push(inferNarrowType(trimmed, isConst, false, _depth + 1, keyConstants))
-        }
+        return `Promise<[${elementTypes.join(', ')}]>`
       }
-      return `Promise<[${elementTypes.join(', ')}]>`
     }
     return 'Promise<unknown[]>'
   }
