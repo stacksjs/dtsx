@@ -145,17 +145,27 @@ pub fn scanMainLoop(s: *Scanner) !void {
                 s.skipTemplateLiteral();
                 if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
             } else if (ch0 == ch.CH_AT) {
-                // Decorator
+                // Decorator — skip `@expr` including chained member/index/call expressions
                 s.pos += 1;
-                _ = s.readIdent();
                 s.skipWhitespaceAndComments();
-                if (s.pos < s.len and s.source[s.pos] == ch.CH_DOT) {
-                    s.pos += 1;
-                    _ = s.readIdent();
-                    s.skipWhitespaceAndComments();
-                }
                 if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
                     _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+                } else {
+                    _ = s.readIdent();
+                    while (s.pos < s.len) {
+                        s.skipWhitespaceAndComments();
+                        if (s.pos >= s.len) break;
+                        const dc = s.source[s.pos];
+                        if (dc == ch.CH_DOT) {
+                            s.pos += 1;
+                            s.skipWhitespaceAndComments();
+                            _ = s.readIdent();
+                        } else if (dc == ch.CH_LBRACKET) {
+                            _ = s.findMatchingClose(ch.CH_LBRACKET, ch.CH_RBRACKET);
+                        } else if (dc == ch.CH_LPAREN) {
+                            _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+                        } else break;
+                    }
                 }
             } else {
                 s.has_unknown_top_level_stmt = true;

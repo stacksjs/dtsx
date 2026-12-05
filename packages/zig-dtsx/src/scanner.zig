@@ -499,7 +499,7 @@ pub const Scanner = struct {
             }
             break;
         }
-        const result = self.pos >= self.len or self.isTopLevelKeyword() or self.source[self.pos] == ch.CH_RBRACE;
+        const result = self.pos >= self.len or self.isTopLevelKeyword() or self.source[self.pos] == ch.CH_RBRACE or self.source[self.pos] == ch.CH_AT;
         self.pos = saved;
         return result;
     }

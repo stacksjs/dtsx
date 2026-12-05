@@ -2989,7 +2989,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       const hashPrivate = privateName.startsWith('#')
       if (hashPrivate) isPrivate = true
       if (isPrivate && privateName && privateName !== 'constructor') {
-        const stub = hashPrivate ? (isStatic ? '  static #private_static;' : '  #private;') : `  private ${isStatic ? 'static ' : ''}${privateName};`
+        const stub = hashPrivate ? (isStatic ? '  static #private_static;' : '  #private;') : `  private ${isStatic ? 'static ' : ''}${isAccessor ? 'accessor ' : ''}${privateName};`
         const quoted = privateName[0] === '\'' || privateName[0] === '"'
         const canonicalName = quoted ? decodeStringLiteral(privateName) ?? privateName : privateName
         const identity = hashPrivate ? `${isStatic ? 'static' : 'instance'}#` : `${isStatic ? 'static:' : 'instance:'}${canonicalName}`
@@ -3014,6 +3014,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         modPrefix += 'abstract '
       if (isReadonly)
         modPrefix += 'readonly '
+      if (isAccessor)
+        modPrefix += 'accessor '
 
       // Detect member type
       if (matchWord('constructor')) {
@@ -3746,8 +3748,16 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         lines.push(`${indent}${prefix}interface ${iname}${generics}${ext ? ` extends ${ext}` : ''} ${body}`)
       }
       else if (matchWord('type')) {
+        const typeStart = pos
         pos += 4
         skipWhitespaceAndComments()
+        if (hasExport && pos < len && (source.charCodeAt(pos) === CH_LBRACE || source.charCodeAt(pos) === CH_STAR)) {
+          skipToStatementEnd(true)
+          let reexpText = sliceTrimmed(typeStart, pos)
+          if (reexpText.charCodeAt(reexpText.length - 1) === CH_SEMI) reexpText = reexpText.slice(0, -1)
+          if (reexpText) lines.push(`${indent}export ${reexpText};`)
+          continue
+        }
         const tname = readIdent()
         skipWhitespaceAndComments()
         const generics = extractGenerics()
@@ -3845,50 +3855,30 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const kw = matchWord('namespace') ? 'namespace' : 'module'
         pos += kw.length
         skipWhitespaceAndComments()
-        const nname = readIdent()
-        if (!scope.bindings.has(nname)) scope.bindings.set(nname, 'namespace')
-        if (hasExport || scope.ambient) scope.exports.add(nname)
+        const nsStart = pos
+        const nsFirst = readIdent()
+        let nsEnd = pos
+        while (true) {
+          const dotSaved = pos
+          skipWhitespaceAndComments()
+          if (pos < len && source.charCodeAt(pos) === CH_DOT) {
+            pos++
+            skipWhitespaceAndComments()
+            const seg = readIdent()
+            if (seg) {
+              nsEnd = pos
+              continue
+            }
+          }
+          pos = dotSaved
+          break
+        }
+        const nname = nsFirst ? source.slice(nsStart, nsEnd) : nsFirst
+        if (!scope.bindings.has(nsFirst)) scope.bindings.set(nsFirst, 'namespace')
+        if (hasExport || scope.ambient) scope.exports.add(nsFirst)
         skipWhitespaceAndComments()
         const body = buildNamespaceBodyDts(indent, nname, hasDeclare)
         lines.push(`${indent}${prefix}${kw} ${nname} ${body}`)
-      }
-      else if (matchWord('abstract')) {
-        // abstract class
-        pos += 8
-        skipWhitespaceAndComments()
-        if (matchWord('class')) {
-          pos += 5
-          skipWhitespaceAndComments()
-          const cname = readIdent()
-          skipWhitespaceAndComments()
-          const generics = extractGenerics()
-          skipWhitespaceAndComments()
-          const hStart = pos
-          // Angle-depth-aware scan so heritage types like `Container<{ x: number }>`
-          // don't end the clause at the '{' inside their type arguments.
-          let hDepth = 0
-          while (pos < len) {
-            if (skipNonCode())
-              continue
-            const hch = source.charCodeAt(pos)
-            if (hch === CH_LANGLE)
-              hDepth++
-            else if (hch === CH_RANGLE && !isArrowGT())
-              hDepth--
-            else if (hch === CH_LBRACE && hDepth === 0)
-              break
-            pos++
-          }
-          const heritage = sliceTrimmed(hStart, pos)
-          const hText = heritage ? ` ${heritage}` : ''
-          scope.bindings.set(cname, 'class')
-          if (hasExport || scope.ambient) scope.exports.add(cname)
-          const body = buildClassBodyDts(cname)
-          lines.push(`${indent}${prefix}abstract class ${cname}${generics}${hText} ${body}`)
-        }
-        else {
-          skipToStatementEnd(true)
-        }
       }
       else if (hasExport && matchWord('default')) {
         // export default <identifier/expression>;
@@ -3901,6 +3891,20 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         if (defText) {
           lines.push(`${indent}export default ${defText};`)
         }
+      }
+      else if (!hasExport && matchWord('import')) {
+        const impStart = pos
+        skipToStatementEnd(true)
+        let impText = sliceTrimmed(impStart, pos)
+        if (impText.charCodeAt(impText.length - 1) === CH_SEMI) impText = impText.slice(0, -1)
+        if (impText) lines.push(`${indent}${impText};`)
+      }
+      else if (hasExport && pos < len && (source.charCodeAt(pos) === CH_LBRACE || source.charCodeAt(pos) === CH_STAR || source.charCodeAt(pos) === CH_EQUAL)) {
+        const expStart = pos
+        skipToStatementEnd(true)
+        let expText = sliceTrimmed(expStart, pos)
+        if (expText.charCodeAt(expText.length - 1) === CH_SEMI) expText = expText.slice(0, -1)
+        if (expText) lines.push(`${indent}export ${expText};`)
       }
       else if (!hasExport && (source.charCodeAt(pos) === CH_SQUOTE || source.charCodeAt(pos) === CH_DQUOTE || source.charCodeAt(pos) === CH_BACKTICK)) {
         // Skip string expression statements like 'use strict'
@@ -4467,17 +4471,31 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           pos++
       }
       else if (ch === CH_AT) {
-        // Decorator — skip @identifier(args) then continue to next statement
+        // Decorator — skip `@expr` including chained member/index/call expressions
         pos++
-        readIdent()
         skipWhitespaceAndComments()
-        if (pos < len && source.charCodeAt(pos) === CH_DOT) {
-          pos++
-          readIdent()
-          skipWhitespaceAndComments()
-        }
         if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
           findMatchingClose(CH_LPAREN, CH_RPAREN)
+        }
+        else {
+          readIdent()
+          while (pos < len) {
+            skipWhitespaceAndComments()
+            if (pos >= len) break
+            const dc = source.charCodeAt(pos)
+            if (dc === CH_DOT) {
+              pos++
+              skipWhitespaceAndComments()
+              readIdent()
+            }
+            else if (dc === CH_LBRACKET) {
+              findMatchingClose(CH_LBRACKET, CH_RBRACKET)
+            }
+            else if (dc === CH_LPAREN) {
+              findMatchingClose(CH_LPAREN, CH_RPAREN)
+            }
+            else break
+          }
         }
       }
       else {

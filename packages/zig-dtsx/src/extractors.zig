@@ -2516,6 +2516,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         var is_static = false;
         var is_abstract = false;
         var is_readonly = false;
+        var is_accessor = false;
         var is_async = false;
 
         while (true) {
@@ -2555,6 +2556,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
                         is_abstract = true;
                         s.pos += 8;
                     } else if (s.matchWord("accessor")) {
+                        is_accessor = true;
                         s.pos += 8;
                     } else if (s.matchWord("async")) {
                         is_async = true;
@@ -2600,7 +2602,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         const hash_private = ch.startsWith(private_name, "#");
         if (hash_private) is_private = true;
         if (is_private and private_name.len > 0 and !std.mem.eql(u8, private_name, "constructor")) {
-            const stub = if (hash_private) (if (is_static) "  static #private_static;" else "  #private;") else try std.fmt.allocPrint(s.allocator, "  private {s}{s};", .{ if (is_static) "static " else "", private_name });
+            const stub = if (hash_private) (if (is_static) "  static #private_static;" else "  #private;") else try std.fmt.allocPrint(s.allocator, "  private {s}{s}{s};", .{ if (is_static) "static " else "", if (is_accessor) "accessor " else "", private_name });
             const quoted = private_name[0] == '\'' or private_name[0] == '"';
             const decoded = if (quoted) try module_specifiers.decodeStringLiteral(s.allocator, private_name) else private_name;
             const identity = if (hash_private) (if (is_static) "static#" else "instance#") else try std.fmt.allocPrint(s.allocator, "{s}:{s}", .{ if (is_static) "static" else "instance", decoded });
@@ -2613,13 +2615,14 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         const output = if (is_private) &discarded else &members;
 
         // Build modifier prefix — direct alloc + memcpy beats ArrayList for the
-        // ≤4 known fixed-length tokens. Saves an ArrayList init + toOwnedSlice
+        // ≤5 known fixed-length tokens. Saves an ArrayList init + toOwnedSlice
         // shrink per class member.
         const proto_len: usize = 2 +
             @as(usize, if (is_protected) "protected ".len else 0) +
             @as(usize, if (is_static) "static ".len else 0) +
             @as(usize, if (is_abstract) "abstract ".len else 0) +
-            @as(usize, if (is_readonly) "readonly ".len else 0);
+            @as(usize, if (is_readonly) "readonly ".len else 0) +
+            @as(usize, if (is_accessor) "accessor ".len else 0);
         const prefix: []const u8 = if (proto_len == 2) "  " else blk: {
             const pbuf = try s.allocator.alloc(u8, proto_len);
             pbuf[0] = ' ';
@@ -2640,6 +2643,10 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             if (is_readonly) {
                 @memcpy(pbuf[pp..][0.."readonly ".len], "readonly ");
                 pp += "readonly ".len;
+            }
+            if (is_accessor) {
+                @memcpy(pbuf[pp..][0.."accessor ".len], "accessor ");
+                pp += "accessor ".len;
             }
             break :blk @as([]const u8, pbuf);
         };
@@ -3657,8 +3664,19 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             ifp += body.len;
             lines.append(if_buf) catch {};
         } else if (s.matchWord("type")) {
+            const type_start = s.pos;
             s.pos += 4;
             s.skipWhitespaceAndComments();
+            if (has_export and s.pos < s.len and (s.source[s.pos] == ch.CH_LBRACE or s.source[s.pos] == ch.CH_STAR)) {
+                s.skipToStatementEndInBlock();
+                var reexp_text = s.sliceTrimmed(type_start, s.pos);
+                if (reexp_text.len > 0 and reexp_text[reexp_text.len - 1] == ';') reexp_text = reexp_text[0 .. reexp_text.len - 1];
+                if (reexp_text.len > 0) {
+                    const line = std.fmt.allocPrint(s.allocator, "{s}export {s};", .{ indent, reexp_text }) catch continue;
+                    lines.append(line) catch {};
+                }
+                continue;
+            }
             const tname = s.readIdent();
             s.skipWhitespaceAndComments();
             const generics = extractGenerics(s);
@@ -3738,8 +3756,26 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             const ns_kw: []const u8 = if (s.source[s.pos] == 'n') "namespace" else "module";
             s.pos += ns_kw.len;
             s.skipWhitespaceAndComments();
-            const ns_name = s.readIdent();
-            @import("semantic_context.zig").registerNamespaceConstructorBinding(s, ns_name, .namespace, has_export) catch |err| {
+            const ns_name_start = s.pos;
+            const ns_first = s.readIdent();
+            var ns_name_end = s.pos;
+            while (true) {
+                const dot_saved = s.pos;
+                s.skipWhitespaceAndComments();
+                if (s.pos < s.len and s.source[s.pos] == ch.CH_DOT) {
+                    s.pos += 1;
+                    s.skipWhitespaceAndComments();
+                    const seg = s.readIdent();
+                    if (seg.len > 0) {
+                        ns_name_end = s.pos;
+                        continue;
+                    }
+                }
+                s.pos = dot_saved;
+                break;
+            }
+            const ns_name = if (ns_first.len > 0) s.source[ns_name_start..ns_name_end] else ns_first;
+            @import("semantic_context.zig").registerNamespaceConstructorBinding(s, ns_first, .namespace, has_export) catch |err| {
                 s.pending_error = err;
                 s.pos = s.len;
                 return "{}";
@@ -3872,6 +3908,24 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                 dp += def_text.len;
                 def_buf[dp] = ';';
                 lines.append(def_buf) catch {};
+            }
+        } else if (!has_export and s.matchWord("import")) {
+            const imp_start = s.pos;
+            s.skipToStatementEndInBlock();
+            var imp_text = s.sliceTrimmed(imp_start, s.pos);
+            if (imp_text.len > 0 and imp_text[imp_text.len - 1] == ';') imp_text = imp_text[0 .. imp_text.len - 1];
+            if (imp_text.len > 0) {
+                const line = std.fmt.allocPrint(s.allocator, "{s}{s};", .{ indent, imp_text }) catch continue;
+                lines.append(line) catch {};
+            }
+        } else if (has_export and s.pos < s.len and (s.source[s.pos] == ch.CH_LBRACE or s.source[s.pos] == ch.CH_STAR or s.source[s.pos] == ch.CH_EQUAL)) {
+            const exp_start = s.pos;
+            s.skipToStatementEndInBlock();
+            var exp_text = s.sliceTrimmed(exp_start, s.pos);
+            if (exp_text.len > 0 and exp_text[exp_text.len - 1] == ';') exp_text = exp_text[0 .. exp_text.len - 1];
+            if (exp_text.len > 0) {
+                const line = std.fmt.allocPrint(s.allocator, "{s}export {s};", .{ indent, exp_text }) catch continue;
+                lines.append(line) catch {};
             }
         } else {
             s.skipToStatementEndInBlock();
