@@ -2562,10 +2562,8 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
         return inferUpdateType(alloc, trimmed[0 .. trimmed.len - 2]);
 
     if (ch.startsWith(trimmed, "await ")) {
-        var awaited = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[6..]), false, false, depth + 1, key_constants);
-        while (ch.startsWith(awaited, "Promise<") and awaited.len > 9 and awaited[awaited.len - 1] == '>')
-            awaited = awaited[8 .. awaited.len - 1];
-        return awaited;
+        const awaited = try inferNarrowTypeWithKeyConstants(alloc, trim(trimmed[6..]), false, false, depth + 1, key_constants);
+        return unwrapPromiseType(awaited);
     }
     // `typeof x` is a string, but `typeof x === 'object' && ...` is a larger
     // expression; leave those to the comparison and logical rules below.

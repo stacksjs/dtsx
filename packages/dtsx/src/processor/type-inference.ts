@@ -337,7 +337,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Await expressions
   if (trimmed.startsWith('await ')) {
-    return 'unknown'
+    return unwrapPromiseType(inferNarrowType(trimmed.slice(6).trim(), false, false, _depth + 1, keyConstants))
   }
 
   // Unary operators with a fixed result type. `typeof x` is a string, but
@@ -382,6 +382,29 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     }
   }
 
+  // Nullish and logical expressions fold static branches or union their operands.
+  for (const op of ['??', '||', '&&'] as const) {
+    const idx = findTopLevelToken(trimmed, op, 0)
+    if (idx !== -1) {
+      const leftExpr = trimmed.slice(0, idx).trim()
+      const rightExpr = trimmed.slice(idx + op.length).trim()
+      const left = inferNarrowType(leftExpr, isConst, true, _depth + 1, keyConstants)
+      const right = inferNarrowType(rightExpr, isConst, true, _depth + 1, keyConstants)
+      if (op === '??' && (left === 'null' || left === 'undefined')) return right
+      const truthiness = staticTruthiness(leftExpr)
+      if (op === '??' && truthiness !== 'unknown') return left
+      if (op === '&&') {
+        if (truthiness === 'truthy') return inferNarrowType(rightExpr, isConst, inUnion, _depth + 1, keyConstants)
+        if (truthiness === 'falsy') return left
+      }
+      if (op === '||') {
+        if (truthiness === 'truthy') return left
+        if (truthiness === 'falsy') return inferNarrowType(rightExpr, isConst, inUnion, _depth + 1, keyConstants)
+      }
+      return unionOfTypes(left, right)
+    }
+  }
+
   if (hasTopLevelComparison(trimmed)) return 'boolean'
   if (findTopLevelToken(trimmed, ' instanceof ', 0) !== -1 || findTopLevelToken(trimmed, ' in ', 0) !== -1) return 'boolean'
 
@@ -418,6 +441,30 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Other expressions (method calls, property access, etc.)
   return 'unknown'
+}
+
+function unionOfTypes(left: string, right: string): string {
+  if (left === right) return left
+  if (left === 'unknown' || right === 'unknown') return 'unknown'
+  const members: string[] = []
+  for (const side of [left, right]) {
+    let depth = 0
+    let start = 0
+    for (let i = 0; i <= side.length; i++) {
+      const c = i === side.length ? '|' : side[i]
+      if (c === '(' || c === '[' || c === '{' || c === '<') depth++
+      else if (c === ')' || c === ']' || c === '}' || c === '>') depth--
+      else if (c === '|' && depth === 0) {
+        const member = side.slice(start, i).trim()
+        if (member) {
+          if (member === 'unknown') return 'unknown'
+          if (!members.includes(member)) members.push(member)
+        }
+        start = i + 1
+      }
+    }
+  }
+  return members.length > 0 ? members.join(' | ') : 'unknown'
 }
 
 function staticTruthiness(raw: string): 'truthy' | 'falsy' | 'unknown' {
@@ -1743,9 +1790,8 @@ function inferClassExpressionType(_value: string): string {
  */
 function inferPromiseType(value: string, isConst: boolean, _depth: number = 0, keyConstants?: KeyConstants): string {
   if (value.startsWith('Promise.resolve(')) {
-    // Extract argument between parens using indexOf
     const openIdx = 16 // length of 'Promise.resolve('
-    const closeIdx = value.indexOf(')', openIdx)
+    const closeIdx = findMatchingBracket(value, openIdx - 1, '(', ')')
     if (closeIdx !== -1) {
       const arg = value.slice(openIdx, closeIdx).trim()
       if (arg) {
