@@ -2879,6 +2879,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     classFrames.push(frame)
     const members: string[] = []
     const privateMembers = new Set<string>()
+    const getterIndices = new Map<string, number>()
+    const pendingSetters: Array<{ key: string, memberIndex: number, modPrefix: string, memberName: string, paramName: string }> = []
     let ctorOverloadSigs = 0
     let methodOverloadSigs: Set<string> | undefined
 
@@ -3066,7 +3068,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             continue
           }
           skipWhitespaceAndComments()
-          extractParamList() // empty params for getter
+          const rawGetParams = extractParamList()
+          const getParams = rawGetParams.length > 2 && rawGetParams.slice(1, -1).trim().length > 0 ? buildDtsParams(rawGetParams) : '()'
           skipWhitespaceAndComments()
           let retType = extractReturnType()
           let getterBody: string | undefined
@@ -3076,17 +3079,18 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             findMatchingClose(CH_LBRACE, CH_RBRACE)
             if (!retType && !isolatedDeclarations) {
               getterBody = source.slice(bodyStart, pos - 1)
-              retType = inferFunctionBodyReturnType(getterBody, false, '()', value => scopedMemberExpression(value, isStatic))
+              retType = inferFunctionBodyReturnType(getterBody, false, rawGetParams, value => scopedMemberExpression(value, isStatic))
             }
           }
           else if (pos < len && source.charCodeAt(pos) === CH_SEMI) {
             pos++
           }
           const index = output.length
-          output.push(`${modPrefix}get ${memberName}(): ${getterBody ? indentNestedType(retType) : retType || 'unknown'};`)
+          if (!isPrivate) getterIndices.set(isStatic ? `static:${memberName}` : memberName, members.length)
+          output.push(`${modPrefix}get ${memberName}${getParams}: ${getterBody ? indentNestedType(retType) : retType || 'unknown'};`)
           if (getterBody) frame.pending.push(() => {
-            const type = inferFunctionBodyReturnType(getterBody!, false, '()', value => scopedMemberExpression(value, isStatic))
-            output[index] = `${modPrefix}get ${memberName}(): ${indentNestedType(type)};`
+            const type = inferFunctionBodyReturnType(getterBody!, false, rawGetParams, value => scopedMemberExpression(value, isStatic))
+            output[index] = `${modPrefix}get ${memberName}${getParams}: ${indentNestedType(type)};`
           })
         }
         else {
@@ -3123,6 +3127,18 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             pos++
           }
           const dtsParams = buildDtsParams(rawParams)
+          if (!isPrivate && rawParams.length >= 2) {
+            const rawInner = rawParams.slice(1, -1).trim()
+            if (rawInner && /^[A-Za-z_$][\w$]*$/.test(rawInner)) {
+              pendingSetters.push({
+                key: isStatic ? `static:${memberName}` : memberName,
+                memberIndex: members.length,
+                modPrefix,
+                memberName,
+                paramName: rawInner,
+              })
+            }
+          }
           output.push(`${modPrefix}set ${memberName}${dtsParams};`)
         }
         else {
@@ -3144,6 +3160,18 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     }
 
     for (const infer of frame.pending) infer()
+    for (const setter of pendingSetters) {
+      const getterIdx = getterIndices.get(setter.key)
+      if (getterIdx === undefined) continue
+      const getterLine = members[getterIdx]
+      const sep = getterLine.indexOf('): ')
+      if (sep === -1) continue
+      const end = getterLine.endsWith(';') ? getterLine.length - 1 : getterLine.length
+      const gtype = getterLine.slice(sep + 3, end).trim()
+      if (gtype && gtype !== 'unknown') {
+        members[setter.memberIndex] = `${setter.modPrefix}set ${setter.memberName}(${setter.paramName}: ${gtype});`
+      }
+    }
     classFrames.pop()
     return members.length === 0 ? '{}' : `{\n${members.join('\n')}\n}`
   }

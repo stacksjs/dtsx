@@ -2455,6 +2455,11 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     }
     var private_members = std.StringHashMap(void).init(s.allocator);
     defer private_members.deinit();
+    const PendingSetter = struct { key: []const u8, member_index: usize, prefix: []const u8, member_name: []const u8, param_name: []const u8 };
+    var getter_indices = std.StringHashMap(usize).init(s.allocator);
+    defer getter_indices.deinit();
+    var pending_setters = std.array_list.Managed(PendingSetter).init(s.allocator);
+    defer pending_setters.deinit();
     var ctor_overload_sigs: usize = 0;
     var method_overload_sigs: ?std.StringHashMap(void) = null;
     defer if (method_overload_sigs) |*map| map.deinit();
@@ -2691,7 +2696,8 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
                 continue;
             }
             s.skipWhitespaceAndComments();
-            _ = extractParamList(s);
+            const raw_get_params = extractParamList(s);
+            const get_params = if (raw_get_params.len > 2 and std.mem.trim(u8, raw_get_params[1 .. raw_get_params.len - 1], " \t\r\n").len > 0) buildDtsParams(s, raw_get_params) else "()";
             s.skipWhitespaceAndComments();
             const ret_type_raw = extractReturnType(s);
             var ret_type = if (ret_type_raw.len > 0) ret_type_raw else "unknown";
@@ -2702,7 +2708,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
                 // Isolated mode leaves an unannotated getter unknown, as the
                 // TypeScript emitter does; only semantic mode reads its body.
                 if (!s.isolated_declarations and ret_type_raw.len == 0) {
-                    ret_type = (try @import("semantic_context.zig").deferReturn(s, s.source[body_start..s.pos], "()", "", false)) orelse type_inf.inferFunctionBodyReturnTypeScoped(s.allocator, s.source[body_start..s.pos], "()", 0, s) catch |err| {
+                    ret_type = (try @import("semantic_context.zig").deferReturn(s, s.source[body_start..s.pos], raw_get_params, "", false)) orelse type_inf.inferFunctionBodyReturnTypeScoped(s.allocator, s.source[body_start..s.pos], raw_get_params, 0, s) catch |err| {
                         s.pending_error = err;
                         return "{}";
                     };
@@ -2710,10 +2716,10 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             } else if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) {
                 s.pos += 1;
             }
-            // Direct alloc — fixed shape "<prefix>get <name>(): <ret>;".
+            // Direct alloc — fixed shape "<prefix>get <name><params>: <ret>;".
             const get_kw = "get ";
-            const get_sep = "(): ";
-            const get_total = prefix.len + get_kw.len + member_name.len + get_sep.len + ret_type.len + 1;
+            const get_sep = ": ";
+            const get_total = prefix.len + get_kw.len + member_name.len + get_params.len + get_sep.len + ret_type.len + 1;
             const get_buf = try s.allocator.alloc(u8, get_total);
             var gp: usize = 0;
             @memcpy(get_buf[gp..][0..prefix.len], prefix);
@@ -2722,11 +2728,17 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             gp += get_kw.len;
             @memcpy(get_buf[gp..][0..member_name.len], member_name);
             gp += member_name.len;
+            @memcpy(get_buf[gp..][0..get_params.len], get_params);
+            gp += get_params.len;
             @memcpy(get_buf[gp..][0..get_sep.len], get_sep);
             gp += get_sep.len;
             @memcpy(get_buf[gp..][0..ret_type.len], ret_type);
             gp += ret_type.len;
             get_buf[gp] = ';';
+            if (!is_private) {
+                const key = if (is_static) try std.fmt.allocPrint(s.allocator, "static:{s}", .{member_name}) else member_name;
+                try getter_indices.put(key, members.items.len);
+            }
             try output.append(get_buf);
         } else if (s.matchWord("set") and isAccessorFollowed(s)) {
             s.pos += 3;
@@ -2759,6 +2771,19 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             @memcpy(set_buf[sp..][0..dts_params.len], dts_params);
             sp += dts_params.len;
             set_buf[sp] = ';';
+            if (!is_private and raw_params.len >= 2) {
+                const raw_inner = std.mem.trim(u8, raw_params[1 .. raw_params.len - 1], " \t\r\n");
+                if (raw_inner.len > 0 and type_inf.isIdentifierName(raw_inner)) {
+                    const key = if (is_static) try std.fmt.allocPrint(s.allocator, "static:{s}", .{member_name}) else member_name;
+                    try pending_setters.append(.{
+                        .key = key,
+                        .member_index = members.items.len,
+                        .prefix = prefix,
+                        .member_name = member_name,
+                        .param_name = raw_inner,
+                    });
+                }
+            }
             try output.append(set_buf);
         } else {
             // Regular method or property
@@ -2785,6 +2810,18 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
             if (std.mem.indexOf(u8, member.*, item.marker) != null) {
                 member.* = try std.mem.replaceOwned(u8, s.allocator, member.*, item.marker, try type_inf.indentNestedType(s.allocator, inferred));
                 break;
+            }
+        }
+    }
+    for (pending_setters.items) |setter| {
+        if (getter_indices.get(setter.key)) |getter_idx| {
+            const getter_line = members.items[getter_idx];
+            if (std.mem.indexOf(u8, getter_line, "): ")) |sep| {
+                const end = if (getter_line.len > 0 and getter_line[getter_line.len - 1] == ';') getter_line.len - 1 else getter_line.len;
+                const gtype = std.mem.trim(u8, getter_line[sep + 3 .. end], " \t\r\n");
+                if (gtype.len > 0 and !std.mem.eql(u8, gtype, "unknown")) {
+                    members.items[setter.member_index] = try std.fmt.allocPrint(s.allocator, "{s}set {s}({s}: {s});", .{ setter.prefix, setter.member_name, setter.param_name, gtype });
+                }
             }
         }
     }

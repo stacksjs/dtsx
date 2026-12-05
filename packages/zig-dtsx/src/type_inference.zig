@@ -97,7 +97,7 @@ fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
     return count;
 }
 
-fn isIdentifierName(value: []const u8) bool {
+pub fn isIdentifierName(value: []const u8) bool {
     if (value.len == 0 or !ch.isIdentStart(value[0])) return false;
     for (value[1..]) |c| if (!ch.isIdentChar(c)) return false;
     return true;
@@ -689,11 +689,89 @@ fn stripTrailingInlineComment(text: []const u8) []const u8 {
     return text;
 }
 
+/// Strip default initializers (`= expr`) from inside a `{ ... }` or `[ ... ]`
+/// destructuring binding pattern so declaration parameter lists stay valid `.d.ts`.
+fn stripBindingPatternDefaults(alloc: std.mem.Allocator, pattern: []const u8) InferError![]const u8 {
+    if (std.mem.indexOfScalar(u8, pattern, '=') == null) return pattern;
+    const trimmed = trim(pattern);
+    if (trimmed.len < 2) return pattern;
+    const open = trimmed[0];
+    const close: u8 = if (open == '{') '}' else if (open == '[') ']' else return pattern;
+    if (trimmed[trimmed.len - 1] != close) return pattern;
+    const inner = trim(trimmed[1 .. trimmed.len - 1]);
+    if (inner.len == 0) return trimmed;
+    const elements = try parseArrayElements(alloc, inner);
+    var out = std.array_list.Managed(u8).init(alloc);
+    try out.ensureTotalCapacity(trimmed.len);
+    try out.append(open);
+    if (open == '{') try out.append(' ');
+    for (elements, 0..) |raw_el, idx| {
+        if (idx > 0) try out.appendSlice(", ");
+        const el = trim(raw_el);
+        if (el.len == 0) continue;
+        var eq_pos: ?usize = null;
+        var col_pos: ?usize = null;
+        var depth: i32 = 0;
+        var j: usize = 0;
+        while (j < el.len) : (j += 1) {
+            if (skipParamNonCode(el, j)) |end| {
+                j = end;
+                continue;
+            }
+            const delta = paramDepthDelta(el, j);
+            if (delta != 0) {
+                depth += delta;
+                continue;
+            }
+            if (depth == 0) {
+                if (el[j] == ':' and col_pos == null and eq_pos == null) {
+                    col_pos = j;
+                } else if (el[j] == '=' and (j == 0 or el[j - 1] != '=') and (j + 1 >= el.len or (el[j + 1] != '=' and el[j + 1] != '>'))) {
+                    eq_pos = j;
+                    break;
+                }
+            }
+        }
+        const lhs = trim(el[0 .. eq_pos orelse el.len]);
+        if (open == '{') {
+            if (col_pos) |cp| {
+                const key = trim(lhs[0..cp]);
+                const val = trim(lhs[cp + 1 ..]);
+                try out.appendSlice(key);
+                try out.appendSlice(": ");
+                if (val.len >= 2 and (val[0] == '{' or val[0] == '[')) {
+                    try out.appendSlice(try stripBindingPatternDefaults(alloc, val));
+                } else {
+                    try out.appendSlice(val);
+                }
+            } else {
+                try out.appendSlice(lhs);
+            }
+        } else {
+            if (lhs.len >= 2 and (lhs[0] == '{' or lhs[0] == '[')) {
+                try out.appendSlice(try stripBindingPatternDefaults(alloc, lhs));
+            } else {
+                try out.appendSlice(lhs);
+            }
+        }
+    }
+    if (open == '{') try out.append(' ');
+    try out.append(close);
+    return out.toOwnedSlice();
+}
+
 /// Clean one parameter: drop its initializer and mark it optional.
 /// `name: T = v` becomes `name?: T`; an unannotated `name = v` gets a type
 /// guessed from the literal, as the TypeScript emitter does.
 fn cleanSingleParam(alloc: std.mem.Allocator, param: []const u8) InferError![]const u8 {
-    if (ch.startsWith(param, "...")) return param;
+    if (ch.startsWith(param, "...")) {
+        const after_dots = trim(param[3..]);
+        if (after_dots.len > 0 and (after_dots[0] == '[' or after_dots[0] == '{') and std.mem.indexOfScalar(u8, after_dots, '=') != null) {
+            const cleaned_rest = try cleanSingleParam(alloc, after_dots);
+            return std.fmt.allocPrint(alloc, "...{s}", .{cleaned_rest});
+        }
+        return param;
+    }
     var colon_idx: ?usize = null;
     var equal_idx: ?usize = null;
     var depth: i32 = 0;
@@ -722,21 +800,34 @@ fn cleanSingleParam(alloc: std.mem.Allocator, param: []const u8) InferError![]co
 
     if (colon_idx) |colon| {
         if (equal_idx == null or colon < equal_idx.?) {
-            const name = trim(param[0..colon]);
+            var name = trim(param[0..colon]);
+            const had_opt = ch.endsWith(name, "?");
+            const base_name = if (had_opt) trim(name[0 .. name.len - 1]) else name;
+            if (base_name.len >= 2 and (base_name[0] == '[' or base_name[0] == '{') and std.mem.indexOfScalar(u8, base_name, '=') != null) {
+                const stripped_pat = try stripBindingPatternDefaults(alloc, base_name);
+                name = if (had_opt) try std.fmt.allocPrint(alloc, "{s}?", .{stripped_pat}) else stripped_pat;
+            }
             const type_text = trim(if (equal_idx) |eq| param[colon + 1 .. eq] else param[colon + 1 ..]);
             const marker: []const u8 = if (equal_idx != null and !ch.endsWith(name, "?")) "?" else "";
             return std.fmt.allocPrint(alloc, "{s}{s}: {s}", .{ name, marker, type_text });
         }
     }
     if (equal_idx) |eq| {
-        const name = trim(param[0..eq]);
-        if (try parameter_order.defaultedObjectBinding(alloc, name, param[eq + 1 ..])) |elements| {
+        const raw_name = trim(param[0..eq]);
+        if (try parameter_order.defaultedObjectBinding(alloc, raw_name, param[eq + 1 ..])) |elements| {
             const element_types = try alloc.alloc([]const u8, elements.len);
             for (elements, 0..) |element, index| element_types[index] = simpleDefaultType(element.value);
             return parameter_order.defaultedObjectBindingParameter(alloc, elements, element_types);
         }
+        const name = if (raw_name.len >= 2 and (raw_name[0] == '[' or raw_name[0] == '{') and std.mem.indexOfScalar(u8, raw_name, '=') != null)
+            try stripBindingPatternDefaults(alloc, raw_name)
+        else
+            raw_name;
         const marker: []const u8 = if (!ch.endsWith(name, "?")) "?" else "";
         return std.fmt.allocPrint(alloc, "{s}{s}: {s}", .{ name, marker, simpleDefaultType(param[eq + 1 ..]) });
+    }
+    if (param.len >= 2 and (param[0] == '[' or param[0] == '{') and std.mem.indexOfScalar(u8, param, '=') != null) {
+        return stripBindingPatternDefaults(alloc, param);
     }
     return param;
 }
@@ -764,21 +855,24 @@ fn cleanParameterDefaults(alloc: std.mem.Allocator, params: []const u8) InferErr
     const inner = trim(if (had_parens) stripped[1 .. stripped.len - 1] else stripped);
     if (inner.len == 0) return if (had_parens) "()" else "";
 
-    // Is there an initializer at depth 0 at all?
+    // Is there an initializer at depth 0 or inside a destructuring pattern?
     const has_real_equal = blk: {
         var d: i32 = 0;
+        var in_binding = false;
         var i: usize = 0;
         while (i < inner.len) : (i += 1) {
             if (skipParamNonCode(inner, i)) |end| {
                 i = end;
                 continue;
             }
+            if (d == 0 and (inner[i] == '[' or inner[i] == '{')) in_binding = true;
             const delta = paramDepthDelta(inner, i);
             if (delta != 0) {
                 d += delta;
+                if (d == 0) in_binding = false;
                 continue;
             }
-            if (d == 0 and inner[i] == '=') {
+            if ((d == 0 or in_binding) and inner[i] == '=') {
                 const prev: u8 = if (i > 0) inner[i - 1] else 0;
                 const next: u8 = if (i + 1 < inner.len) inner[i + 1] else 0;
                 if (prev != '=' and prev != '!' and prev != '<' and prev != '>' and next != '=' and next != '>') break :blk true;
@@ -2317,6 +2411,89 @@ fn withoutEdgeComments(value: []const u8) []const u8 {
     return trim(@import("extractors.zig").withoutTrailingComments(value[start..]));
 }
 
+/// Resolve the type of an element at `index` (or a `...rest` slice from `index`)
+/// in a tuple or array type annotation for destructured array parameters.
+fn destructuredTupleMemberType(alloc: std.mem.Allocator, raw_annotation: []const u8, index: usize, is_rest: bool, has_default: bool) InferError!?[]const u8 {
+    var annotation = trim(raw_annotation);
+    if (annotation.len == 0) return null;
+    if (ch.startsWith(annotation, "readonly ")) annotation = trim(annotation[9..]);
+    if (annotation.len >= 2 and annotation[0] == '[' and annotation[annotation.len - 1] == ']' and findMatchingBracket(annotation, 0, '[', ']') == annotation.len - 1) {
+        const inner = trim(annotation[1 .. annotation.len - 1]);
+        if (inner.len == 0) return null;
+        const elements = try parseArrayElements(alloc, inner);
+        if (is_rest) {
+            if (index >= elements.len) return "[]";
+            const first = trim(elements[index]);
+            if (index + 1 == elements.len and ch.startsWith(first, "...")) {
+                return trim(first[3..]);
+            }
+            var out = std.array_list.Managed(u8).init(alloc);
+            try out.append('[');
+            for (elements[index..], 0..) |el, k| {
+                if (k > 0) try out.appendSlice(", ");
+                try out.appendSlice(trim(el));
+            }
+            try out.append(']');
+            return try out.toOwnedSlice();
+        }
+        for (elements, 0..) |raw_el, ei| {
+            var el = trim(raw_el);
+            var label_opt = false;
+            if (!ch.startsWith(el, "...")) {
+                var depth: i32 = 0;
+                for (el, 0..) |ec, ci| {
+                    if (ec == '(' or ec == '[' or ec == '{' or ec == '<') depth += 1 else if (ec == ')' or ec == ']' or ec == '}' or ec == '>') depth -= 1 else if (depth == 0 and ec == ':') {
+                        var lhs = trim(el[0..ci]);
+                        if (ch.endsWith(lhs, "?")) {
+                            label_opt = true;
+                            lhs = trim(lhs[0 .. lhs.len - 1]);
+                        }
+                        if (isIdentifierName(lhs)) el = trim(el[ci + 1 ..]);
+                        break;
+                    }
+                }
+            }
+            if (ch.startsWith(el, "...")) {
+                const rest_t = trim(el[3..]);
+                if (ch.endsWith(rest_t, "[]")) return trim(rest_t[0 .. rest_t.len - 2]);
+                if (ch.startsWith(rest_t, "readonly ") and ch.endsWith(rest_t, "[]")) return trim(rest_t[9 .. rest_t.len - 2]);
+                return null;
+            }
+            if (ei == index) {
+                var is_opt = label_opt;
+                if (ch.endsWith(el, "?")) {
+                    is_opt = true;
+                    el = trim(el[0 .. el.len - 1]);
+                }
+                if (el.len == 0) return null;
+                if (is_opt and !has_default) return try std.fmt.allocPrint(alloc, "({s}) | undefined", .{el});
+                return el;
+            }
+        }
+        return null;
+    }
+    if (ch.endsWith(annotation, "[]")) {
+        const elem = trim(annotation[0 .. annotation.len - 2]);
+        if (elem.len == 0) return null;
+        if (is_rest) return try std.fmt.allocPrint(alloc, "{s}[]", .{elem});
+        if (elem.len >= 2 and elem[0] == '(' and elem[elem.len - 1] == ')' and findMatchingBracket(elem, 0, '(', ')') == elem.len - 1) {
+            return trim(elem[1 .. elem.len - 1]);
+        }
+        return elem;
+    }
+    if ((ch.startsWith(annotation, "Array<") or ch.startsWith(annotation, "ReadonlyArray<")) and annotation[annotation.len - 1] == '>') {
+        const lt = std.mem.indexOfScalar(u8, annotation, '<').?;
+        if (findMatchingBracket(annotation, lt, '<', '>') == annotation.len - 1) {
+            const elem = trim(annotation[lt + 1 .. annotation.len - 1]);
+            if (elem.len == 0) return null;
+            if (is_rest) return try std.fmt.allocPrint(alloc, "({s})[]", .{elem});
+            return elem;
+        }
+    }
+    if (!is_rest) return try std.fmt.allocPrint(alloc, "({s})[{d}]", .{ raw_annotation, index });
+    return null;
+}
+
 /// Implementation bindings differ from the externally optional call signature.
 pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassScope) InferError![]const u8 {
     const syntax = @import("module_specifiers.zig");
@@ -2398,6 +2575,34 @@ pub fn bodyParameters(alloc: std.mem.Allocator, raw: []const u8, scope: ?*ClassS
                                 const local_name = if (col_pos) |cp| trim(lhs[cp + 1 ..]) else lhs;
                                 if (!isIdentifierName(prop_name) or !isIdentifierName(local_name)) continue;
                                 const member_type = try destructuredObjectMemberType(alloc, annotation, prop_name, eq_pos != null) orelse continue;
+                                if (result.items.len > 0) try result.appendSlice(", ");
+                                try result.appendSlice(local_name);
+                                try result.appendSlice(": ");
+                                try result.appendSlice(member_type);
+                                try resolved_bindings.put(local_name, {});
+                            }
+                        }
+                    } else if (ch.startsWith(name, "[") and ch.endsWith(name, "]") and colon != null) {
+                        const annotation = trim(part[colon.? + 1 .. equal orelse part.len]);
+                        if (annotation.len > 0) {
+                            const inner = trim(name[1 .. name.len - 1]);
+                            const elems = try parseArrayElements(alloc, inner);
+                            for (elems, 0..) |raw_elem, elem_idx| {
+                                const elem = trim(raw_elem);
+                                if (elem.len == 0) continue;
+                                const elem_is_rest = ch.startsWith(elem, "...");
+                                const body_el = if (elem_is_rest) trim(elem[3..]) else elem;
+                                var eq_pos: ?usize = null;
+                                var edepth: isize = 0;
+                                for (body_el, 0..) |ec, ei| {
+                                    if (ec == '(' or ec == '[' or ec == '{') edepth += 1 else if (ec == ')' or ec == ']' or ec == '}') edepth -= 1 else if (edepth == 0 and ec == '=') {
+                                        eq_pos = ei;
+                                        break;
+                                    }
+                                }
+                                const local_name = trim(body_el[0 .. eq_pos orelse body_el.len]);
+                                if (!isIdentifierName(local_name)) continue;
+                                const member_type = try destructuredTupleMemberType(alloc, annotation, elem_idx, elem_is_rest, eq_pos != null) orelse continue;
                                 if (result.items.len > 0) try result.appendSlice(", ");
                                 try result.appendSlice(local_name);
                                 try result.appendSlice(": ");

@@ -1025,6 +1025,78 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
   return isAsync && !returnType.startsWith('Promise<') ? `Promise<${returnType}>` : returnType
 }
 
+function destructuredTupleMemberType(rawAnnotation: string, index: number, isRest: boolean, hasDefault: boolean): string | null {
+  let annotation = rawAnnotation.trim()
+  if (!annotation) return null
+  if (annotation.startsWith('readonly ')) annotation = annotation.slice(9).trim()
+  if (annotation.length >= 2 && annotation[0] === '[' && annotation[annotation.length - 1] === ']' && findMatchingBracket(annotation, 0, '[', ']') === annotation.length - 1) {
+    const inner = annotation.slice(1, -1).trim()
+    if (!inner) return null
+    const elements = parseArrayElements(inner)
+    if (isRest) {
+      if (index >= elements.length) return '[]'
+      const first = elements[index].trim()
+      if (index + 1 === elements.length && first.startsWith('...')) return first.slice(3).trim()
+      return `[${elements.slice(index).map(e => e.trim()).join(', ')}]`
+    }
+    for (let ei = 0; ei < elements.length; ei++) {
+      let el = elements[ei].trim()
+      let labelOpt = false
+      if (!el.startsWith('...')) {
+        let depth = 0
+        for (let ci = 0; ci < el.length; ci++) {
+          const ec = el[ci]
+          if (ec === '(' || ec === '[' || ec === '{' || ec === '<') depth++
+          else if (ec === ')' || ec === ']' || ec === '}' || ec === '>') depth--
+          else if (depth === 0 && ec === ':') {
+            let lhs = el.slice(0, ci).trim()
+            if (lhs.endsWith('?')) {
+              labelOpt = true
+              lhs = lhs.slice(0, -1).trim()
+            }
+            if (isIdentifierName(lhs)) el = el.slice(ci + 1).trim()
+            break
+          }
+        }
+      }
+      if (el.startsWith('...')) {
+        const restT = el.slice(3).trim()
+        if (restT.endsWith('[]')) return restT.slice(0, -2).trim()
+        if (restT.startsWith('readonly ') && restT.endsWith('[]')) return restT.slice(9, -2).trim()
+        return null
+      }
+      if (ei === index) {
+        let isOpt = labelOpt
+        if (el.endsWith('?')) {
+          isOpt = true
+          el = el.slice(0, -1).trim()
+        }
+        if (!el) return null
+        return isOpt && !hasDefault ? `(${el}) | undefined` : el
+      }
+    }
+    return null
+  }
+  if (annotation.endsWith('[]')) {
+    const elem = annotation.slice(0, -2).trim()
+    if (!elem) return null
+    if (isRest) return `${elem}[]`
+    if (elem.length >= 2 && elem[0] === '(' && elem[elem.length - 1] === ')' && findMatchingBracket(elem, 0, '(', ')') === elem.length - 1) {
+      return elem.slice(1, -1).trim()
+    }
+    return elem
+  }
+  if ((annotation.startsWith('Array<') || annotation.startsWith('ReadonlyArray<')) && annotation.endsWith('>')) {
+    const lt = annotation.indexOf('<')
+    if (findMatchingBracket(annotation, lt, '<', '>') === annotation.length - 1) {
+      const elem = annotation.slice(lt + 1, -1).trim()
+      if (!elem) return null
+      return isRest ? `(${elem})[]` : elem
+    }
+  }
+  return isRest ? null : `(${rawAnnotation.trim()})[${index}]`
+}
+
 function collectParameterTypes(parameters: string, resolve?: (value: string) => string | undefined): Map<string, string> {
   const types = new Map<string, string>()
   const content = parameters.startsWith('(') && parameters.endsWith(')') ? parameters.slice(1, -1) : parameters
@@ -1084,6 +1156,30 @@ function collectParameterTypes(parameters: string, resolve?: (value: string) => 
             const localName = colPos === -1 ? lhs : lhs.slice(colPos + 1).trim()
             if (!isIdentifierName(propName) || !isIdentifierName(localName)) continue
             const memberType = destructuredObjectMemberType(annotation, propName, eqPos !== -1)
+            if (memberType) types.set(localName, memberType)
+          }
+        }
+      }
+      else if (name.startsWith('[') && name.endsWith(']') && colon !== -1) {
+        const annotation = part.slice(colon + 1, equal !== -1 ? equal : undefined).trim()
+        if (annotation) {
+          const elems = parseArrayElements(name.slice(1, -1).trim())
+          for (let elemIdx = 0; elemIdx < elems.length; elemIdx++) {
+            const elem = elems[elemIdx].trim()
+            if (!elem) continue
+            const elemIsRest = elem.startsWith('...')
+            const bodyEl = elemIsRest ? elem.slice(3).trim() : elem
+            let eqPos = -1
+            let edepth = 0
+            for (let ei = 0; ei < bodyEl.length; ei++) {
+              const ec = bodyEl[ei]
+              if (ec === '(' || ec === '[' || ec === '{') edepth++
+              else if (ec === ')' || ec === ']' || ec === '}') edepth--
+              else if (edepth === 0 && ec === '=') { eqPos = ei; break }
+            }
+            const localName = (eqPos === -1 ? bodyEl : bodyEl.slice(0, eqPos)).trim()
+            if (!isIdentifierName(localName)) continue
+            const memberType = destructuredTupleMemberType(annotation, elemIdx, elemIsRest, eqPos !== -1)
             if (memberType) types.set(localName, memberType)
           }
         }
@@ -2865,15 +2961,20 @@ export function cleanParameterDefaults(params: string): string {
   const trimmedInner = inner.trim()
   if (!trimmedInner) return hadParens ? '()' : ''
 
-  // Quick check: if there's no '=' (that isn't '=>'), there's nothing to clean
+  // Quick check: if there's no '=' at depth 0 or inside a binding pattern, nothing to clean
   let hasRealEqual = false
   {
     let d = 0
+    let inBinding = false
     for (let i = 0; i < trimmedInner.length; i++) {
       const ch = trimmedInner.charCodeAt(i)
+      if (d === 0 && (ch === 91 || ch === 123)) inBinding = true
       if (ch === 40 || ch === 60 || ch === 91 || ch === 123) d++
-      else if (ch === 41 || ch === 93 || ch === 125 || (ch === 62 && trimmedInner.charCodeAt(i - 1) !== 61)) d--
-      else if (d === 0 && ch === 61) {
+      else if (ch === 41 || ch === 93 || ch === 125 || (ch === 62 && trimmedInner.charCodeAt(i - 1) !== 61)) {
+        d--
+        if (d === 0) inBinding = false
+      }
+      else if ((d === 0 || inBinding) && ch === 61) {
         const prev = i > 0 ? trimmedInner.charCodeAt(i - 1) : 0
         const next = i + 1 < trimmedInner.length ? trimmedInner.charCodeAt(i + 1) : 0
         if (prev !== 61 && prev !== 33 && prev !== 60 && prev !== 62 && next !== 61 && next !== 62) {
@@ -2978,10 +3079,70 @@ function stripTrailingInlineComment(text: string): string {
   return text
 }
 
+/** Strip default initializers (`= expr`) from inside a `{ ... }` or `[ ... ]` binding pattern. */
+function stripBindingPatternDefaults(pattern: string): string {
+  if (!pattern.includes('=')) return pattern
+  const trimmed = pattern.trim()
+  if (trimmed.length < 2) return pattern
+  const open = trimmed[0]
+  const close = open === '{' ? '}' : open === '[' ? ']' : ''
+  if (!close || trimmed[trimmed.length - 1] !== close) return pattern
+  const inner = trimmed.slice(1, -1).trim()
+  if (!inner) return trimmed
+  const elements = parseArrayElements(inner)
+  const out: string[] = []
+  for (const rawEl of elements) {
+    const el = rawEl.trim()
+    if (!el) continue
+    let eqPos = -1
+    let colPos = -1
+    let depth = 0
+    let inStr = false
+    let strCh = 0
+    for (let j = 0; j < el.length; j++) {
+      const ch = el.charCodeAt(j)
+      if (inStr) {
+        if (ch === 92) { j++; continue }
+        if (ch === strCh) inStr = false
+        continue
+      }
+      if (ch === 39 || ch === 34 || ch === 96) { inStr = true; strCh = ch; continue }
+      if (ch === 40 || ch === 60 || ch === 91 || ch === 123) depth++
+      else if (ch === 41 || ch === 93 || ch === 125 || (ch === 62 && el.charCodeAt(j - 1) !== 61)) depth--
+      else if (depth === 0) {
+        if (ch === 58 && colPos === -1 && eqPos === -1) colPos = j
+        else if (ch === 61 && (j === 0 || el.charCodeAt(j - 1) !== 61) && (j + 1 >= el.length || (el.charCodeAt(j + 1) !== 61 && el.charCodeAt(j + 1) !== 62))) {
+          eqPos = j
+          break
+        }
+      }
+    }
+    const lhs = (eqPos === -1 ? el : el.slice(0, eqPos)).trim()
+    if (open === '{') {
+      if (colPos !== -1) {
+        const key = lhs.slice(0, colPos).trim()
+        const val = lhs.slice(colPos + 1).trim()
+        out.push(`${key}: ${val.length >= 2 && (val[0] === '{' || val[0] === '[') ? stripBindingPatternDefaults(val) : val}`)
+      }
+      else {
+        out.push(lhs)
+      }
+    }
+    else {
+      out.push(lhs.length >= 2 && (lhs[0] === '{' || lhs[0] === '[') ? stripBindingPatternDefaults(lhs) : lhs)
+    }
+  }
+  return open === '{' ? `{ ${out.join(', ')} }` : `[${out.join(', ')}]`
+}
+
 /** Clean a single parameter: strip default value, add ? to name if needed */
 function cleanSingleParam(param: string): string {
-  // Handle rest parameters
+  // Handle rest parameters (including rest destructuring like `...[a, b = 1]: [string, number?]`)
   if (param.startsWith('...')) {
+    const afterDots = param.slice(3).trim()
+    if (afterDots.length > 0 && (afterDots[0] === '[' || afterDots[0] === '{') && afterDots.includes('=')) {
+      return `...${cleanSingleParam(afterDots)}`
+    }
     return param // rest params don't have defaults in meaningful way
   }
 
@@ -3031,7 +3192,13 @@ function cleanSingleParam(param: string): string {
 
   if (colonIdx !== -1 && (equalIdx === -1 || colonIdx < equalIdx)) {
     // Has type annotation: name[?]: type [= default]
-    const name = param.slice(0, colonIdx).trim()
+    let name = param.slice(0, colonIdx).trim()
+    const hadOpt = name.endsWith('?')
+    const baseName = hadOpt ? name.slice(0, -1).trim() : name
+    if (baseName.length >= 2 && (baseName[0] === '[' || baseName[0] === '{') && baseName.includes('=')) {
+      const strippedPat = stripBindingPatternDefaults(baseName)
+      name = hadOpt ? `${strippedPat}?` : strippedPat
+    }
     const type = equalIdx !== -1
       ? param.slice(colonIdx + 1, equalIdx).trim()
       : param.slice(colonIdx + 1).trim()
@@ -3042,11 +3209,18 @@ function cleanSingleParam(param: string): string {
   }
   else if (equalIdx !== -1) {
     // No type annotation, just name = default
-    const name = param.slice(0, equalIdx).trim()
-    const binding = defaultedObjectBinding(name, param.slice(equalIdx + 1))
+    const rawName = param.slice(0, equalIdx).trim()
+    const binding = defaultedObjectBinding(rawName, param.slice(equalIdx + 1))
     if (binding) return defaultedObjectBindingParameter(binding, simpleDefaultType)
+    const name = rawName.length >= 2 && (rawName[0] === '[' || rawName[0] === '{') && rawName.includes('=')
+      ? stripBindingPatternDefaults(rawName)
+      : rawName
     const optionalMarker = !name.endsWith('?') ? '?' : ''
     return `${name}${optionalMarker}: ${simpleDefaultType(param.slice(equalIdx + 1))}`
+  }
+
+  if (param.length >= 2 && (param[0] === '[' || param[0] === '{') && param.includes('=')) {
+    return stripBindingPatternDefaults(param)
   }
 
   // No default, return as-is
