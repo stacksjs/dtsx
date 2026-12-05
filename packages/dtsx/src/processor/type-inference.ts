@@ -1473,14 +1473,17 @@ export function inferNewExpressionType(value: string, nominal?: (name: string) =
     argumentsText = value.slice(opening, span.end)
     while (index < tokens.length && tokens[index].start < span.end) index++
   }
+  let callArgs = ''
   if (index < tokens.length) {
     if (text(index) !== '(') return 'unknown'
+    const argsStart = tokens[index].end
     let depth = 0
     let closed = false
     for (; index < tokens.length; index++) {
       if (text(index) === '(') depth++
       else if (text(index) === ')' && --depth === 0) {
         closed = index === tokens.length - 1
+        callArgs = value.slice(argsStart, tokens[index].start).trim()
         break
       }
     }
@@ -1491,14 +1494,73 @@ export function inferNewExpressionType(value: string, nominal?: (name: string) =
   if (nominal) return nominal(constructor) ? constructor + argumentsText : `InstanceType<typeof ${constructor}${argumentsText}>`
   if (argumentsText) return constructor + argumentsText
   switch (constructor) {
-    case 'Map': return 'Map<any, any>'
-    case 'Set': return 'Set<any>'
+    case 'Map': return inferMapLiteralArgs(callArgs) ?? 'Map<any, any>'
+    case 'Set': return inferSetLiteralArgs(callArgs) ?? 'Set<any>'
     case 'WeakMap': return 'WeakMap<any, any>'
     case 'WeakSet': return 'WeakSet<any>'
     case 'Array': return 'any[]'
     case 'Object': return 'object'
     case 'Promise': return 'Promise<any>'
     default: return constructor
+  }
+}
+
+function inferSetLiteralArgs(args: string): string | null {
+  if (args.length < 2 || args[0] !== '[' || args[args.length - 1] !== ']') return null
+  if (findMatchingBracket(args, 0, '[', ']') !== args.length - 1) return null
+  const elements = parseArrayElements(args.slice(1, -1))
+  if (elements.length === 0) return null
+  const savedCollect = _collectCleanDefault
+  const savedResult = _cleanDefaultResult
+  _collectCleanDefault = false
+  try {
+    const types: string[] = []
+    for (const rawEl of elements) {
+      const el = rawEl.trim()
+      if (!el || el.startsWith('...')) return null
+      const ty = inferNarrowType(el, false, true, 1)
+      if (ty === 'unknown') return null
+      if (!types.includes(ty)) types.push(ty)
+    }
+    return types.length > 0 ? `Set<${types.join(' | ')}>` : null
+  }
+  finally {
+    _collectCleanDefault = savedCollect
+    _cleanDefaultResult = savedResult
+  }
+}
+
+function inferMapLiteralArgs(args: string): string | null {
+  if (args.length < 2 || args[0] !== '[' || args[args.length - 1] !== ']') return null
+  if (findMatchingBracket(args, 0, '[', ']') !== args.length - 1) return null
+  const entries = parseArrayElements(args.slice(1, -1))
+  if (entries.length === 0) return null
+  const savedCollect = _collectCleanDefault
+  const savedResult = _cleanDefaultResult
+  _collectCleanDefault = false
+  try {
+    const keyTypes: string[] = []
+    const valTypes: string[] = []
+    for (const rawEntry of entries) {
+      const entry = rawEntry.trim()
+      if (entry.length < 2 || entry[0] !== '[' || entry[entry.length - 1] !== ']') return null
+      if (findMatchingBracket(entry, 0, '[', ']') !== entry.length - 1) return null
+      const pair = parseArrayElements(entry.slice(1, -1))
+      if (pair.length !== 2) return null
+      const k = pair[0].trim()
+      const v = pair[1].trim()
+      if (!k || !v || k.startsWith('...') || v.startsWith('...')) return null
+      const kt = inferNarrowType(k, false, true, 1)
+      const vt = inferNarrowType(v, false, true, 1)
+      if (kt === 'unknown' || vt === 'unknown') return null
+      if (!keyTypes.includes(kt)) keyTypes.push(kt)
+      if (!valTypes.includes(vt)) valTypes.push(vt)
+    }
+    return keyTypes.length > 0 && valTypes.length > 0 ? `Map<${keyTypes.join(' | ')}, ${valTypes.join(' | ')}>` : null
+  }
+  finally {
+    _collectCleanDefault = savedCollect
+    _cleanDefaultResult = savedResult
   }
 }
 

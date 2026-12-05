@@ -3534,8 +3534,10 @@ pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope
         arguments = value[opening..span.end];
         while (index < tokens.len and tokens[index].start < span.end) index += 1;
     }
+    var call_args: []const u8 = "";
     if (index < tokens.len) {
         if (!std.mem.eql(u8, value[tokens[index].start..tokens[index].end], "(")) return "unknown";
+        const args_start = tokens[index].end;
         var depth: isize = 0;
         var closed = false;
         while (index < tokens.len) : (index += 1) {
@@ -3544,6 +3546,7 @@ pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope
                 depth -= 1;
                 if (depth == 0) {
                     closed = index == tokens.len - 1;
+                    call_args = trim(value[args_start..tokens[index].start]);
                     break;
                 }
             }
@@ -3557,8 +3560,14 @@ pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope
         return if (nominal) std.fmt.allocPrint(alloc, "{s}{s}", .{ constructor, arguments }) else std.fmt.allocPrint(alloc, "InstanceType<typeof {s}{s}>", .{ constructor, arguments });
     }
     if (arguments.len > 0) return std.fmt.allocPrint(alloc, "{s}{s}", .{ constructor, arguments });
-    if (std.mem.eql(u8, constructor, "Map")) return "Map<any, any>";
-    if (std.mem.eql(u8, constructor, "Set")) return "Set<any>";
+    if (std.mem.eql(u8, constructor, "Map")) {
+        if (try inferMapLiteralArgs(alloc, call_args)) |inferred| return inferred;
+        return "Map<any, any>";
+    }
+    if (std.mem.eql(u8, constructor, "Set")) {
+        if (try inferSetLiteralArgs(alloc, call_args)) |inferred| return inferred;
+        return "Set<any>";
+    }
     if (std.mem.eql(u8, constructor, "WeakMap")) return "WeakMap<any, any>";
     if (std.mem.eql(u8, constructor, "WeakSet")) return "WeakSet<any>";
     if (std.mem.eql(u8, constructor, "Array")) return "any[]";
@@ -3566,6 +3575,87 @@ pub fn inferNewExpressionType(alloc: std.mem.Allocator, value: []const u8, scope
     if (std.mem.eql(u8, constructor, "Promise")) return "Promise<any>";
     if (constructor[0] >= 'a' and constructor[0] <= 'z' and std.mem.indexOfScalar(u8, constructor, '.') == null) return std.fmt.allocPrint(alloc, "InstanceType<typeof {s}>", .{constructor});
     return alloc.dupe(u8, constructor);
+}
+
+fn inferSetLiteralArgs(alloc: std.mem.Allocator, args: []const u8) InferError!?[]const u8 {
+    if (args.len < 2 or args[0] != '[' or args[args.len - 1] != ']') return null;
+    if (findMatchingBracket(args, 0, '[', ']') != args.len - 1) return null;
+    const elements = try parseArrayElements(alloc, args[1 .. args.len - 1]);
+    if (elements.len == 0) return null;
+    const saved_collect = _collect_clean_default;
+    const saved_result = _clean_default_result;
+    _collect_clean_default = false;
+    defer {
+        _collect_clean_default = saved_collect;
+        _clean_default_result = saved_result;
+    }
+    var types = std.array_list.Managed([]const u8).init(alloc);
+    for (elements) |raw_el| {
+        const el = trim(raw_el);
+        if (el.len == 0 or ch.startsWith(el, "...")) return null;
+        const ty = try inferNarrowType(alloc, el, false, true, 1);
+        if (std.mem.eql(u8, ty, "unknown")) return null;
+        var seen = false;
+        for (types.items) |existing| {
+            if (std.mem.eql(u8, existing, ty)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) try types.append(ty);
+    }
+    if (types.items.len == 0) return null;
+    const joined = try std.mem.join(alloc, " | ", types.items);
+    return try std.fmt.allocPrint(alloc, "Set<{s}>", .{joined});
+}
+
+fn inferMapLiteralArgs(alloc: std.mem.Allocator, args: []const u8) InferError!?[]const u8 {
+    if (args.len < 2 or args[0] != '[' or args[args.len - 1] != ']') return null;
+    if (findMatchingBracket(args, 0, '[', ']') != args.len - 1) return null;
+    const entries = try parseArrayElements(alloc, args[1 .. args.len - 1]);
+    if (entries.len == 0) return null;
+    const saved_collect = _collect_clean_default;
+    const saved_result = _clean_default_result;
+    _collect_clean_default = false;
+    defer {
+        _collect_clean_default = saved_collect;
+        _clean_default_result = saved_result;
+    }
+    var key_types = std.array_list.Managed([]const u8).init(alloc);
+    var val_types = std.array_list.Managed([]const u8).init(alloc);
+    for (entries) |raw_entry| {
+        const entry = trim(raw_entry);
+        if (entry.len < 2 or entry[0] != '[' or entry[entry.len - 1] != ']') return null;
+        if (findMatchingBracket(entry, 0, '[', ']') != entry.len - 1) return null;
+        const pair = try parseArrayElements(alloc, entry[1 .. entry.len - 1]);
+        if (pair.len != 2) return null;
+        const k = trim(pair[0]);
+        const v = trim(pair[1]);
+        if (k.len == 0 or v.len == 0 or ch.startsWith(k, "...") or ch.startsWith(v, "...")) return null;
+        const kt = try inferNarrowType(alloc, k, false, true, 1);
+        const vt = try inferNarrowType(alloc, v, false, true, 1);
+        if (std.mem.eql(u8, kt, "unknown") or std.mem.eql(u8, vt, "unknown")) return null;
+        var seen_k = false;
+        for (key_types.items) |existing| {
+            if (std.mem.eql(u8, existing, kt)) {
+                seen_k = true;
+                break;
+            }
+        }
+        if (!seen_k) try key_types.append(kt);
+        var seen_v = false;
+        for (val_types.items) |existing| {
+            if (std.mem.eql(u8, existing, vt)) {
+                seen_v = true;
+                break;
+            }
+        }
+        if (!seen_v) try val_types.append(vt);
+    }
+    if (key_types.items.len == 0 or val_types.items.len == 0) return null;
+    const keys_joined = try std.mem.join(alloc, " | ", key_types.items);
+    const vals_joined = try std.mem.join(alloc, " | ", val_types.items);
+    return try std.fmt.allocPrint(alloc, "Map<{s}, {s}>", .{ keys_joined, vals_joined });
 }
 
 fn inferPromiseRaceType(alloc: std.mem.Allocator, value: []const u8, depth: usize, key_constants: ?*const KeyConstants) InferError![]const u8 {
