@@ -13,6 +13,7 @@ import { attachFunctionProperties } from '../function-properties'
 import { createInitializerTypeReader } from '../initializer-type-spans'
 import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexStart as isRegexStartAt, skipRegexLiteral } from '../lexical'
 import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyntaxTokens, tokenizeDeclarationSyntax } from '../module-references'
+import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
 import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferNarrowType, inferNewExpressionType, isNumericLiteral, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
@@ -49,6 +50,35 @@ const CH_DOLLAR = 36
 
 function isWhitespace(ch: number): boolean {
   return ch === CH_SPACE || ch === CH_TAB || ch === CH_LF || ch === CH_CR
+}
+
+/** A template literal with no substitutions, which tsc types as a string literal. */
+function isPlainTemplateLiteral(text: string): boolean {
+  if (text.length < 2 || text[0] !== '`' || text.at(-1) !== '`') return false
+  for (let i = 1; i < text.length - 1; i++) {
+    const char = text[i]
+    if (char === '\\') { i++; continue }
+    if (char === '`' || (char === '$' && text[i + 1] === '{')) return false
+  }
+  return true
+}
+
+/**
+ * A string, substitution-free template, number, bigint or boolean literal:
+ * the initializers whose `readonly` field tsc types as the literal itself.
+ */
+function isPrimitiveLiteralText(value: string): boolean {
+  const text = value.trim()
+  if (text === 'true' || text === 'false') return true
+  if (isNumericLiteral(text) || isBigIntLiteral(text) || isPlainTemplateLiteral(text)) return true
+  const quote = text[0]
+  if ((quote !== '\'' && quote !== '"') || text.length < 2 || text.at(-1) !== quote) return false
+  for (let i = 1; i < text.length - 1; i++) {
+    const char = text[i]
+    if (char === '\\') { i++; continue }
+    if (char === quote) return false
+  }
+  return true
 }
 
 function isEntityNameText(value: string): boolean {
@@ -1935,7 +1965,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       return 'boolean'
     if (isNumericLiteral(v))
       return 'number'
-    if ((v.startsWith('\'') && v.endsWith('\'')) || (v.startsWith('"') && v.endsWith('"')))
+    if (isBigIntLiteral(v))
+      return 'bigint'
+    if ((v.startsWith('\'') && v.endsWith('\'')) || (v.startsWith('"') && v.endsWith('"')) || isPlainTemplateLiteral(v))
       return 'string'
     if (v.startsWith('['))
       return 'unknown[]'
@@ -1953,8 +1985,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       v = v.slice(0, -8).trim()
     if (v === 'true' || v === 'false')
       return v
-    if (isNumericLiteral(v))
+    if (isNumericLiteral(v) || isBigIntLiteral(v))
       return numericLiteralType(v)
+    // A substitution-free template is its own literal type (`a` is valid type syntax).
+    if (isPlainTemplateLiteral(v))
+      return v
     // String-literal concatenations: `'a' + 'b'` narrows to the joined
     // literal, `'a' + expr` widens to string, and purely numeric arithmetic
     // (`60 * 1000`) widens to number. Anything else composed of quotes is
@@ -3155,10 +3190,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           }
           else {
             // `as const` always narrows to the literal type (like tsc), no
-            // matter the modifiers; otherwise only static-readonly
-            // ("const-like") fields narrow and plain fields widen.
+            // matter the modifiers; otherwise static-readonly ("const-like")
+            // fields narrow, as does any readonly field holding a primitive
+            // literal (tsc types `readonly name = 'x'` as `'x'`), and plain
+            // fields widen.
             const isConstAssertion = initText.endsWith('as const')
-            const isConstLike = isStatic && isReadonly
+            const isConstLike = isReadonly && (isStatic || isPrimitiveLiteralText(initText))
             type = (isConstAssertion || isConstLike) ? inferLiteralType(initText) : inferTypeFromDefault(initText)
             if (type === 'unknown' && isEntityNameText(initText) && !initText.includes('.')) type = deferClassInitializer(initText, true)
           }
@@ -4093,7 +4130,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         pos += 8
         skipWhitespaceAndComments()
         if (matchWord('class')) {
-          const decl = extractClass(stmtStart, false, false)
+          const decl = extractClass(stmtStart, false, true)
           retainNonExportedType(decl.name, decl)
           declarations.push(decl)
         }

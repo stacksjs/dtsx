@@ -481,6 +481,10 @@ pub fn isNumericLiteral(v: []const u8) bool {
     return type_inf.isNumericLiteral(v);
 }
 
+fn isBigIntLiteral(v: []const u8) bool {
+    return type_inf.isBigIntLiteral(v);
+}
+
 /// Infer type from a default value expression (simple cases)
 pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
     const v = std.mem.trim(u8, value, " \t\r\n");
@@ -497,7 +501,8 @@ pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
         '[' => "unknown[]",
         '{' => "Record<string, unknown>",
         '\'', '"' => if (v.len >= 2 and v[v.len - 1] == v[0]) "string" else "unknown",
-        '-', '.', '0'...'9' => if (isNumericLiteral(v)) "number" else "unknown",
+        '`' => if (isPlainTemplateLiteral(v)) "string" else "unknown",
+        '-', '.', '0'...'9' => if (isNumericLiteral(v)) "number" else if (isBigIntLiteral(v)) "bigint" else "unknown",
         else => "unknown",
     };
     if (!std.mem.eql(u8, simple, "unknown")) return simple;
@@ -515,7 +520,9 @@ pub fn inferLiteralType(alloc: std.mem.Allocator, value: []const u8) []const u8 
     var v = std.mem.trim(u8, value, " \t\r\n");
     if (ch.endsWith(v, "as const")) v = std.mem.trim(u8, v[0 .. v.len - 8], " \t\r\n");
     if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "false")) return v;
-    if (v.len > 0 and isNumericLiteral(v)) return type_inf.numericLiteralType(alloc, v) catch v;
+    if (v.len > 0 and (isNumericLiteral(v) or isBigIntLiteral(v))) return type_inf.numericLiteralType(alloc, v) catch v;
+    // A substitution-free template is its own literal type (`a` is valid type syntax).
+    if (isPlainTemplateLiteral(v)) return v;
     if (literalExpressionType(alloc, v)) |expression_type| return expression_type;
     return (type_inf.inferCallType(alloc, v) catch null) orelse "unknown";
 }
@@ -1982,6 +1989,30 @@ pub fn extractEnum(s: *Scanner, decl_start: usize, is_exported: bool, is_const: 
 // ========================================================================
 
 /// Extract class declaration and build DTS
+/// A template literal with no substitutions, which tsc types as a string literal.
+fn isPlainTemplateLiteral(text: []const u8) bool {
+    if (text.len < 2 or text[0] != '`' or text[text.len - 1] != '`') return false;
+    var i: usize = 1;
+    while (i < text.len - 1) : (i += 1) {
+        const c = text[i];
+        if (c == '\\') {
+            i += 1;
+            continue;
+        }
+        if (c == '`' or (c == '$' and i + 1 < text.len and text[i + 1] == '{')) return false;
+    }
+    return true;
+}
+
+/// A string, substitution-free template, number, bigint or boolean literal:
+/// the initializers whose `readonly` field tsc types as the literal itself.
+fn isPrimitiveLiteralText(value: []const u8) bool {
+    const text = std.mem.trim(u8, value, " \t\r\n");
+    if (std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false")) return true;
+    if (isNumericLiteral(text) or isBigIntLiteral(text) or isPlainTemplateLiteral(text)) return true;
+    return isSingleStringLiteral(text);
+}
+
 pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstract: bool, is_default: bool) Declaration {
     s.pos += 5; // skip 'class'
     s.skipWhitespaceAndComments();
@@ -2616,7 +2647,9 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                 } else {
                     const has_const_assertion = ch.endsWith(init_text, " as const");
                     const inferred_value = if (has_const_assertion) std.mem.trim(u8, init_text[0 .. init_text.len - " as const".len], " \t\r\n") else init_text;
-                    const is_const_like = has_const_assertion or (is_static and is_readonly);
+                    // static-readonly fields narrow, as does any readonly field holding a
+                    // primitive literal: tsc types `readonly name = 'x'` as `'x'`.
+                    const is_const_like = has_const_assertion or (is_readonly and (is_static or isPrimitiveLiteralText(inferred_value)));
                     prop_type = if (is_const_like or ch.endsWith(inferred_value, "as const")) inferLiteralType(s.allocator, inferred_value) else inferTypeFromDefault(s, inferred_value);
                     if (is_const_like and std.mem.eql(u8, prop_type, "unknown")) prop_type = inferTypeFromDefault(s, inferred_value);
                     if (std.mem.eql(u8, prop_type, "unknown") and inferred_value.len > 0 and ch.isIdentStart(inferred_value[0])) {

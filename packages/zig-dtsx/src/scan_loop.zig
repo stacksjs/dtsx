@@ -68,7 +68,7 @@ pub fn scanMainLoop(s: *Scanner) !void {
                 s.pos += 8;
                 s.skipWhitespaceAndComments();
                 if (s.matchWord("class")) {
-                    const decl = ext.extractClass(s, stmt_start, false, false, false);
+                    const decl = ext.extractClass(s, stmt_start, false, true, false);
                     s.putNonExportedType(decl.name, decl);
                     try s.declarations.append(decl);
                 } else {

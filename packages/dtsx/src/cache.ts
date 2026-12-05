@@ -40,7 +40,7 @@ export interface CacheManifest {
 
 // Invalidate declarations that could lose exports after regex comment text.
 // Cached declarations must also satisfy the current source-selection policy.
-const CACHE_VERSION = 29
+const CACHE_VERSION = 30
 const CACHE_DIR = '.dtsx-cache'
 const CACHE_FILE = 'manifest.json'
 
