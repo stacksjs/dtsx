@@ -17,6 +17,7 @@ export interface DeclarationProjectPlan {
   readonly outputBySource: ReadonlyMap<string, string>
   readonly resolver: ModuleResolver
   readonly reachability: ReachabilityResult | null
+  readonly sources: ReadonlyMap<string, string>
   readonly augmentationImports: ReadonlyMap<string, ReadonlySet<string>>
   /** Read the resolution fingerprint only when the caller needs a cache key. */
   getResolutionFingerprint: () => string | undefined
@@ -56,9 +57,10 @@ export async function planDeclarationProject(
     const rootPath = resolve(config.cwd, config.root)
     const excludePatterns = config.exclude || []
 
+    const existingFiles = new Set(files)
     const additions: string[] = []
     for (const f of reExportReachability.reachable) {
-      if (files.includes(f)) continue
+      if (existingFiles.has(f)) continue
       if (!isProcessableSourceFile(f)) continue
       if (f.endsWith('.d.ts')) continue
       if (f.includes('node_modules')) continue
@@ -100,6 +102,7 @@ export async function planDeclarationProject(
     outputBySource,
     resolver: resolveSpecifier,
     reachability: reExportReachability,
+    sources: augmentationReachability.sources,
     augmentationImports,
     getResolutionFingerprint: () => JSON.stringify({ resolution: resolveSpecifier.cacheKey?.(files), augmentations: augmentationFingerprint }),
   })

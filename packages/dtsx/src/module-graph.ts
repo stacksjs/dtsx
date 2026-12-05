@@ -179,8 +179,16 @@ function containsPath(directory: string, file: string): boolean {
 export async function createModuleResolver(options: ModuleResolutionOptions): Promise<ModuleResolver> {
   const config = await readEffectiveTsconfig(resolve(options.cwd, options.tsconfigPath || 'tsconfig.json'))
   const mappings = Object.entries(config?.paths ?? {})
+  const resolutionCache = new Map<string, ResolveResult>()
   if (mappings.length === 0) {
-    const resolveModule: ModuleResolver = (specifier, fromFile) => resolveRelativeSpecifier(specifier, fromFile)
+    const resolveModule: ModuleResolver = (specifier, fromFile) => {
+      const key = `${fromFile}\0${specifier}`
+      const cached = resolutionCache.get(key)
+      if (cached !== undefined) return cached
+      const result = resolveRelativeSpecifier(specifier, fromFile)
+      resolutionCache.set(key, result)
+      return result
+    }
     // Final declaration output depends on resolved targets even without aliases.
     // In particular, an unchanged importer may resolve to a different file kind.
     resolveModule.cacheKey = files => JSON.stringify(files.map(file => ({
@@ -218,7 +226,7 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
     }
   }
 
-  const resolveModule: ModuleResolver = (specifier, fromFile) => {
+  const resolveUncached = (specifier: string, fromFile: string): ResolveResult => {
     if (specifier.startsWith('.') || isAbsolute(specifier)) return resolveRelativeSpecifier(specifier, fromFile)
     if (specifier.startsWith('node:') || specifier.startsWith('bun:') || builtins.has(specifier))
       return { resolved: null, isRelative: false }
@@ -265,6 +273,14 @@ export async function createModuleResolver(options: ModuleResolutionOptions): Pr
       return { resolved: outputSource, isRelative: true, isAlias: true, suffix: candidate.match(/[?#].*$/)?.[0] ?? '' }
     }
     throw new Error(`Cannot resolve local alias ${JSON.stringify(specifier)} from ${fromFile} using ${options.tsconfigPath || 'tsconfig.json'} (${JSON.stringify(pattern)})`)
+  }
+  const resolveModule: ModuleResolver = (specifier, fromFile) => {
+    const key = `${fromFile}\0${specifier}`
+    const cached = resolutionCache.get(key)
+    if (cached !== undefined) return cached
+    const result = resolveUncached(specifier, fromFile)
+    resolutionCache.set(key, result)
+    return result
   }
   resolveModule.isPackageLocal = (fromFile, target) => {
     const owner = packageAt(fromFile)

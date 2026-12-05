@@ -346,9 +346,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   // Pre-read all file sources in parallel for faster I/O, reusing any sources
   // already loaded during project reachability discovery.
   const preReadSources = new Map<string, string>()
-  if (reExportReachability?.sources) {
-    for (const [file, src] of reExportReachability.sources) preReadSources.set(file, src)
-  }
+  for (const [file, src] of project.sources) preReadSources.set(file, src)
   if (useParallel && files.length > 1) {
     const missing = files.filter(f => !preReadSources.has(f))
     if (missing.length > 0) {
@@ -509,9 +507,10 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 
       for (const entry of entryFiles) {
         // Reachable file set for this entry: follow re-exports AND imports.
-        // Imports matter for bundling because exported declarations may
-        // reference imported types.
-        const reachability = await collectReachableViaReExports([entry], { includeImports: true, resolveSpecifier, knownSources: preReadSources })
+        // Reuse project reachability directly when there is a single entrypoint.
+        const reachability = (entryFiles.length === 1 && reExportReachability)
+          ? reExportReachability
+          : await collectReachableViaReExports([entry], { includeImports: true, resolveSpecifier, knownSources: preReadSources })
         const reachable = new Set<string>()
         for (const r of reachability.reachable) {
           if (r.endsWith('.d.ts')) continue
@@ -621,6 +620,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
 }
 
 async function rewriteRelativeDeclarationSpecifiers(content: string, filePath: string, config: DtsGenerationConfig): Promise<string> {
+  if (!content.includes('from') && !content.includes('import') && !content.includes('module')) return content
   const resolveSpecifier = await getModuleResolver(config)
   const resolveReference = createDeclarationReferenceResolver(filePath, config, resolveSpecifier, emittedSources.get(config))
 
