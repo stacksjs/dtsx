@@ -2782,7 +2782,7 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
         const annotated = prop_type.len > 0;
         if (prop_type.len == 0) {
             if (init_text.len > 0) {
-                const as_type = extractAssertion(init_text);
+                const as_type = (if (ch.contains(init_text, "satisfies")) type_inf.extractSatisfiesType(init_text) else null) orelse extractAssertion(init_text);
                 if (as_type) |t| {
                     prop_type = t;
                 } else if (ch.startsWith(init_text, "new ")) {
@@ -3353,7 +3353,7 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
 
             if (vtype.len == 0 and init_text.len > 0) {
-                const as_type = extractAssertion(init_text);
+                const as_type = (if (ch.contains(init_text, "satisfies")) type_inf.extractSatisfiesType(init_text) else null) orelse extractAssertion(init_text);
                 if (as_type) |t| {
                     vtype = t;
                 } else if (kw[0] == 'c') {

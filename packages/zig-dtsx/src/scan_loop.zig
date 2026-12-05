@@ -389,7 +389,7 @@ fn handleExport(s: *Scanner, stmt_start: usize) !void {
 }
 
 fn extractDefaultExpression(s: *Scanner, stmt_start: usize, expression_start: usize) !void {
-    s.skipToStatementEnd();
+    s.skipToExpressionEnd();
     var expression = s.sliceTrimmed(expression_start, s.pos);
     if (expression.len > 0 and expression[expression.len - 1] == ';') expression = std.mem.trim(u8, expression[0 .. expression.len - 1], " \t\r\n");
     if (expression.len == 0) return;
@@ -415,7 +415,7 @@ fn extractDefaultExpression(s: *Scanner, stmt_start: usize, expression_start: us
     }
     // An asserted expression declares its contract: `hcl() as (t: number) => string`.
     // A dotted name is queried as written: `typeof namespace.value`.
-    const inferred = ext.extractAssertion(expression) orelse if (isEntityName(expression)) "unknown" else try type_inf.inferNarrowType(s.allocator, expression, false, false, 0);
+    const inferred = (if (ch.contains(expression, "satisfies")) type_inf.extractSatisfiesType(expression) else null) orelse ext.extractAssertion(expression) orelse if (isEntityName(expression)) "unknown" else try type_inf.inferNarrowType(s.allocator, expression, false, false, 0);
     const inferred_type = if (std.mem.eql(u8, inferred, "unknown") and isEntityName(expression))
         try std.fmt.allocPrint(s.allocator, "typeof {s}", .{expression})
     else

@@ -894,12 +894,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   /** Skip to statement end (semicolon at depth 0, matching brace, or ASI) */
   const STMT_DELIM_RE = /[<{};'"`\/\n\r()[\]]/g
-  function skipToStatementEnd(stopBeforeUnmatchedBrace = false): void {
+  function skipToStatementEnd(stopBeforeUnmatchedBrace = false, allowBalancedBraceEnd = true): void {
     let braceDepth = 0
     let parenDepth = 0
     let bracketDepth = 0
     let jsxDepth = 0
-    const terminateOnBalancedBrace = source.charCodeAt(pos) === CH_LBRACE
+    const terminateOnBalancedBrace = allowBalancedBraceEnd && source.charCodeAt(pos) === CH_LBRACE
     STMT_DELIM_RE.lastIndex = pos
     let match
     while ((match = STMT_DELIM_RE.exec(source)) !== null) {
@@ -3262,7 +3262,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       const annotated = type.length > 0
       if (!type) {
         if (initText) {
-          const asType = extractAssertion(initText)
+          const asType = extractSatisfiesType(initText) ?? extractAssertion(initText)
           if (asType) {
             type = asType
           }
@@ -3557,7 +3557,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           pos++
 
         if (!vtype && initText) {
-          const asType = extractAssertion(initText)
+          const asType = extractSatisfiesType(initText) ?? extractAssertion(initText)
           if (asType) {
             vtype = asType
           }
@@ -3822,7 +3822,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   /** Convert a default-export expression into an ambient binding plus export. */
   function extractDefaultExpression(stmtStart: number, expressionStart: number): void {
-    skipToStatementEnd()
+    skipToStatementEnd(false, false)
     let expression = sliceTrimmed(expressionStart, pos)
     if (expression.charCodeAt(expression.length - 1) === CH_SEMI) expression = expression.slice(0, -1).trimEnd()
     if (!expression) return
@@ -3850,7 +3850,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     let helperName = '__dtsx_default_export__'
     let suffix = 1
     while (source.includes(helperName)) helperName = `__dtsx_default_export_${suffix++}__`
-    const assertedType = extractAssertion(expression)
+    const assertedType = extractSatisfiesType(expression) ?? extractAssertion(expression)
     const inferredType = assertedType || scopedClassExpression(expression) || inferNarrowType(expression, false)
     const type = inferredType === 'unknown' && isEntityNameText(expression)
       ? `typeof ${expression}`

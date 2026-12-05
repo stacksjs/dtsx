@@ -820,22 +820,28 @@ pub const Scanner = struct {
     /// Skip to statement end (semicolon at depth 0, matching brace, or ASI).
     /// Uses SIMD to skip 16 non-structural bytes at a time.
     pub fn skipToStatementEnd(self: *Scanner) void {
-        self.skipToStatementEndOpts(false);
+        self.skipToStatementEndOpts(false, true);
+    }
+
+    /// Like skipToStatementEnd, for expression contexts (such as `export default <expr>`)
+    /// where a leading object literal `{ ... }` may be followed by `as T`, `satisfies T`, etc.
+    pub fn skipToExpressionEnd(self: *Scanner) void {
+        self.skipToStatementEndOpts(false, false);
     }
 
     /// Like skipToStatementEnd, but inside a namespace body: an unmatched '}'
     /// closes the namespace rather than this statement, so it is left for the
     /// body loop to consume.
     pub fn skipToStatementEndInBlock(self: *Scanner) void {
-        self.skipToStatementEndOpts(true);
+        self.skipToStatementEndOpts(true, true);
     }
 
-    inline fn skipToStatementEndOpts(self: *Scanner, stop_before_unmatched_brace: bool) void {
+    inline fn skipToStatementEndOpts(self: *Scanner, stop_before_unmatched_brace: bool, allow_balanced_brace_end: bool) void {
         var brace_depth: isize = 0;
         var paren_depth: isize = 0;
         var bracket_depth: isize = 0;
         var jsx_depth: isize = 0;
-        const terminate_on_balanced_brace = self.pos < self.len and self.source[self.pos] == ch.CH_LBRACE;
+        const terminate_on_balanced_brace = allow_balanced_brace_end and self.pos < self.len and self.source[self.pos] == ch.CH_LBRACE;
         while (self.pos < self.len) {
             // SIMD fast-skip: bulk-skip bytes that can't be structural.
             if (brace_depth > 0) {
