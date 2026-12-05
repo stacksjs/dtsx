@@ -201,8 +201,27 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     return 'unknown'
 
   const trimmed = value.trim()
+  const len = trimmed.length
+  if (len === 0) return 'unknown'
+  const firstCode = trimmed.charCodeAt(0)
+  const lastCode = trimmed.charCodeAt(len - 1)
 
-  if (trimmed.length >= 2 && trimmed.charCodeAt(0) === 40 && trimmed.charCodeAt(trimmed.length - 1) === 41 && findMatchingBracket(trimmed, 0, '(', ')') === trimmed.length - 1) {
+  // Fast-path exact primitives and balanced container literals before expensive
+  // JSX, prefix-assertion, function-expression, and top-level-comma scans.
+  if (trimmed === 'true' || trimmed === 'false') return isConst ? trimmed : 'boolean'
+  if (trimmed === 'null') return 'null'
+  if (trimmed === 'undefined') return 'undefined'
+  if ((firstCode >= 48 && firstCode <= 57) || (firstCode === 45 && len > 1 && trimmed.charCodeAt(1) >= 48 && trimmed.charCodeAt(1) <= 57) || (firstCode === 46 && len > 1 && trimmed.charCodeAt(1) >= 48 && trimmed.charCodeAt(1) <= 57)) {
+    if (isNumericLiteral(trimmed)) return isConst ? numericLiteralType(trimmed) : 'number'
+  }
+  if (firstCode === 91 /* [ */ && lastCode === 93 /* ] */ && findMatchingBracket(trimmed, 0, '[', ']') === len - 1) {
+    return inferArrayType(trimmed, isConst, _depth + 1, keyConstants)
+  }
+  if (firstCode === 123 /* { */ && lastCode === 125 /* } */ && findMatchingBracket(trimmed, 0, '{', '}') === len - 1) {
+    return inferObjectType(trimmed, isConst, _depth + 1, keyConstants)
+  }
+
+  if (len >= 2 && firstCode === 40 && lastCode === 41 && findMatchingBracket(trimmed, 0, '(', ')') === len - 1) {
     return inferNarrowType(trimmed.slice(1, -1), isConst, inUnion, _depth + 1, keyConstants)
   }
 
@@ -229,7 +248,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Tagged template literals (check early). A template inside an array or
   // object literal is one of its members, not the kind of the whole value.
-  const isBracketedLiteral = (trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))
+  const isBracketedLiteral = (firstCode === 91 && lastCode === 93) || (firstCode === 123 && lastCode === 125)
   if (!isBracketedLiteral && (trimmed.includes('.raw`') || trimmed.includes('String.raw`'))) {
     return 'string'
   }
@@ -237,7 +256,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   // Runtime interpolation contains value expressions rather than type nodes.
   // Multiline template values are widened as well, keeping declarations compact
   // and preventing embedded CSS or HTML comments from being normalized as code.
-  if (trimmed.startsWith('`') && trimmed.endsWith('`')) {
+  if (firstCode === 96 && lastCode === 96) {
     if (!isConst || trimmed.includes('${') || trimmed.includes('\n') || trimmed.includes('\r')) return 'string'
     return trimmed
   }
@@ -246,7 +265,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   // concatenations ('a' + 'b') evaluate to the joined literal for const
   // (string otherwise), and any `+` with a string-literal operand widens to
   // string. Purely numeric arithmetic (`60 * 1000`) widens to number.
-  if (trimmed.charCodeAt(0) === 39 || trimmed.charCodeAt(0) === 34) { // single or double quote
+  if (firstCode === 39 || firstCode === 34) { // single or double quote
     const stringExpr = classifyStringExpression(trimmed)
     if (stringExpr !== null) {
       if (stringExpr === 'string' || !isConst) return 'string'
@@ -256,36 +275,11 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
     // fall through so assertions and other wrappers are still handled below.
   }
 
-  // Number literals
+  // Number literals (covers signed/other numeric forms not matched above)
   if (isNumericLiteral(trimmed)) {
     if (!isConst)
       return 'number'
     return numericLiteralType(trimmed)
-  }
-
-  // Boolean literals
-  if (trimmed === 'true' || trimmed === 'false') {
-    if (!isConst)
-      return 'boolean'
-    return trimmed
-  }
-
-  // Null and undefined
-  if (trimmed === 'null')
-    return 'null'
-  if (trimmed === 'undefined')
-    return 'undefined'
-
-  // Array literals — verify the closing `]` matches the opening `[` so
-  // `[] as string[]` and `[1, 2][0]` fall through to assertion/access logic.
-  if (trimmed.startsWith('[') && trimmed.endsWith(']') && findMatchingBracket(trimmed, 0, '[', ']') === trimmed.length - 1) {
-    return inferArrayType(trimmed, isConst, _depth + 1, keyConstants)
-  }
-
-  // Object literals — verify the closing `}` matches the opening `{` so
-  // `{ a: 1 } as { a: number }` and `{ a: 1 } satisfies { a: number }` fall through.
-  if (trimmed.startsWith('{') && trimmed.endsWith('}') && findMatchingBracket(trimmed, 0, '{', '}') === trimmed.length - 1) {
-    return inferObjectType(trimmed, isConst, _depth + 1, keyConstants)
   }
 
   // Class expressions — extract the class name and use typeof

@@ -282,6 +282,7 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
   const statements = nested
     ? scanAmbientDeclarationMembers(dts, file).map(declaration => ({ text: declaration.text, comments: [...declaration.leadingComments ?? []] }))
     : splitTopLevelStatements(dts)
+  let externalModule: boolean | undefined
   for (const statement of statements) {
     // Triple-slash directives arrive as leading comments; keep them apart.
     statement.comments = statement.comments.filter((comment) => {
@@ -337,7 +338,7 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
       }
     }
     const block = ambientBlock(text)
-    if (block?.specifier !== undefined && isExternalModuleSource(dts)) {
+    if (block?.specifier !== undefined && (externalModule ??= isExternalModuleSource(dts))) {
       info.augmentations.push({ statement, specifier: block.specifier, body: block.body })
       continue
     }
@@ -400,19 +401,19 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       const texts = new Array<string>(tokenCount)
       for (let idx = 0; idx < tokenCount; idx++) texts[idx] = text.slice(tokens[idx].start, tokens[idx].end)
       const tokenText = (index: number): string => (index >= 0 && index < tokenCount) ? texts[index] : ''
-      const pairs = new Map<number, number>()
+      const pairs = new Int32Array(tokenCount).fill(-1)
       const stack: number[] = []
       for (let index = 0; index < tokenCount; index++) {
         const word = texts[index]
         if (word.length === 1) {
           if (word === '(' || word === '[' || word === '{' || word === '<') stack.push(index)
           else if ((word === ')' || word === ']' || word === '}' || word === '>') && !(word === '>' && tokenText(index - 1) === '=')) {
-            const open = stack.length > 0 ? stack[stack.length - 1] : undefined
-            if (open !== undefined) {
+            const open = stack.length > 0 ? stack[stack.length - 1] : -1
+            if (open !== -1) {
               const opener = texts[open]
               if ((opener === '(' && word === ')') || (opener === '[' && word === ']') || (opener === '{' && word === '}') || (opener === '<' && word === '>')) {
                 stack.pop()
-                pairs.set(open, index)
+                pairs[open] = index
               }
             }
           }
@@ -422,16 +423,16 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
         for (let index = start; index < tokenCount; index++) {
           const w = texts[index]
           if (w === ';' || w === ',' || w === ')' || w === ']' || w === '}' || (w === '>' && tokenText(index - 1) !== '=')) return index
-          const close = pairs.get(index)
-          if (close !== undefined) index = close
+          const close = pairs[index]
+          if (close !== -1) index = close
         }
         return tokenCount
       }
       if (hasGenerics) {
         for (let open = 0; open < tokenCount; open++) {
           if (texts[open] !== '<') continue
-          const close = pairs.get(open)
-          if (close === undefined) continue
+          const close = pairs[open]
+          if (close === -1) continue
           const prev2 = tokenText(open - 2)
           const declaration = prev2 === 'class' || prev2 === 'interface' || prev2 === 'type'
           if (!declaration && tokenText(close + 1) !== '(') continue
@@ -439,18 +440,22 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
           for (let index = open + 1; index < close; index++) {
             if (index === open + 1 || tokenText(index - 1) === ',') {
               while (index < close && (texts[index] === 'const' || texts[index] === 'in' || texts[index] === 'out')) index++
-              if (index < close && tokens[index].kind === 'word') names.add(texts[index])
+              if (index < close && tokens[index].kind === 'word' && renames.has(texts[index])) names.add(texts[index])
             }
-            const nested = pairs.get(index)
-            if (nested !== undefined) index = nested
+            const nested = pairs[index]
+            if (nested !== -1) index = nested
           }
           if (names.size === 0) continue
           let end = signatureEnd(close + 1)
           if (declaration && prev2 !== 'type') {
             for (let index = close + 1; index < tokenCount; index++) {
-              if (texts[index] === '{') { end = pairs.get(index) ?? end; break }
-              const nested = pairs.get(index)
-              if (nested !== undefined) index = nested
+              if (texts[index] === '{') {
+                const closeBrace = pairs[index]
+                if (closeBrace !== -1) end = closeBrace
+                break
+              }
+              const nested = pairs[index]
+              if (nested !== -1) index = nested
             }
           }
           for (let index = open + 1; index < end; index++) {
@@ -466,11 +471,17 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
         for (let index = 0; index < tokenCount; index++) {
           const w = texts[index]
           if ((w !== 'namespace' && w !== 'module') || tokens[index + 1]?.kind !== 'word' || tokenText(index + 2) !== '{') continue
-          const close = pairs.get(index + 2)
-          if (close === undefined) continue
+          const close = pairs[index + 2]
+          if (close === -1) continue
           const declarations = scanAmbientDeclarationMembers(text.slice(tokens[index + 2].end, tokens[close].start), 'bundle-namespace.ts')
-          const typeNames = new Set(declarations.filter(item => item.kind === 'class' || item.kind === 'interface' || item.kind === 'type' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace').map(item => item.name))
-          const valueNames = new Set(declarations.filter(item => item.kind === 'class' || item.kind === 'variable' || item.kind === 'function' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace').map(item => item.name))
+          const typeNames = new Set<string>()
+          const valueNames = new Set<string>()
+          for (const item of declarations) {
+            if (!renames.has(item.name)) continue
+            if (item.kind === 'class' || item.kind === 'interface' || item.kind === 'type' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace') typeNames.add(item.name)
+            if (item.kind === 'class' || item.kind === 'variable' || item.kind === 'function' || item.kind === 'enum' || item.kind === 'module' || item.kind === 'namespace') valueNames.add(item.name)
+          }
+          if (typeNames.size === 0 && valueNames.size === 0) continue
           for (let member = index + 3; member < close; member++) {
             const names = tokenText(member - 1) === 'typeof' ? valueNames : typeNames
             if (names.has(texts[member])) {
@@ -728,17 +739,25 @@ export function linkBundle(
 
   // Augmentations can introduce exported interfaces/types as well as merge an
   // existing binding. Register those identities before resolving entry exports.
+  const parsedAugmentations = new Map<object, ModuleInfo>()
   for (const [file, info] of modules) {
     for (const augmentation of info.augmentations) {
       const target = resolveFile(augmentation.specifier, file)
       if (!target) continue
-      for (const name of parseModule(file, augmentation.body, true).declared) {
-        if (exportsOf(target).has(name)) continue
+      const parsed = parseModule(file, augmentation.body, true)
+      parsedAugmentations.set(augmentation, parsed)
+      const targetExports = exportsOf(target)
+      let added = false
+      for (const name of parsed.declared) {
+        if (targetExports.has(name)) continue
         let additions = augmentationExports.get(target)
         if (!additions) { additions = new Map(); augmentationExports.set(target, additions) }
-        additions.set(name, { kind: 'local', name: allocate(name) })
-        exportCache.clear()
+        if (!additions.has(name)) {
+          additions.set(name, { kind: 'local', name: allocate(name) })
+          added = true
+        }
       }
+      if (added) exportCache.clear()
     }
   }
   discoveringAugmentations = false
@@ -815,7 +834,7 @@ export function linkBundle(
     }
     for (const augmentation of info.augmentations) {
       const target = resolveFile(augmentation.specifier, file)
-      const members = parseModule(file, augmentation.body, true)
+      const members = parsedAugmentations.get(augmentation) ?? parseModule(file, augmentation.body, true)
       const scoped = new Map(renames)
       if (!target) {
         for (const name of members.declared) scoped.delete(name)
