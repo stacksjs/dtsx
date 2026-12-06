@@ -119,4 +119,16 @@ describe('formatter — formatImports (single-pass grouping)', () => {
     expect(out).toContain('export const x = 1')
     expect(out).toContain('export const y = 2')
   })
+
+  test('wrapping enums preserves commas and wrapping interfaces keeps nested generics/params intact', async () => {
+    const longEnum = 'export declare enum Status { Pending = "pending", Active = "active", Completed = "completed", Archived = "archived" }'
+    const wrappedEnum = await builtIn(longEnum, { lineWidth: 60 })
+    expect(wrappedEnum).toContain('Pending = "pending",')
+    expect(wrappedEnum).not.toContain('Pending = "pending";')
+
+    const longIface = 'export declare interface Service { items: Record<string, number>; call(a: string, b: number): Promise<void> }'
+    const wrappedIface = await builtIn(longIface, { lineWidth: 60 })
+    expect(wrappedIface).toContain('items: Record<string, number>;')
+    expect(wrappedIface).toContain('call(a: string, b: number): Promise<void>;')
+  })
 })

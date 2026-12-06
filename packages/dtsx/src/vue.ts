@@ -43,7 +43,7 @@ export function isVueFile(filePath: string): boolean {
  */
 export function parseVueSfc(source: string): VueSfc {
   const sfc: VueSfc = { script: null, scriptSetup: null }
-  const scriptTag = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi
+  const scriptTag = /<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script>/gi
   let match: RegExpExecArray | null
   // eslint-disable-next-line no-cond-assign
   while ((match = scriptTag.exec(source)) !== null) {
@@ -244,7 +244,9 @@ function splitTopLevel(text: string, separator: string = ','): string[] {
       continue
     }
     if (ch === '{' || ch === '[' || ch === '(' || ch === '<') depth++
-    else if (ch === '}' || ch === ']' || ch === ')' || ch === '>') depth--
+    else if (ch === '}' || ch === ']' || ch === ')' || (ch === '>' && text[i - 1] !== '=')) {
+      if (depth > 0) depth--
+    }
     if (ch === separator && depth === 0) {
       parts.push(current)
       current = ''
@@ -572,7 +574,9 @@ function splitTypeMembers(body: string): string[] {
       continue
     }
     if (ch === '{' || ch === '[' || ch === '(' || ch === '<') depth++
-    else if (ch === '}' || ch === ']' || ch === ')' || ch === '>') depth--
+    else if (ch === '}' || ch === ']' || ch === ')' || (ch === '>' && text[i - 1] !== '=')) {
+      if (depth > 0) depth--
+    }
     if ((ch === ';' || ch === ',' || ch === '\n') && depth === 0) {
       if (current.trim() !== '') members.push(current.trim())
       current = ''

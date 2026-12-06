@@ -143,8 +143,9 @@ export function normalizeOutput(
 
   let result = content
 
-  // Step 1: Normalize line endings
-  result = normalizeLineEndings(result, lineEnding)
+  // Step 1: Normalize line endings to LF internally so all downstream passes
+  // operate on a single canonical newline representation.
+  result = normalizeLineEndings(result, 'lf')
 
   // Step 2: Process imports (grouping and sorting)
   if (importGrouping?.enabled !== false) {
@@ -172,6 +173,12 @@ export function normalizeOutput(
   // Step 7: Ensure trailing newline
   if (trailingNewline || insertFinalNewline) {
     result = ensureTrailingNewline(result)
+  }
+
+  // Step 8: Apply target line ending style last so blank-line collapsing and
+  // trailing newline insertion never produce mixed LF/CRLF output.
+  if (lineEnding === 'crlf') {
+    result = result.replace(/\n/g, '\r\n')
   }
 
   return result
@@ -293,12 +300,18 @@ export function processImports(content: string, config: ImportGrouping): string 
   } = config
 
   const lines = content.split('\n')
+  const firstImportIdx = lines.findIndex(l => parseImportLine(l) !== null)
+  if (firstImportIdx === -1) {
+    return content
+  }
+
+  const beforeImports = lines.slice(0, firstImportIdx)
   const imports: { line: string, source: string, group: ImportGroupType, isType: boolean }[] = []
   const otherLines: string[] = []
-  let importBlockEnd = -1
+  let inImportSection = true
 
   // Extract imports
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = firstImportIdx; i < lines.length; i++) {
     const line = lines[i]
     const importInfo = parseImportLine(line)
 
@@ -309,21 +322,15 @@ export function processImports(content: string, config: ImportGrouping): string 
         group: importInfo.group,
         isType: importInfo.isType,
       })
-      importBlockEnd = i
     }
-    else if (imports.length > 0 && line.trim() === '') {
+    else if (inImportSection && line.trim() === '') {
       // Skip blank lines within import block
       continue
     }
-    else if (imports.length > 0 || line.trim() !== '') {
-      if (imports.length === 0 || i > importBlockEnd + 1) {
-        otherLines.push(line)
-      }
+    else {
+      inImportSection = false
+      otherLines.push(line)
     }
-  }
-
-  if (imports.length === 0) {
-    return content
   }
 
   // Group imports
@@ -372,12 +379,18 @@ export function processImports(content: string, config: ImportGrouping): string 
   }
 
   // Reconstruct content
-  const beforeImports = lines.slice(0, lines.findIndex(l => parseImportLine(l) !== null))
   const afterImports = otherLines
 
   // Ensure blank line after imports
   while (afterImports.length > 0 && afterImports[0].trim() === '') {
     afterImports.shift()
+  }
+
+  if (afterImports.length === 0) {
+    return [
+      ...beforeImports,
+      ...sortedImports,
+    ].join('\n')
   }
 
   return [
@@ -548,7 +561,7 @@ export function orderDeclarations(content: string, config: DeclarationOrder): st
       continue
     }
 
-    if (declInfo && braceDepth <= 1) {
+    if (declInfo && previousBraceDepth === 0) {
       // Save previous declaration
       if (currentDecl) {
         declarations.push(currentDecl)

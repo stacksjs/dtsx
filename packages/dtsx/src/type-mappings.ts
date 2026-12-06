@@ -240,7 +240,9 @@ export class TypeMapper {
       const rule = this.rules[i]
       const regex = typeof rule.pattern === 'string'
         ? new RegExp(rule.pattern.replace(ESCAPE_REGEX, '\\$&'), rule.global ? 'g' : '')
-        : rule.pattern
+        : (rule.global && !rule.pattern.global
+            ? new RegExp(rule.pattern.source, `${rule.pattern.flags}g`)
+            : rule.pattern)
       compiled[i] = { rule, regex }
     }
     this.compiled = compiled
@@ -373,15 +375,118 @@ export function applyTypeMappings(
   mapper: TypeMapper,
   context: Partial<TypeMappingContext> = {},
 ): string {
-  // Find all type annotations in the declaration
-  // This is a simplified version - a full implementation would use AST
-  return declarationText.replace(
-    /:\s*([^;,)\]}]+)/g,
-    (_match, type) => {
-      const mappedType = mapper.map(type.trim(), context)
-      return `: ${mappedType}`
-    },
-  )
+  const n = declarationText.length
+  let out = ''
+  let cursor = 0
+  let i = 0
+
+  while (i < n) {
+    const ch = declarationText[i]
+    // Skip line comments so URLs like `https://...` in comments aren't treated as type annotations
+    if (ch === '/' && declarationText[i + 1] === '/') {
+      const nl = declarationText.indexOf('\n', i + 2)
+      i = nl === -1 ? n : nl + 1
+      continue
+    }
+    // Skip block / JSDoc comments
+    if (ch === '/' && declarationText[i + 1] === '*') {
+      const close = declarationText.indexOf('*/', i + 2)
+      i = close === -1 ? n : close + 2
+      continue
+    }
+    // Skip string literals
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      const quote = ch
+      i++
+      while (i < n) {
+        if (declarationText[i] === '\\') { i += 2; continue }
+        if (declarationText[i] === quote) { i++; break }
+        i++
+      }
+      continue
+    }
+    if (ch !== ':') {
+      i++
+      continue
+    }
+
+    // Found a candidate type annotation colon. Skip whitespace after `:`
+    let typeStart = i + 1
+    while (typeStart < n && (declarationText[typeStart] === ' ' || declarationText[typeStart] === '\t')) {
+      typeStart++
+    }
+    if (typeStart >= n) {
+      i++
+      continue
+    }
+    // Leave inline object type literals `{ ... }` to be mapped property-by-property
+    if (declarationText[typeStart] === '{') {
+      i = typeStart + 1
+      continue
+    }
+
+    // Read balanced type expression until top-level delimiter
+    let j = typeStart
+    let depth = 0
+    while (j < n) {
+      const tc = declarationText[j]
+      if (tc === '/' && declarationText[j + 1] === '/') {
+        if (depth === 0) break
+        const nl = declarationText.indexOf('\n', j + 2)
+        j = nl === -1 ? n : nl + 1
+        continue
+      }
+      if (tc === '/' && declarationText[j + 1] === '*') {
+        const close = declarationText.indexOf('*/', j + 2)
+        j = close === -1 ? n : close + 2
+        continue
+      }
+      if (tc === '\'' || tc === '"' || tc === '`') {
+        const q = tc
+        j++
+        while (j < n) {
+          if (declarationText[j] === '\\') { j += 2; continue }
+          if (declarationText[j] === q) { j++; break }
+          j++
+        }
+        continue
+      }
+      if (tc === '(' || tc === '[' || tc === '{' || tc === '<') {
+        depth++
+        j++
+        continue
+      }
+      if (tc === ')' || tc === ']' || tc === '}') {
+        if (depth === 0) break
+        depth--
+        j++
+        continue
+      }
+      if (tc === '>' && declarationText[j - 1] !== '=') {
+        if (depth > 0) depth--
+        j++
+        continue
+      }
+      if (depth === 0 && (tc === ';' || tc === ',' || tc === '\n' || tc === '\r' || (tc === '=' && declarationText[j + 1] !== '>'))) {
+        break
+      }
+      j++
+    }
+
+    let typeEnd = j
+    while (typeEnd > typeStart && (declarationText[typeEnd - 1] === ' ' || declarationText[typeEnd - 1] === '\t')) {
+      typeEnd--
+    }
+    if (typeEnd > typeStart) {
+      const rawType = declarationText.slice(typeStart, typeEnd)
+      const mappedType = mapper.map(rawType, context)
+      out += `${declarationText.slice(cursor, i)}: ${mappedType}`
+      cursor = typeEnd
+    }
+    i = j
+  }
+
+  return cursor === 0 ? declarationText : out + declarationText.slice(cursor)
 }
 
 /**

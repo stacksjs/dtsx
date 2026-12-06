@@ -124,8 +124,9 @@ describe('vue sfc declaration transform', () => {
     expect(dts).toContain('"reset": () => void')
     expect(dts).toContain('DefineComponent<')
     expect(dts).toContain('export default __dtsx_component__;')
-    // Setup internals must not leak into the declaration
-    expect(dts).not.toContain('declare const count')
+    // Exposed setup bindings are typed while unexposed internals do not leak
+    expect(dts).toContain('count: typeof count')
+    expect(dts).not.toContain('declare function increment')
     expect(dts).not.toContain('defineProps')
     expect(dts).not.toContain('withDefaults')
   })
@@ -264,5 +265,12 @@ describe('vue sfc project generation', () => {
     expect(indexDts).not.toContain('.vue')
     const badgeDts = await readFile(join(outDir, 'IconBadge.d.ts'), 'utf8')
     expect(badgeDts).toContain('DefineComponent<')
+  })
+
+  it('parses script setup tags with > inside quoted generic attributes', () => {
+    const sfc = parseVueSfc(`<script setup lang="ts" generic="T extends Record<string, number>">\nconst props = defineProps<{ items: T }>()\n</script>`)
+    expect(sfc.scriptSetup).not.toBeNull()
+    expect(sfc.scriptSetup!.lang).toBe('ts')
+    expect(sfc.scriptSetup!.content).toContain('defineProps<{ items: T }>()')
   })
 })

@@ -317,5 +317,15 @@ describe('Type Mappings', () => {
       // Should still work after clearing cache
       expect(mapper.map('A')).toBe('B')
     })
+
+    test('applies global: true on non-global RegExp patterns and preserves JSDoc URLs and balanced generics', () => {
+      expect(strictTypeMapper.map('(a: any, b: any) => any')).toBe('(a: unknown, b: unknown) => unknown')
+      const decl = `/** See https://example.com/docs */\nexport declare function run(x: Record<string, any>, y: any): any;`
+      const mapped = applyTypeMappings(decl, strictTypeMapper)
+      expect(mapped).toContain('https://example.com/docs')
+      expect(mapped).toContain('x: Record<string, unknown>')
+      expect(mapped).toContain('y: unknown')
+      expect(mapped).toContain('): unknown;')
+    })
   })
 })

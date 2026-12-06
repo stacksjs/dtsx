@@ -454,7 +454,77 @@ function wrapModuleClause(
 }
 
 /**
- * Wrap object literal / interface on multiple lines
+ * Split a braced member list on top-level separators without breaking nested
+ * generics, function parameter lists, tuples, object types, or string literals.
+ */
+function splitBalancedMembers(content: string, isEnum: boolean): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i]
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      i++
+      while (i < content.length) {
+        if (content[i] === '\\') { i += 2; continue }
+        if (content[i] === ch) break
+        i++
+      }
+      continue
+    }
+    if (ch === '(' || ch === '[' || ch === '{' || ch === '<') {
+      depth++
+      continue
+    }
+    if (ch === ')' || ch === ']' || ch === '}' || (ch === '>' && content[i - 1] !== '=')) {
+      if (depth > 0) depth--
+      continue
+    }
+    if (depth === 0 && (ch === ',' || (!isEnum && ch === ';'))) {
+      const part = content.slice(start, i).trim()
+      if (part) parts.push(part)
+      start = i + 1
+    }
+  }
+  const tail = content.slice(start).trim()
+  if (tail) parts.push(tail)
+  return parts
+}
+
+/**
+ * Find the outermost `{ ... }` span on a line, ignoring braces inside strings.
+ */
+function findOutermostBraceSpan(line: string): { open: number, close: number } | null {
+  let open = -1
+  let depth = 0
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      i++
+      while (i < line.length) {
+        if (line[i] === '\\') { i += 2; continue }
+        if (line[i] === ch) break
+        i++
+      }
+      continue
+    }
+    if (ch === '{') {
+      if (open === -1) open = i
+      depth++
+    }
+    else if (ch === '}') {
+      if (depth === 0) return null
+      depth--
+      if (depth === 0 && open !== -1) {
+        return { open, close: i }
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Wrap object literal / interface / enum on multiple lines
  */
 function wrapObjectLiteral(
   line: string,
@@ -462,22 +532,24 @@ function wrapObjectLiteral(
   currentIndent: string,
   nextIndent: string,
 ): string[] {
-  // Simple heuristic: if it has multiple properties, split them
-  const match = line.match(/^(\s*)(.*?)(\{)(.+)(\}.*)$/)
-  if (!match)
+  const span = findOutermostBraceSpan(line)
+  if (!span)
     return [line]
 
-  const [, , prefix, openBrace, content, suffix] = match
+  const prefix = line.slice(0, span.open).trimStart()
+  const content = line.slice(span.open + 1, span.close)
+  const suffix = line.slice(span.close)
 
-  // Split by semicolons or commas
-  const parts = content.split(/;\s*|,\s*/).filter(p => p.trim())
+  const isEnum = /\benum\s+/.test(prefix)
+  const parts = splitBalancedMembers(content, isEnum)
 
   if (parts.length <= 1)
     return [line]
 
+  const memberSuffix = isEnum ? ',' : ';'
   const result = [
-    `${currentIndent}${prefix}${openBrace}`,
-    ...parts.map(p => `${nextIndent}${p.trim()};`),
+    `${currentIndent}${prefix}{`,
+    ...parts.map(p => `${nextIndent}${p}${memberSuffix}`),
     `${currentIndent}${suffix.trim()}`,
   ]
 

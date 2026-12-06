@@ -308,9 +308,36 @@ export declare const value: string;`
 
       expect(result.startsWith('/// <reference types="node" />')).toBe(true)
     })
+
+    test('keeps multiline namespaces intact when ordering declarations', () => {
+      const input = `export declare namespace Api {
+  export declare function ping(): void;
+  export declare const version: number;
+}
+export declare const root: string;`
+      const result = orderDeclarations(input, { kinds: ['variable', 'namespace'], groupExports: false })
+
+      expect(result).toContain('export declare namespace Api {\n  export declare function ping(): void;\n  export declare const version: number;\n}')
+      expect(result.indexOf('export declare const root')).toBeLessThan(result.indexOf('export declare namespace Api'))
+    })
   })
 
   describe('Full Normalization', () => {
+    test('retains first declaration immediately following imports without a blank line', () => {
+      const input = `import type { Foo } from './foo';\nexport declare const first: Foo;\nexport declare const second: number;`
+      const result = normalizeOutput(input, { lineEnding: 'lf' })
+
+      expect(result).toContain('export declare const first: Foo;')
+      expect(result).toContain('export declare const second: number;')
+    })
+
+    test('normalizes CRLF line endings cleanly without mixed endings or uncollapsed blank lines', () => {
+      const input = `export declare const a: number;\n\n\n\nexport declare const b: string;`
+      const result = normalizeOutput(input, { lineEnding: 'crlf', maxBlankLines: 1, trailingNewline: true })
+
+      expect(result).toBe('export declare const a: number;\r\n\r\nexport declare const b: string;\r\n')
+      expect(result.replace(/\r\n/g, '')).not.toContain('\n')
+    })
     test('applies all normalizations', () => {
       const input = `import { bar } from './local'   \r\nimport { foo } from 'external'\r\n\r\n\r\nexport const value = 1\r\n\r\n\r\n`
 
