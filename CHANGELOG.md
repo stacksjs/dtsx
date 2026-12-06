@@ -1,5 +1,20 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/dtsx/compare/v0.12.0...v0.12.1)
+
+## 🐛 Bug Fixes
+
+- **stx**: keep client-block locals out of a component's exports ([d70d0b2](https://github.com/stacksjs/dtsx/commit/d70d0b2)) _(by Chris Breuer)_
+- end a statement at a line ending in an identifier named `as` ([76d3685](https://github.com/stacksjs/dtsx/commit/76d3685)) _(by Chris Breuer)_
+
+## ✅ Tests
+
+- read the probe's own output, not Bun's pass lines, which it hides from AI agents ([674fff8](https://github.com/stacksjs/dtsx/commit/674fff8)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/dtsx/compare/v0.11.57...v0.12.0)
 
 ## ✨ Features
