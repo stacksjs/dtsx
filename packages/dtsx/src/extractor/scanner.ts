@@ -704,33 +704,93 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
    *
    * Does NOT consume characters.
    */
+  const ASI_OP_WORDS = new Set(['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'])
+
   function checkASIAfterInitializer(initializerStart: number, completeOperandEnd?: number): boolean {
     const ch = source.charCodeAt(pos)
     if (ch !== CH_LF && ch !== CH_CR && !(ch === CH_SLASH && (source[pos + 1] === '/' || source[pos + 1] === '*')))
       return false
-    const tokens = sourceSyntaxTokens(source)
-    let low = 0
-    let high = tokens.length
-    while (low < high) {
-      const middle = (low + high) >>> 1
-      if (tokens[middle].start < pos) low = middle + 1
-      else high = middle
+
+    // Fast path: scan forward across trivia/comments to check for line break
+    // and continuation token, then inspect the preceding character without
+    // forcing whole-file tokenization (`sourceSyntaxTokens`).
+    let look = pos
+    let lineBreak = false
+    while (look < len) {
+      const c = source.charCodeAt(look)
+      if (c === CH_LF || c === CH_CR) { lineBreak = true; look++ }
+      else if (c === CH_SPACE || c === CH_TAB) { look++ }
+      else if (c === CH_SLASH && source.charCodeAt(look + 1) === CH_SLASH) {
+        const nl = source.indexOf('\n', look + 2)
+        look = nl === -1 ? len : nl
+      }
+      else if (c === CH_SLASH && source.charCodeAt(look + 1) === CH_STAR) {
+        const close = source.indexOf('*/', look + 2)
+        const end = close === -1 ? len : close + 2
+        if (!lineBreak && (source.indexOf('\n', look + 2) !== -1 && source.indexOf('\n', look + 2) < end)) lineBreak = true
+        look = end
+      }
+      else break
     }
-    const previous = tokens[low - 1]
-    const next = tokens[low]
-    if (!previous || previous.start < initializerStart || !/[\r\n]/.test(source.slice(pos, next?.start ?? len))) return false
-    const last = source.slice(previous.start, previous.end)
-    if (previous.end !== completeOperandEnd && previous.kind === 'punctuation') {
+    if (!lineBreak) return false
+
+    if (look < len) {
+      const nc = source[look]
+      if ('.?:)]},+-*/%<>=&|^`(['.includes(nc)) return false
+      if (nc === 'a' && source.startsWith('as', look) && (look + 2 >= len || !isIdentChar(source.charCodeAt(look + 2)))) return false
+      if (nc === 's' && source.startsWith('satisfies', look) && (look + 9 >= len || !isIdentChar(source.charCodeAt(look + 9)))) return false
+      if (nc === 'i' && ((source.startsWith('instanceof', look) && (look + 10 >= len || !isIdentChar(source.charCodeAt(look + 10))))
+        || (source.startsWith('in', look) && (look + 2 >= len || !isIdentChar(source.charCodeAt(look + 2)))))) return false
+    }
+
+    // Local lookbehind when no comments/slashes interfere on the current line.
+    let end = pos
+    while (end > initializerStart && source.charCodeAt(end - 1) <= 32) end--
+    if (end === initializerStart) return false
+    const lastCh = source.charCodeAt(end - 1)
+    const lineStart = Math.max(initializerStart, source.lastIndexOf('\n', end - 1) + 1)
+    const mayHaveComment = lastCh === CH_SLASH || source.indexOf('//', lineStart) !== -1 && source.indexOf('//', lineStart) < end
+    if (!mayHaveComment) {
+      if (completeOperandEnd !== undefined && end === completeOperandEnd) return true
+      if (lastCh === CH_SQUOTE || lastCh === CH_DQUOTE || lastCh === CH_BACKTICK || lastCh === CH_RBRACE || lastCh === CH_RBRACKET || lastCh === CH_RPAREN || (lastCh >= 48 && lastCh <= 57)) return true
+      if (isIdentChar(lastCh)) {
+        let wordStart = end - 1
+        while (wordStart > initializerStart && isIdentChar(source.charCodeAt(wordStart - 1))) wordStart--
+        return !ASI_OP_WORDS.has(source.slice(wordStart, end))
+      }
+      if (lastCh === 33 /* ! */) {
+        let p = end - 1
+        while (p > initializerStart && (source.charCodeAt(p - 1) <= 32 || source.charCodeAt(p - 1) === 33)) p--
+        if (p === initializerStart) return false
+        const prev = source.charCodeAt(p - 1)
+        if (prev === CH_RPAREN || prev === CH_RBRACKET || prev === CH_RBRACE || prev === CH_SQUOTE || prev === CH_DQUOTE || prev === CH_BACKTICK || (prev >= 48 && prev <= 57)) return true
+        if (isIdentChar(prev)) {
+          let ws = p - 1
+          while (ws > initializerStart && isIdentChar(source.charCodeAt(ws - 1))) ws--
+          return !ASI_OP_WORDS.has(source.slice(ws, p))
+        }
+        return false
+      }
+      if (lastCh === CH_RANGLE && end - 2 >= initializerStart && source.charCodeAt(end - 2) === CH_SLASH) return true
+      if (lastCh !== CH_RANGLE && '+-*/%=<&|^~?:,.([{'.includes(source[end - 1])) return false
+    }
+
+    // Fallback: tokenize only the current initializer slice rather than the whole file.
+    const slice = source.slice(initializerStart, pos)
+    const sliceTokens = tokenizeDeclarationSyntax(slice)
+    const lastTok = sliceTokens[sliceTokens.length - 1]
+    if (!lastTok) return false
+    const last = slice.slice(lastTok.start, lastTok.end)
+    if (initializerStart + lastTok.end !== completeOperandEnd && lastTok.kind === 'punctuation') {
       if (last === '!') {
-        let cur = low - 1
+        let cur = sliceTokens.length - 1
         let isPostfix = false
         while (cur > 0) {
           cur--
-          const tok = tokens[cur]
-          if (tok.start < initializerStart) break
-          const tokText = source.slice(tok.start, tok.end)
+          const tok = sliceTokens[cur]
+          const tokText = slice.slice(tok.start, tok.end)
           if (tok.kind === 'punctuation' && tokText === '!') continue
-          if (tok.kind === 'word') isPostfix = !['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'].includes(tokText)
+          if (tok.kind === 'word') isPostfix = !ASI_OP_WORDS.has(tokText)
           else if (tok.kind === 'quoted' || tok.kind === 'literal') isPostfix = true
           else isPostfix = tokText === ')' || tokText === ']' || tokText === '}'
           break
@@ -741,12 +801,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         return false
       }
     }
-    if (previous.kind === 'word' && ['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'].includes(last)) return false
-    if (!next) return true
-    const value = source.slice(next.start, next.end)
-    return !('.?:)]},+-*/%<>=&|^`(['.includes(value)
-      || (next.kind === 'literal' && source.charCodeAt(next.start) === CH_BACKTICK)
-      || ['as', 'satisfies', 'instanceof', 'in'].includes(value))
+    if (lastTok.kind === 'word' && ASI_OP_WORDS.has(last)) return false
+    return true
   }
 
   /**
@@ -1470,6 +1526,29 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   /** Strip inline comments from a brace block and normalize indentation */
   function cleanBraceBlock(raw: string): string {
+    if (raw.length < 2) return raw
+    // Zero-copy fast path: no comments, no semicolons, no `=` defaults, no `\r`,
+    // no empty lines, and first member line has <= 2-space indent.
+    if (raw.indexOf('/') === -1 && raw.indexOf(';') === -1 && raw.indexOf('=') === -1 && raw.indexOf('\r') === -1 && raw.indexOf('\n\n') === -1) {
+      let needsClean = false
+      const nl = raw.indexOf('\n')
+      if (nl !== -1) {
+        let after = nl + 1
+        let indent = 0
+        while (after < raw.length && (raw.charCodeAt(after) === CH_SPACE || raw.charCodeAt(after) === CH_TAB)) {
+          indent++
+          after++
+        }
+        if (after < raw.length && raw.charCodeAt(after) !== CH_LF && raw.charCodeAt(after) !== CH_RBRACE && raw.charCodeAt(after) !== CH_RBRACKET && indent > 2) {
+          needsClean = true
+        }
+        if (!needsClean && (raw.indexOf(' \n') !== -1 || raw.indexOf('\t\n') !== -1)) {
+          needsClean = true
+        }
+      }
+      if (!needsClean) return raw
+    }
+
     // Fast path: if no comment markers (// or /*), skip comment detection logic
     const hasComments = raw.indexOf('//') !== -1 || raw.indexOf('/*') !== -1
 
@@ -3047,7 +3126,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         depth--
       else if (depth === 0 && ch === CH_SEMI)
         break
-      if (depth === 0 && (checkASITopLevel() || checkASIAfterType()))
+      if (depth === 0 && (ch === CH_LF || ch === CH_CR) && (checkASITopLevel() || checkASIAfterType()))
         break
       pos++
     }

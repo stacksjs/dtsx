@@ -140,9 +140,60 @@ export function attachComputedKeyConstants(declarations: Declaration[], privateD
       snapshot.mutableBindingTypes = new Map(mutableBindingTypes)
       declaration.computedKeyConstants = snapshot
     }
+    const rawVal = declaration.value.trim()
+    if (rawVal.length === 0) continue
+    // Fast bail-outs (ported from computed_keys.zig) to avoid tokenizing large
+    // object/array/function/class initializers that can never be key constants.
+    if (declaration.typeAnnotation === 'unique symbol' || declaration.typeAnnotation === 'symbol') {
+      constants.set(declaration.name, symbolBinding)
+      continue
+    }
+    const c0 = rawVal.charCodeAt(0)
+    if (c0 === 123 /* { */ || c0 === 91 /* [ */) continue
+    if (rawVal === 'true' || rawVal === 'false') {
+      if (declaration.modifiers?.[0] === 'const' && !declaration.typeAnnotation && !declaration.modifiers.includes('const assertion')) {
+        mutableBindingTypes.set(declaration.name, 'boolean')
+      }
+      continue
+    }
+    if (!shadowsSymbol && rawVal.startsWith('Symbol') && rawVal.length > 6 && (rawVal.charCodeAt(6) === 40 /* ( */ || rawVal.charCodeAt(6) === 46 /* . */)) {
+      constants.set(declaration.name, symbolBinding)
+      continue
+    }
+    if (rawVal.startsWith('function') || rawVal.startsWith('async ') || rawVal.startsWith('class ') || rawVal.startsWith('new ')) {
+      continue
+    }
+    // Check if rawVal is a single simple identifier (fast alias check without tokenizing)
+    let isSingleWord = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95 || c0 === 36
+    if (isSingleWord) {
+      for (let wi = 1; wi < rawVal.length; wi++) {
+        const wc = rawVal.charCodeAt(wi)
+        if (!((wc >= 65 && wc <= 90) || (wc >= 97 && wc <= 122) || (wc >= 48 && wc <= 57) || wc === 95 || wc === 36)) {
+          isSingleWord = false
+          break
+        }
+      }
+    }
+    if (isSingleWord) {
+      const binding = constants.get(rawVal)
+      if (typeof binding === 'object') {
+        constants.set(declaration.name, symbolBinding)
+        continue
+      }
+      if (declaration.modifiers?.[0] !== 'const' || declaration.typeAnnotation || declaration.modifiers.includes('const assertion')) continue
+      if (binding !== undefined) {
+        constants.set(declaration.name, binding)
+        if (mutableBindingTypes.has(rawVal)) mutableBindingTypes.set(declaration.name, typeof binding)
+      }
+      else {
+        const type = mutableBindingTypes.get(rawVal)
+        if (type) mutableBindingTypes.set(declaration.name, type)
+      }
+      continue
+    }
     const tokens = tokenizeDeclarationSyntax(declaration.value)
     const binding = tokens.length === 1 && tokens[0].kind === 'word' ? constants.get(declaration.value.slice(tokens[0].start, tokens[0].end)) : undefined
-    if (declaration.typeAnnotation === 'unique symbol' || declaration.typeAnnotation === 'symbol' || typeof binding === 'object'
+    if (typeof binding === 'object'
       || !shadowsSymbol && tokens[0]?.kind === 'word' && declaration.value.slice(tokens[0].start, tokens[0].end) === 'Symbol'
       && ['(', '.'].includes(declaration.value.slice(tokens[1]?.start, tokens[1]?.end))) {
       constants.set(declaration.name, symbolBinding)
@@ -156,12 +207,11 @@ export function attachComputedKeyConstants(declarations: Declaration[], privateD
       constants.set(declaration.name, value)
       // An alias of a non-widening literal remains non-widening.
       const alias = tokens.length === 1 && tokens[0].kind === 'word'
-      if (!alias || mutableBindingTypes.has(declaration.value.trim()))
+      if (!alias || mutableBindingTypes.has(rawVal))
         mutableBindingTypes.set(declaration.name, typeof value)
     }
-    else if (declaration.value.trim() === 'true' || declaration.value.trim() === 'false') mutableBindingTypes.set(declaration.name, 'boolean')
     else if (tokens.length === 1 && tokens[0].kind === 'word') {
-      const type = mutableBindingTypes.get(declaration.value.trim())
+      const type = mutableBindingTypes.get(rawVal)
       if (type) mutableBindingTypes.set(declaration.name, type)
     }
   }
