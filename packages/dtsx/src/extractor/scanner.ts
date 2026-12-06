@@ -222,8 +222,36 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return candidates[0].returnType
   }
 
+  function stripBalancedOuterParens(expression: string): string {
+    let v = expression.trim()
+    while (v.length >= 2 && v.charCodeAt(0) === 40 /* ( */ && v.charCodeAt(v.length - 1) === 41 /* ) */) {
+      let depth = 0
+      let balanced = true
+      for (let i = 0; i < v.length - 1; i++) {
+        const c = v.charCodeAt(i)
+        if (c === 39 || c === 34 || c === 96) {
+          i++
+          while (i < v.length - 1) {
+            if (v.charCodeAt(i) === 92) { i += 2; continue }
+            if (v.charCodeAt(i) === c) break
+            i++
+          }
+          continue
+        }
+        if (c === 40) depth++
+        else if (c === 41) {
+          depth--
+          if (depth === 0) { balanced = false; break }
+        }
+      }
+      if (!balanced) break
+      v = v.slice(1, -1).trim()
+    }
+    return v
+  }
+
   function scopedClassExpression(expression: string): string | undefined {
-    const value = expression.trim()
+    const value = stripBalancedOuterParens(expression)
     const known = knownExpressionType(value)
     if (known) return known
     if (!value.startsWith('class')) return undefined
@@ -3208,6 +3236,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       pos += 7
       skipWhitespaceAndComments()
       const extStart = pos
+      let expectClassBody = matchWord('class')
       let angleDepth = 0
       let parenDepth = 0
       let bracketDepth = 0
@@ -3229,16 +3258,33 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         else if (ch === CH_RBRACKET && bracketDepth > 0)
           bracketDepth--
         else if (ch === CH_LBRACE) {
-          if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) break
-          braceDepth++
+          if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+            if (expectClassBody) {
+              expectClassBody = false
+              braceDepth++
+            }
+            else {
+              break
+            }
+          }
+          else {
+            braceDepth++
+          }
         }
         else if (ch === CH_RBRACE && braceDepth > 0)
           braceDepth--
-        else if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && matchWord('implements'))
+        else if (angleDepth === 0 && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0 && !expectClassBody && matchWord('implements'))
           break
         pos++
       }
       extendsClause = sliceTrimmed(extStart, pos)
+      const unwrappedExtends = stripBalancedOuterParens(extendsClause)
+      if (unwrappedExtends.startsWith('class') && (unwrappedExtends.length === 5 || !isIdentChar(unwrappedExtends.charCodeAt(5)))) {
+        const lowered = scopedClassExpression(unwrappedExtends)
+        if (lowered?.startsWith('typeof ')) {
+          extendsClause = lowered.slice(7)
+        }
+      }
     }
 
     // Implements clause

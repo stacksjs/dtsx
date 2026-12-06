@@ -53,7 +53,7 @@ export declare const computedObject: {
   'prefix_dynamicProperty': string
 };
 /** Custom symbol */
-export declare const customSymbol: symbol;
+export declare const customSymbol: unique symbol;
 /**
  * Object with symbol keys
  * @defaultValue `{ [Symbol.toStringTag]: 'MyObject' }`

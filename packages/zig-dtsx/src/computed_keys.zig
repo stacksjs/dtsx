@@ -428,16 +428,82 @@ pub fn attach(allocator: Allocator, declarations: []types.Declaration, candidate
 
 pub const TemplateKey = union(enum) { name: []const u8, index };
 
-pub fn resolve(allocator: Allocator, key: []const u8, constants: ?*const Constants) Error!?TemplateKey {
-    if (trim(key).len == 0 or trim(key)[0] != '[' or std.mem.indexOfScalar(u8, key, '`') == null) return null;
-    const items = try syntax.tokenizeDeclarationSyntax(allocator, key);
+fn isPlainComputedKeyExpr(allocator: Allocator, inner: []const u8) Error!bool {
+    var s = trim(inner);
+    while (s.len >= 2 and s[0] == '(' and s[s.len - 1] == ')') {
+        var depth: usize = 0;
+        var wrapped = true;
+        for (s[0 .. s.len - 1]) |c| {
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth == 0) {
+                    wrapped = false;
+                    break;
+                }
+                depth -= 1;
+                if (depth == 0) {
+                    wrapped = false;
+                    break;
+                }
+            }
+        }
+        if (!wrapped) break;
+        s = trim(s[1 .. s.len - 1]);
+    }
+    if (s.len == 0) return true;
+    if (isSingleQuotedString(s) or isPlainIdent(s)) return true;
+    const num_candidate = if (s[0] == '-' or s[0] == '+') trim(s[1..]) else s;
+    if (num_candidate.len > 0 and numericPrefix(num_candidate) == num_candidate.len) return true;
+    const items = try syntax.tokenizeDeclarationSyntax(allocator, s);
     defer allocator.free(items);
-    if (items.len < 3 or key[items[0].start] != '[' or key[items[1].start] != '`' or key[items[items.len - 1].start] != ']') return null;
+    if (items.len == 0) return true;
+    if (items.len == 1 and items[0].kind == .quoted and items[0].start == 0 and items[0].end == s.len) return true;
+    if (items.len % 2 == 1) {
+        var entity = true;
+        for (items, 0..) |tok, i| {
+            if (i % 2 == 0) {
+                if (tok.kind != .word) {
+                    entity = false;
+                    break;
+                }
+            } else if (!std.mem.eql(u8, s[tok.start..tok.end], ".")) {
+                entity = false;
+                break;
+            }
+        }
+        if (entity) return true;
+    }
+    return false;
+}
+
+pub fn resolve(allocator: Allocator, key: []const u8, constants: ?*const Constants) Error!?TemplateKey {
+    const trimmed = trim(key);
+    if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return null;
+    const inner = trim(trimmed[1 .. trimmed.len - 1]);
+    if (inner.len == 0) return null;
+    if (inner[0] == '`') {
+        const items = try syntax.tokenizeDeclarationSyntax(allocator, key);
+        defer allocator.free(items);
+        if (items.len < 3 or key[items[0].start] != '[' or key[items[1].start] != '`' or key[items[items.len - 1].start] != ']') return null;
+        var empty = Constants.init(allocator);
+        defer empty.deinit();
+        const value = try evaluate(allocator, trim(key[items[0].end..items[items.len - 1].start]), constants orelse &empty, 0);
+        if (value) |constant| {
+            if (constant == .text) return .{ .name = try syntax.quoteStringLiteral(allocator, constant.text, '\'') };
+        }
+        return .index;
+    }
+    if (try isPlainComputedKeyExpr(allocator, inner)) return null;
     var empty = Constants.init(allocator);
     defer empty.deinit();
-    const value = try evaluate(allocator, trim(key[items[0].end..items[items.len - 1].start]), constants orelse &empty, 0);
+    const value = try evaluate(allocator, inner, constants orelse &empty, 0);
     if (value) |constant| {
-        if (constant == .text) return .{ .name = try syntax.quoteStringLiteral(allocator, constant.text, '\'') };
+        return switch (constant) {
+            .text => |text| .{ .name = try syntax.quoteStringLiteral(allocator, text, '\'') },
+            .number => |num| .{ .name = try numberText(allocator, num) },
+            .symbol => .index,
+        };
     }
     return .index;
 }

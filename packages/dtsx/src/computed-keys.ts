@@ -217,13 +217,63 @@ export function attachComputedKeyConstants(declarations: Declaration[], privateD
   }
 }
 
+function isPlainComputedKeyExpr(inner: string): boolean {
+  let s = inner.trim()
+  while (s.length >= 2 && s.charCodeAt(0) === 40 && s.charCodeAt(s.length - 1) === 41) {
+    let depth = 0
+    let wrapped = true
+    for (let i = 0; i < s.length - 1; i++) {
+      const c = s.charCodeAt(i)
+      if (c === 40) depth++
+      else if (c === 41) {
+        depth--
+        if (depth === 0) { wrapped = false; break }
+      }
+    }
+    if (!wrapped) break
+    s = s.slice(1, -1).trim()
+  }
+  if (!s) return true
+  const tokens = tokenizeDeclarationSyntax(s)
+  if (!tokens.length) return true
+  if (tokens.length === 1 && tokens[0].kind === 'quoted' && tokens[0].start === 0 && tokens[0].end === s.length) return true
+  const numCandidate = (s[0] === '-' || s[0] === '+') ? s.slice(1).trimStart() : s
+  const numMatch = numericPrefix.exec(numCandidate)
+  if (numMatch && numMatch[0].length === numCandidate.length) return true
+  // Entity name: ident (. ident)*
+  if (tokens.length % 2 === 1) {
+    let entity = true
+    for (let i = 0; i < tokens.length; i++) {
+      if (i % 2 === 0) {
+        if (tokens[i].kind !== 'word') { entity = false; break }
+      }
+      else if (s.slice(tokens[i].start, tokens[i].end) !== '.') {
+        entity = false
+        break
+      }
+    }
+    if (entity) return true
+  }
+  return false
+}
+
 export function resolveTemplateKey(key: string, constants?: KeyConstants): { name: string } | { index: true } | undefined {
-  if (!key.trimStart().startsWith('[') || !key.includes('`')) return undefined
-  const tokens = tokenizeDeclarationSyntax(key)
-  if (key[tokens[0]?.start] !== '[' || key[tokens[1]?.start] !== '`' || key[tokens.at(-1)?.start ?? -1] !== ']') return undefined
-  const template = key.slice(tokens[0].end, tokens.at(-1)!.start).trim()
-  const value = evaluateKeyConstant(template, constants ?? new Map())
-  return typeof value === 'string' ? { name: quoteModuleSpecifier(value, "'") } : { index: true }
+  const trimmed = key.trim()
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return undefined
+  const inner = trimmed.slice(1, -1).trim()
+  if (!inner) return undefined
+  if (inner.startsWith('`')) {
+    const tokens = tokenizeDeclarationSyntax(key)
+    if (key[tokens[0]?.start] !== '[' || key[tokens[1]?.start] !== '`' || key[tokens.at(-1)?.start ?? -1] !== ']') return undefined
+    const template = key.slice(tokens[0].end, tokens.at(-1)!.start).trim()
+    const value = evaluateKeyConstant(template, constants ?? new Map())
+    return typeof value === 'string' ? { name: quoteModuleSpecifier(value, "'") } : { index: true }
+  }
+  if (isPlainComputedKeyExpr(inner)) return undefined
+  const value = evaluateKeyConstant(inner, constants ?? new Map())
+  if (typeof value === 'string') return { name: quoteModuleSpecifier(value, "'") }
+  if (typeof value === 'number') return { name: String(value) }
+  return { index: true }
 }
 
 /** Symbol properties do not contribute to a string index's value union. */

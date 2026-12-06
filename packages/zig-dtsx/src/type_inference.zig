@@ -2199,7 +2199,8 @@ fn inferBuiltinValueType(alloc: std.mem.Allocator, trimmed: []const u8, depth: u
                     std.mem.eql(u8, prop, "matchAll") or std.mem.eql(u8, prop, "replace") or
                     std.mem.eql(u8, prop, "search") or std.mem.eql(u8, prop, "species") or
                     std.mem.eql(u8, prop, "split") or std.mem.eql(u8, prop, "toPrimitive") or
-                    std.mem.eql(u8, prop, "unscopables"))
+                    std.mem.eql(u8, prop, "unscopables") or std.mem.eql(u8, prop, "for") or
+                    std.mem.eql(u8, prop, "keyFor"))
                 {
                     return try std.fmt.allocPrint(alloc, "typeof {s}", .{trimmed});
                 }
@@ -3727,7 +3728,9 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     if (ch.startsWith(trimmed, "BigInt(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1) return "bigint";
 
     // Symbol.for — require balanced whole call.
-    if (ch.startsWith(trimmed, "Symbol.for(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 10, '(', ')') == trimmed.len - 1) return "symbol";
+    if (ch.startsWith(trimmed, "Symbol.for(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 10, '(', ')') == trimmed.len - 1) {
+        return if (is_const and !in_union and depth == 0) "unique symbol" else "symbol";
+    }
 
     // Built-in conversions, Math/Number constants, well-known Symbols, structuredClone, Object.seal, regex method calls
     if (try inferBuiltinValueType(alloc, trimmed, depth, key_constants)) |builtin_t| return builtin_t;
@@ -3839,7 +3842,9 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     }
 
     // Symbol — require balanced whole call.
-    if (std.mem.eql(u8, trimmed, "Symbol.for") or (ch.startsWith(trimmed, "Symbol(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1)) return "symbol";
+    if (ch.startsWith(trimmed, "Symbol(") and trimmed[trimmed.len - 1] == ')' and findMatchingBracket(trimmed, 6, '(', ')') == trimmed.len - 1) {
+        return if (is_const and !in_union and depth == 0) "unique symbol" else "symbol";
+    }
 
     if (hints.has('(') and trimmed[trimmed.len - 1] == ')') {
         if (try inferObjectFreezeType(alloc, trimmed, depth, key_constants)) |frozen| return frozen;
@@ -4411,6 +4416,33 @@ pub fn collapseWhitespace(alloc: std.mem.Allocator, val: []const u8) ![]const u8
     return result.toOwnedSlice();
 }
 
+fn hasTopLevelColon(params: []const u8) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < params.len) : (i += 1) {
+        const c = params[i];
+        if (c == '\'' or c == '"' or c == '`') {
+            i += 1;
+            while (i < params.len) : (i += 1) {
+                if (params[i] == '\\') {
+                    i += 1;
+                    continue;
+                }
+                if (params[i] == c) break;
+            }
+            continue;
+        }
+        if (c == '(' or c == '[' or c == '{' or c == '<') {
+            depth += 1;
+        } else if (c == ')' or c == ']' or c == '}' or c == '>') {
+            if (depth > 0) depth -= 1;
+        } else if (c == ':' and depth == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Accessor implementation functions are not the property's readable type.
 fn accessorValueType(getter: bool, value: []const u8) []const u8 {
     const input = trim(value);
@@ -4443,13 +4475,35 @@ fn inferObjectTypeContextual(alloc: std.mem.Allocator, value: []const u8, is_con
     if (depth >= MAX_INFERENCE_DEPTH) return "Record<string, unknown>";
 
     const properties = try parseObjectProperties(alloc, content);
-    // Lazy-init getter_names only when at least one getter exists (rare).
+    // Lazy-init getter_names/getter_types only when at least one getter exists (rare).
     var getter_names: ?std.StringHashMap(void) = null;
     defer if (getter_names) |*gm| gm.deinit();
+    var getter_types: ?std.StringHashMap([]const u8) = null;
+    defer if (getter_types) |*gt| gt.deinit();
+    var has_setter = false;
     for (properties) |property| {
         if (ch.startsWith(property.key, "get ")) {
             if (getter_names == null) getter_names = std.StringHashMap(void).init(alloc);
             try getter_names.?.put(trim(property.key[4..]), {});
+        } else if (ch.startsWith(property.key, "set ")) {
+            has_setter = true;
+        }
+    }
+    if (has_setter and getter_names != null) {
+        for (properties) |property| {
+            if (!ch.startsWith(property.key, "get ")) continue;
+            const gname = trim(property.key[4..]);
+            const gval = if (property.is_method)
+                property.value
+            else if (parameters != null)
+                try inferBodyExpressionTypeScoped(alloc, property.value, parameters.?, depth + 1, class_scope, return_scope)
+            else
+                try inferNarrowTypeWithKeyConstants(alloc, property.value, is_const, false, depth + 1, key_constants);
+            const gtype = accessorValueType(true, gval);
+            if (gtype.len > 0 and !std.mem.eql(u8, gtype, "unknown")) {
+                if (getter_types == null) getter_types = std.StringHashMap([]const u8).init(alloc);
+                try getter_types.?.put(gname, gtype);
+            }
         }
     }
 
@@ -4560,11 +4614,21 @@ fn inferObjectTypeContextual(alloc: std.mem.Allocator, value: []const u8, is_con
                 try parts.appendSlice("(): ");
                 try appendIndentedType(&parts, getter_type);
             } else if (ch.startsWith(prop.key, "set ")) {
+                const setter_name = trim(prop.key[4..]);
                 const end = if (ch.startsWith(val_type, "(")) findMatchingBracket(val_type, 0, '(', ')') else null;
-                const setter_params = if (end) |index| val_type[0 .. index + 1] else "(value: unknown)";
+                const raw_params = if (end) |index| trim(val_type[1..index]) else "value: unknown";
                 try parts.appendSlice("set ");
-                try parts.appendSlice(trim(prop.key[4..]));
-                try appendIndentedType(&parts, setter_params);
+                try parts.appendSlice(setter_name);
+                try parts.append('(');
+                if (raw_params.len > 0 and !hasTopLevelColon(raw_params)) {
+                    const fallback = if (getter_types) |gt| gt.get(setter_name) orelse "any" else "any";
+                    try appendIndentedType(&parts, raw_params);
+                    try parts.appendSlice(": ");
+                    try appendIndentedType(&parts, fallback);
+                } else {
+                    try appendIndentedType(&parts, raw_params);
+                }
+                try parts.append(')');
             } else {
                 if (is_const) try parts.appendSlice("readonly ");
                 try parts.appendSlice(emit_key);
@@ -4613,19 +4677,21 @@ fn inferObjectTypeContextual(alloc: std.mem.Allocator, value: []const u8, is_con
         }
     }
     if (string_index and spread_types.items.len == 0) {
-        if (emitted_count > 0) try parts.appendSlice(";\n  ");
-        if (is_const) try parts.appendSlice("readonly ");
-        try parts.appendSlice("[x: string]: ");
+        var idx_sig = std.array_list.Managed(u8).init(alloc);
+        if (is_const) try idx_sig.appendSlice("readonly ");
+        try idx_sig.appendSlice("[x: string]: ");
         var emitted_types = std.array_list.Managed([]const u8).init(alloc);
         for (property_types.items) |property_type| {
             if (containsType(emitted_types.items, property_type)) continue;
-            if (emitted_types.items.len > 0) try parts.appendSlice(" | ");
+            if (emitted_types.items.len > 0) try idx_sig.appendSlice(" | ");
             const grouped = ch.contains(property_type, "=>") or ch.contains(property_type, " & ");
-            if (grouped) try parts.append('(');
-            try appendIndentedType(&parts, property_type);
-            if (grouped) try parts.append(')');
+            if (grouped) try idx_sig.append('(');
+            try appendIndentedType(&idx_sig, property_type);
+            if (grouped) try idx_sig.append(')');
             try emitted_types.append(property_type);
         }
+        if (emitted_count > 0) try idx_sig.appendSlice(";\n  ");
+        try parts.insertSlice(4, idx_sig.items);
     }
     try parts.appendSlice("\n}");
 

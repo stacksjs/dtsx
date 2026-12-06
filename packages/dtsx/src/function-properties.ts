@@ -2,6 +2,19 @@ import type { Declaration } from './types'
 import { sourceSyntaxTokens, tokenizeDeclarationSyntax } from './module-references'
 import { inferNarrowType } from './processor/type-inference'
 
+const RESERVED_VAR_NAMES = new Set([
+  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete',
+  'do', 'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if',
+  'import', 'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw',
+  'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static',
+  'implements', 'interface', 'package', 'private', 'protected', 'public', 'await', 'eval', 'arguments',
+])
+
+const ASI_STOP_KEYWORDS = new Set([
+  'export', 'const', 'let', 'var', 'function', 'class',
+  'interface', 'type', 'enum', 'namespace', 'declare', 'import', 'abstract', 'async',
+])
+
 /** Retain TypeScript's function/namespace merging for authored expando assignments. */
 export function attachFunctionProperties(source: string, declarations: Declaration[], candidates: ReadonlyMap<string, Declaration>, groups: ReadonlyMap<string, Declaration[]>): void {
   const bindings = new Map<string, Declaration>()
@@ -55,7 +68,7 @@ export function attachFunctionProperties(source: string, declarations: Declarati
       continue
     }
     // Structural checks before slicing or hashing the candidate name.
-    if (depth || tokens[index + 2]?.kind !== 'word' || text(index + 1) !== '.' || text(index + 3) !== '=') continue
+    if (depth || (index > 0 && text(index - 1) === '.') || tokens[index + 2]?.kind !== 'word' || text(index + 1) !== '.' || text(index + 3) !== '=' || text(index + 4) === '=') continue
     const word = text(index)
     if (!functions.has(word)) continue
     const property = text(index + 2)
@@ -66,7 +79,7 @@ export function attachFunctionProperties(source: string, declarations: Declarati
       const token = text(end)
       if (!nesting && token === ';') break
       if (!nesting && end > start && /[\r\n]/.test(source.slice(tokens[end - 1].end, tokens[end].start))
-        && (['export', 'const', 'let', 'var', 'function', 'class'].includes(token) || functions.has(token) && text(end + 1) === '.')) break
+        && (ASI_STOP_KEYWORDS.has(token) || functions.has(token) && text(end + 1) === '.')) break
       if (['(', '[', '{'].includes(token)) nesting++
       else if ([')', ']', '}'].includes(token)) nesting--
     }
@@ -81,9 +94,33 @@ export function attachFunctionProperties(source: string, declarations: Declarati
   }
   for (const [name, members] of properties) {
     const declaration = functions.get(name)!
-    const body = [...members].map(([property, types]) => `  let ${property}: ${types.map(type => type.includes('=>') && types.length > 1 ? `(${type})` : type).join(' | ')};`).join('\n')
+    const hasReserved = [...members.keys()].some(property => RESERVED_VAR_NAMES.has(property))
+    const body = [...members].map(([property, types]) => {
+      const renderedType = types.map(type => type.includes('=>') && types.length > 1 ? `(${type})` : type).join(' | ')
+      if (RESERVED_VAR_NAMES.has(property)) {
+        let alias = `__dtsx_prop_${property}`
+        while (members.has(alias)) alias += '_'
+        return `  let ${alias}: ${renderedType};\n  export { ${alias} as ${property} };`
+      }
+      return `  ${hasReserved ? 'export ' : ''}let ${property}: ${renderedType};`
+    }).join('\n')
     const exported = declaration.isExported && !declaration.isDefault ? 'export ' : ''
-    if (declaration.isDefault) declaration.text = declaration.text.replace('export default function ', 'declare function ')
+    if (declaration.isDefault) {
+      for (const item of declarations) {
+        if (item !== declaration && item.kind === 'function' && item.name === name && item.isDefault) {
+          item.text = item.text.replace('export default function ', 'declare function ')
+        }
+      }
+      const group = groups.get(name)
+      if (group) {
+        for (const item of group) {
+          if (item !== declaration && item.kind === 'function' && item.name === name && item.isDefault) {
+            item.text = item.text.replace('export default function ', 'declare function ')
+          }
+        }
+      }
+      declaration.text = declaration.text.replace('export default function ', 'declare function ')
+    }
     declaration.text += `\n${exported}declare namespace ${name} {\n${body}\n}`
     if (declaration.isDefault) declaration.text += `\nexport default ${name};`
   }

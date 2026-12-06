@@ -32,6 +32,35 @@ fn opens(value: []const u8) bool {
 fn closes(value: []const u8) bool {
     return is(value, ")") or is(value, "]") or is(value, "}");
 }
+fn isReservedVarName(name: []const u8) bool {
+    const reserved = [_][]const u8{
+        "break",      "case",      "catch",     "class",     "const",     "continue",  "debugger",  "default",
+        "delete",     "do",        "else",      "enum",      "export",    "extends",   "false",     "finally",
+        "for",        "function",  "if",        "import",    "in",        "instanceof","new",       "null",
+        "return",     "super",     "switch",    "this",      "throw",     "true",      "try",       "typeof",
+        "var",        "void",      "while",     "with",      "yield",     "let",       "static",    "implements",
+        "interface",  "package",   "private",   "protected", "public",    "await",     "eval",      "arguments",
+    };
+    for (reserved) |kw| if (is(name, kw)) return true;
+    return false;
+}
+fn isAsiStopKeyword(token: []const u8) bool {
+    return is(token, "export") or is(token, "const") or is(token, "let") or is(token, "var") or
+        is(token, "function") or is(token, "class") or is(token, "interface") or is(token, "type") or
+        is(token, "enum") or is(token, "namespace") or is(token, "declare") or is(token, "import") or
+        is(token, "abstract") or is(token, "async");
+}
+fn isEntityNameTokens(value: []const u8, tokens: []const syntax.SyntaxToken) bool {
+    if (tokens.len == 0 or tokens.len % 2 == 0) return false;
+    for (tokens, 0..) |tok, i| {
+        if (i % 2 == 0) {
+            if (tok.kind != .word) return false;
+        } else {
+            if (!is(value[tok.start..tok.end], ".")) return false;
+        }
+    }
+    return true;
+}
 
 /// Preserve source expando assignments by merging a namespace into its function.
 /// Temporary maps and emitted text are owned by the source's arena.
@@ -84,7 +113,7 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
         }
         const word = source[current.start..current.end];
         // Cheap structural checks first; hash the word only for `name.prop =`.
-        if (depth != 0 or index + 3 >= tokens.len or !is(text(source, tokens, index + 1), ".") or tokens[index + 2].kind != .word or !is(text(source, tokens, index + 3), "=") or !functions.contains(word)) continue;
+        if (depth != 0 or (index > 0 and is(text(source, tokens, index - 1), ".")) or index + 3 >= tokens.len or !is(text(source, tokens, index + 1), ".") or tokens[index + 2].kind != .word or !is(text(source, tokens, index + 3), "=") or is(text(source, tokens, index + 4), "=") or !functions.contains(word)) continue;
         const property = text(source, tokens, index + 2);
         const start = index + 4;
         var end = start;
@@ -93,7 +122,7 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
             const token = text(source, tokens, end);
             if (nesting == 0 and is(token, ";")) break;
             if (nesting == 0 and end > start and std.mem.indexOfAny(u8, source[tokens[end - 1].end..tokens[end].start], "\r\n") != null and
-                (is(token, "export") or is(token, "const") or is(token, "let") or is(token, "var") or is(token, "function") or is(token, "class") or functions.contains(token) and is(text(source, tokens, end + 1), "."))) break;
+                (isAsiStopKeyword(token) or (functions.contains(token) and is(text(source, tokens, end + 1), ".")))) break;
             if (opens(token)) nesting += 1 else if (closes(token)) nesting -= 1;
         }
         if (end == start) continue;
@@ -113,6 +142,27 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
     var entries = properties.iterator();
     while (entries.next()) |entry| {
         const declaration = functions.get(entry.key_ptr.*).?;
+        if (declaration.is_default) {
+            for (declarations) |*item| {
+                if (item != declaration and item.kind == .function_decl and item.is_default and is(item.name, entry.key_ptr.*)) {
+                    item.text = try std.mem.replaceOwned(u8, allocator, item.text, "export default function ", "declare function ");
+                }
+            }
+            if (groups.get(entry.key_ptr.*)) |group| {
+                for (group.items) |*item| {
+                    if (item != declaration and item.kind == .function_decl and item.is_default and is(item.name, entry.key_ptr.*)) {
+                        item.text = try std.mem.replaceOwned(u8, allocator, item.text, "export default function ", "declare function ");
+                    }
+                }
+            }
+        }
+        var has_reserved = false;
+        for (entry.value_ptr.order.items) |member_name| {
+            if (isReservedVarName(member_name)) {
+                has_reserved = true;
+                break;
+            }
+        }
         var result = std.array_list.Managed(u8).init(allocator);
         const original = if (declaration.is_default) try std.mem.replaceOwned(u8, allocator, declaration.text, "export default function ", "declare function ") else declaration.text;
         try result.appendSlice(original);
@@ -121,17 +171,39 @@ pub fn attach(allocator: Allocator, source: []const u8, tokens: []const syntax.S
         try result.appendSlice(" {\n");
         for (entry.value_ptr.order.items) |member_name| {
             const types_list = entry.value_ptr.map.get(member_name).?;
-            try result.appendSlice("  let ");
-            try result.appendSlice(member_name);
-            try result.appendSlice(": ");
-            for (types_list.items, 0..) |value_type, i| {
-                if (i > 0) try result.appendSlice(" | ");
-                const parenthesize = types_list.items.len > 1 and std.mem.indexOf(u8, value_type, "=>") != null;
-                if (parenthesize) try result.append('(');
-                try result.appendSlice(value_type);
-                if (parenthesize) try result.append(')');
+            if (isReservedVarName(member_name)) {
+                var alias = try std.fmt.allocPrint(allocator, "__dtsx_prop_{s}", .{member_name});
+                while (entry.value_ptr.map.contains(alias)) {
+                    alias = try std.fmt.allocPrint(allocator, "{s}_", .{alias});
+                }
+                try result.appendSlice("  let ");
+                try result.appendSlice(alias);
+                try result.appendSlice(": ");
+                for (types_list.items, 0..) |value_type, i| {
+                    if (i > 0) try result.appendSlice(" | ");
+                    const parenthesize = types_list.items.len > 1 and std.mem.indexOf(u8, value_type, "=>") != null;
+                    if (parenthesize) try result.append('(');
+                    try result.appendSlice(value_type);
+                    if (parenthesize) try result.append(')');
+                }
+                try result.appendSlice(";\n  export { ");
+                try result.appendSlice(alias);
+                try result.appendSlice(" as ");
+                try result.appendSlice(member_name);
+                try result.appendSlice(" };\n");
+            } else {
+                try result.appendSlice(if (has_reserved) "  export let " else "  let ");
+                try result.appendSlice(member_name);
+                try result.appendSlice(": ");
+                for (types_list.items, 0..) |value_type, i| {
+                    if (i > 0) try result.appendSlice(" | ");
+                    const parenthesize = types_list.items.len > 1 and std.mem.indexOf(u8, value_type, "=>") != null;
+                    if (parenthesize) try result.append('(');
+                    try result.appendSlice(value_type);
+                    if (parenthesize) try result.append(')');
+                }
+                try result.appendSlice(";\n");
             }
-            try result.appendSlice(";\n");
         }
         try result.append('}');
         if (declaration.is_default) {
@@ -197,6 +269,6 @@ fn assignedType(allocator: Allocator, expression: []const u8, bindings: *const s
             if (callee.kind == .function_decl and callee.generics.len == 0 and !overloaded.contains(name)) return std.fmt.allocPrint(allocator, "ReturnType<typeof {s}>", .{name});
         }
     }
-    if (tokens.len == 1 and tokens[0].kind == .word) return std.fmt.allocPrint(allocator, "typeof {s}", .{value});
+    if (isEntityNameTokens(value, tokens)) return std.fmt.allocPrint(allocator, "typeof {s}", .{value});
     return inferred;
 }

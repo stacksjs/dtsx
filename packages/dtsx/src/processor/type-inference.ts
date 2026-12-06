@@ -244,7 +244,7 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
 
   // Symbol.for expressions — require balanced whole call.
   if (trimmed.startsWith('Symbol.for(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 10, '(', ')') === trimmed.length - 1) {
-    return 'symbol'
+    return (isConst && !inUnion && _depth === 0) ? 'unique symbol' : 'symbol'
   }
 
   const builtinType = inferBuiltinValueType(trimmed, _depth, keyConstants)
@@ -379,8 +379,8 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   }
 
   // Symbol — require balanced whole call (`Symbol('x')`), not `Symbol('x').description` or `Symbol('x') === ...`.
-  if (trimmed === 'Symbol.for' || (trimmed.startsWith('Symbol(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1)) {
-    return 'symbol'
+  if (trimmed.startsWith('Symbol(') && trimmed.endsWith(')') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1) {
+    return (isConst && !inUnion && _depth === 0) ? 'unique symbol' : 'symbol'
   }
 
   const frozenType = inferObjectFreezeType(trimmed, _depth, keyConstants)
@@ -1695,7 +1695,10 @@ function inferBuiltinValueType(trimmed: string, depth: number, keyConstants?: Ke
   }
   if (c0 === 83 /* S */) {
     if (trimmed.startsWith('String(') && findMatchingBracket(trimmed, 6, '(', ')') === trimmed.length - 1) return 'string'
-    if (trimmed.startsWith('Symbol.') && WELL_KNOWN_SYMBOLS.has(trimmed.slice(7))) return `typeof ${trimmed}`
+    if (trimmed.startsWith('Symbol.')) {
+      const symProp = trimmed.slice(7)
+      if (symProp === 'for' || symProp === 'keyFor' || WELL_KNOWN_SYMBOLS.has(symProp)) return `typeof ${trimmed}`
+    }
   }
   if (c0 === 77 /* M */ && trimmed.startsWith('Math.') && MATH_NUMBER_CONSTANTS.has(trimmed.slice(5))) return 'number'
   if (c0 === 115 /* s */ && trimmed.startsWith('structuredClone(') && findMatchingBracket(trimmed, 15, '(', ')') === trimmed.length - 1) {
@@ -3398,10 +3401,25 @@ export function inferObjectType(value: string, isConst: boolean, _depth: number 
 
   // Parse object properties
   const properties = parseObjectProperties(content)
-  const getterNames = new Set(properties.flatMap(([key]) => {
+  const getterNames = new Set<string>()
+  let hasSetter = false
+  for (const [key] of properties) {
     const accessor = matchAccessorKey(splitLeadingCommentsFromKey(key).key)
-    return accessor?.kind === 'get' ? [accessor.name] : []
-  }))
+    if (accessor?.kind === 'get') getterNames.add(accessor.name)
+    else if (accessor?.kind === 'set') hasSetter = true
+  }
+  const getterTypes = new Map<string, string>()
+  if (hasSetter && getterNames.size > 0) {
+    for (const [key, val] of properties) {
+      const propertyKey = splitLeadingCommentsFromKey(key).key
+      const accessor = matchAccessorKey(propertyKey)
+      if (accessor?.kind !== 'get') continue
+      const trimVal = val.trim()
+      const getterFn = isMethodDefinition(trimVal) ? convertMethodToFunctionType(propertyKey, trimVal) : (resolve?.(val) ?? inferNarrowType(val, isConst, false, _depth + 1, keyConstants))
+      const getterType = accessorValueType('get', getterFn)
+      if (getterType && getterType !== 'unknown') getterTypes.set(accessor.name, getterType)
+    }
+  }
   const propTypes: string[] = []
   const spreadTypes: string[] = []
   const propertyTypes: string[] = []
@@ -3501,7 +3519,7 @@ export function inferObjectType(value: string, isConst: boolean, _depth: number 
       // TS. Reshape into proper accessor signatures (`get X(): T` and
       // `set X(arg: T): void`). See stacksjs/dtsx#3093.
       if (accessor) {
-        const sig = formatAccessor(accessor.kind, accessor.name, valueType)
+        const sig = formatAccessor(accessor.kind, accessor.name, valueType, accessor.kind === 'set' ? getterTypes.get(accessor.name) : undefined)
         if (sig) {
           propTypes.push(`${commentPrefix}${indentNestedType(sig)}`)
           // Accessors don't carry @defaultValue; skip the trackDefaults block below.
@@ -4386,7 +4404,27 @@ function matchAccessorKey(key: string): { kind: 'get' | 'set', name: string } | 
  * Returns null if the value doesn't look like an arrow function — the
  * caller falls back to the regular property form.
  */
-function formatAccessor(kind: 'get' | 'set', name: string, valueType: string): string | null {
+function hasTopLevelColon(params: string): boolean {
+  let depth = 0
+  for (let i = 0; i < params.length; i++) {
+    const c = params.charCodeAt(i)
+    if (c === 39 || c === 34 || c === 96) {
+      i++
+      while (i < params.length) {
+        if (params.charCodeAt(i) === 92) { i += 2; continue }
+        if (params.charCodeAt(i) === c) break
+        i++
+      }
+      continue
+    }
+    if (c === 40 || c === 91 || c === 123 || c === 60) depth++
+    else if (c === 41 || c === 93 || c === 125 || c === 62) { if (depth > 0) depth-- }
+    else if (c === 58 && depth === 0) return true
+  }
+  return false
+}
+
+function formatAccessor(kind: 'get' | 'set', name: string, valueType: string, fallbackSetterType?: string): string | null {
   // Match `(<params>) => <return>` with proper paren depth tracking
   const trimmed = valueType.trim()
   if (trimmed.charCodeAt(0) !== 40 /* ( */) return null
@@ -4402,8 +4440,12 @@ function formatAccessor(kind: 'get' | 'set', name: string, valueType: string): s
   if (kind === 'get') {
     return `get ${name}(): ${ret || 'unknown'}`
   }
-  // Setter signatures don't have a return type in TS.
-  return `set ${name}(${params})`
+  // Setter signatures don't have a return type in TS; annotate untyped setter
+  // parameters from a paired getter or `any` to avoid TS7006.
+  const typedParams = params && !hasTopLevelColon(params)
+    ? `${params}: ${fallbackSetterType || 'any'}`
+    : params
+  return `set ${name}(${typedParams})`
 }
 
 /** Index signatures describe property reads, not the functions implementing accessors. */

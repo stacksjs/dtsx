@@ -5,10 +5,49 @@ const scanner = @import("scanner.zig");
 const extractors = @import("extractors.zig");
 const Error = std.mem.Allocator.Error || error{InvalidContext};
 
+pub fn stripBalancedOuterParens(expression: []const u8) []const u8 {
+    var v = std.mem.trim(u8, expression, " \t\r\n");
+    while (v.len >= 2 and v[0] == '(' and v[v.len - 1] == ')') {
+        var depth: usize = 0;
+        var balanced = true;
+        var i: usize = 0;
+        while (i < v.len - 1) : (i += 1) {
+            const c = v[i];
+            if (c == '\'' or c == '"' or c == '`') {
+                i += 1;
+                while (i < v.len - 1) : (i += 1) {
+                    if (v[i] == '\\') {
+                        i += 1;
+                        continue;
+                    }
+                    if (v[i] == c) break;
+                }
+                continue;
+            }
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth == 0) {
+                    balanced = false;
+                    break;
+                }
+                depth -= 1;
+                if (depth == 0) {
+                    balanced = false;
+                    break;
+                }
+            }
+        }
+        if (!balanced) break;
+        v = std.mem.trim(u8, v[1 .. v.len - 1], " \t\r\n");
+    }
+    return v;
+}
+
 /// Give an expression its own private declaration scope. The ordinary class
 /// parser retains constructors, overloads, generics, self names and brands.
 pub fn resolve(root: *scanner.Scanner, expression: []const u8) Error!?[]const u8 {
-    const source = std.mem.trim(u8, expression, " \t\r\n");
+    const source = stripBalancedOuterParens(expression);
     if (!std.mem.startsWith(u8, source, "class")) return null;
     const tokens = try syntax.tokenizeDeclarationSyntax(root.allocator, source);
     defer root.allocator.free(tokens);

@@ -10,8 +10,8 @@ export declare function asyncGenerator<T>(items: T[]): AsyncGenerator<T, void, u
 export declare const bigIntLiteral: 123n;
 export declare const bigIntExpression: bigint;
 // Symbol types
-export declare const symbolUnique: symbol;
-export declare const symbolFor: symbol;
+export declare const symbolUnique: unique symbol;
+export declare const symbolFor: unique symbol;
 // Template literals
 export declare const templateSimple: `Hello World`;
 export declare const templateWithExpression: string;

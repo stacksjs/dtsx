@@ -2829,6 +2829,7 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
         s.pos += 7;
         s.skipWhitespaceAndComments();
         const ext_start = s.pos;
+        var expect_class_body = s.matchWord("class");
         var angle_depth: isize = 0;
         var paren_depth: isize = 0;
         var bracket_depth: isize = 0;
@@ -2849,16 +2850,36 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
             } else if (c == ch.CH_RBRACKET and bracket_depth > 0) {
                 bracket_depth -= 1;
             } else if (c == ch.CH_LBRACE) {
-                if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) break;
-                brace_depth += 1;
+                if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                    if (expect_class_body) {
+                        expect_class_body = false;
+                        brace_depth += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    brace_depth += 1;
+                }
             } else if (c == ch.CH_RBRACE and brace_depth > 0) {
                 brace_depth -= 1;
-            } else if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and s.matchWord("implements")) {
+            } else if (angle_depth == 0 and paren_depth == 0 and bracket_depth == 0 and brace_depth == 0 and !expect_class_body and s.matchWord("implements")) {
                 break;
             }
             s.pos += 1;
         }
         extends_clause = s.sliceTrimmed(ext_start, s.pos);
+        const class_exprs = @import("class_expressions.zig");
+        const unwrapped_ext = class_exprs.stripBalancedOuterParens(extends_clause);
+        if (ch.startsWith(unwrapped_ext, "class") and (unwrapped_ext.len == 5 or !ch.isIdentChar(unwrapped_ext[5]))) {
+            if (class_exprs.resolve(s, unwrapped_ext) catch |err| blk_err: {
+                s.pending_error = err;
+                break :blk_err null;
+            }) |lowered| {
+                if (ch.startsWith(lowered, "typeof ")) {
+                    extends_clause = lowered[7..];
+                }
+            }
+        }
     }
 
     var implements_text: []const u8 = "";
