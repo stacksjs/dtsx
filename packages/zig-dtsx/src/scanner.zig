@@ -1435,13 +1435,7 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
         }
         declarations.shrinkRetainingCapacity(kept);
     }
-    // Only names of non-exported declarations are ever queried, so record
-    // just those words instead of hashing every identifier occurrence. A
-    // length/first-byte/last-byte prefilter rejects almost all words without hashing.
-    // The same pass notes whether a text names a private function/variable:
-    // every collected value reference is a word of the text, so texts naming
-    // none of them are skipped without tokenizing.
-    const words = CandidateWords{ .names = non_exported_types, .filter = CandidateFilter.init(non_exported_types) };
+    const full_filter = CandidateFilter.init(non_exported_types);
     var colliding_types = std.StringHashMap(Declaration).init(declarations.allocator);
     defer colliding_types.deinit();
     if (private_type_groups) |groups| {
@@ -1467,17 +1461,41 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
     defer value_decl_names.deinit();
     // Only record declaration names that could collide with a non-exported candidate.
     for (declarations.items) |d| {
-        if (words.filter.mayContain(d.name) and non_exported_types.contains(d.name)) {
+        if (full_filter.mayContain(d.name) and non_exported_types.contains(d.name)) {
             try decl_names.put(d.name, {});
             if (d.kind != .type_decl and d.kind != .interface_decl) try value_decl_names.put(d.name, {});
         }
     }
 
+    // Filter out non-exported candidates that are already emitted in `declarations`
+    // (unless they participate in private class merging or colliding type groups).
+    // On declaration-heavy files this typically eliminates 80-95% of candidates
+    // before any text scanning begins.
+    var active_candidates = std.StringHashMap(Declaration).init(declarations.allocator);
+    defer active_candidates.deinit();
+    {
+        var it = non_exported_types.iterator();
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const decl_val = entry.value_ptr.*;
+            const value_only = decl_val.kind == .function_decl or decl_val.kind == .variable_decl;
+            const already_emitted = if (value_only) value_decl_names.contains(name) else decl_names.contains(name);
+            if (!already_emitted or private_classes.contains(name) or colliding_types.contains(name)) {
+                try active_candidates.put(name, decl_val);
+            }
+        }
+    }
+    if (active_candidates.count() == 0 and colliding_types.count() == 0) return;
+
+    const words = CandidateWords.init(&active_candidates);
+    const has_colliding = colliding_types.count() > 0;
+    const active_count = active_candidates.count();
+
     var type_references = std.StringHashMap(void).init(declarations.allocator);
     defer type_references.deinit();
     var resolved_types = std.StringHashMap(void).init(declarations.allocator);
     defer resolved_types.deinit();
-    const type_capture: ?declaration_refs.TypeReferences = if (colliding_types.count() > 0) .{ .candidates = &colliding_types, .references = &type_references } else null;
+    const type_capture: ?declaration_refs.TypeReferences = if (has_colliding) .{ .candidates = &colliding_types, .references = &type_references } else null;
     var word_set = std.StringHashMap(void).init(declarations.allocator);
     defer word_set.deinit();
     var value_references = std.StringHashMap(void).init(declarations.allocator);
@@ -1485,8 +1503,9 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
     var initializer_references = std.StringHashMap(void).init(declarations.allocator);
     defer initializer_references.deinit();
     for (declarations.items) |d| {
+        if (!words.filter.has_value_decl and !has_colliding and word_set.count() == active_count) break;
         if (d.value.len > 0 and words.filter.has_non_function) try addInitializerReferences(d.value, words, &initializer_references);
-        if (d.kind != .import_decl and try words.collect(d.text, &word_set))
+        if (d.kind != .import_decl and try words.collect(d.text, &word_set, &value_references, has_colliding))
             try declaration_refs.collectReferences(declarations.allocator, d, &value_references, type_capture);
     }
 
@@ -1500,7 +1519,7 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
     while (true) {
         to_insert.clearRetainingCapacity();
 
-        var it = non_exported_types.iterator();
+        var it = active_candidates.iterator();
         while (it.next()) |entry| {
             const name = entry.key_ptr.*;
             if (resolved.contains(name)) continue;
@@ -1550,108 +1569,91 @@ fn resolveReferencedTypes(declarations: *std.array_list.Managed(Declaration), no
         for (to_insert.items) |d| {
             if (d.kind != .import_decl) {
                 if (d.value.len > 0 and words.filter.has_non_function) try addInitializerReferences(d.value, words, &initializer_references);
-                if (try words.collect(d.text, &word_set))
+                if (try words.collect(d.text, &word_set, &value_references, has_colliding))
                     try declaration_refs.collectReferences(declarations.allocator, d, &value_references, type_capture);
             }
         }
     }
 
     if (all_inserted.items.len > 0) {
-        // Sort once by start position and merge once into declarations.
+        // Sort once by start position and merge in-place backward into declarations.
         std.mem.sort(Declaration, all_inserted.items, {}, struct {
             fn cmp(_: void, a: Declaration, b: Declaration) bool {
                 return a.start < b.start;
             }
         }.cmp);
 
-        var merged = std.array_list.Managed(Declaration).init(declarations.allocator);
-        defer merged.deinit();
-        try merged.ensureTotalCapacity(declarations.items.len + all_inserted.items.len);
-        var ti: usize = 0;
-        for (declarations.items) |d| {
-            while (ti < all_inserted.items.len and all_inserted.items[ti].start <= d.start) {
-                merged.appendAssumeCapacity(all_inserted.items[ti]);
-                ti += 1;
+        const old_len = declarations.items.len;
+        const add_len = all_inserted.items.len;
+        try declarations.resize(old_len + add_len);
+        var oi: usize = old_len;
+        var ai: usize = add_len;
+        var wi: usize = old_len + add_len;
+        while (ai > 0) {
+            wi -= 1;
+            if (oi > 0 and declarations.items[oi - 1].start >= all_inserted.items[ai - 1].start) {
+                oi -= 1;
+                declarations.items[wi] = declarations.items[oi];
+            } else {
+                ai -= 1;
+                declarations.items[wi] = all_inserted.items[ai];
             }
-            merged.appendAssumeCapacity(d);
         }
-        while (ti < all_inserted.items.len) {
-            merged.appendAssumeCapacity(all_inserted.items[ti]);
-            ti += 1;
-        }
-
-        declarations.clearRetainingCapacity();
-        try declarations.appendSlice(merged.items);
     }
 }
 
 const CandidateWords = struct {
     names: *const std.StringHashMap(Declaration),
     filter: CandidateFilter,
+    small_count: u8 = 0,
+    small_names: [8][]const u8 = undefined,
+    small_is_value: [8]bool = @splat(false),
+
+    fn init(names: *const std.StringHashMap(Declaration)) CandidateWords {
+        var cw = CandidateWords{
+            .names = names,
+            .filter = CandidateFilter.init(names),
+        };
+        const count = names.count();
+        if (count >= 1 and count <= 8) {
+            var it = names.iterator();
+            var idx: u8 = 0;
+            while (it.next()) |entry| {
+                cw.small_names[idx] = entry.key_ptr.*;
+                cw.small_is_value[idx] = entry.value_ptr.kind == .function_decl or entry.value_ptr.kind == .variable_decl;
+                idx += 1;
+            }
+            cw.small_count = idx;
+        }
+        return cw;
+    }
 
     /// Add each candidate name occurring as an identifier-shaped run of
     /// `text` to `found`. Raw bytes are scanned (strings and comments
     /// included), which can only over-approximate the text's tokens. Returns
     /// whether any found name is a private function or variable.
-    fn collect(self: CandidateWords, text: []const u8, found: *std.StringHashMap(void)) !bool {
+    fn collect(self: CandidateWords, text: []const u8, found: *std.StringHashMap(void), value_refs: *const std.StringHashMap(void), has_colliding: bool) !bool {
         const count = self.names.count();
         if (count == 0 or text.len < self.filter.min_len) return false;
-        if (!self.filter.has_value_decl and found.count() == count) return false;
+        if (!self.filter.has_value_decl and !has_colliding and found.count() == count) return false;
         var mentions_value = false;
-        // For a single candidate name, one SIMD indexOf beats scanning every word.
-        if (count == 1) {
-            var it = self.names.iterator();
-            if (it.next()) |entry| {
-                const name = entry.key_ptr.*;
-                if (isWordInText(name, text)) {
-                    try found.put(name, {});
-                    if (entry.value_ptr.kind == .function_decl or entry.value_ptr.kind == .variable_decl) mentions_value = true;
-                }
-            }
-            return mentions_value;
-        }
-        // When candidates share <= 4 distinct first bytes (common in modules with
-        // private helper types), SIMD-skip directly to those bytes at 16 bytes/step.
-        if (self.filter.first_char_count >= 1 and self.filter.first_char_count <= 4) {
-            const fc = self.filter.first_chars;
-            const nfc = self.filter.first_char_count;
-            const v0: @Vector(16, u8) = @splat(fc[0]);
-            const v1: @Vector(16, u8) = @splat(fc[1]);
-            const v2: @Vector(16, u8) = @splat(fc[2]);
-            const v3: @Vector(16, u8) = @splat(fc[3]);
-            var i: usize = 0;
-            while (i < text.len) {
-                while (i + 16 <= text.len) {
-                    const chunk: @Vector(16, u8) = text[i..][0..16].*;
-                    const interesting = switch (nfc) {
-                        1 => chunk == v0,
-                        2 => (chunk == v0) | (chunk == v1),
-                        3 => (chunk == v0) | (chunk == v1) | (chunk == v2),
-                        else => (chunk == v0) | (chunk == v1) | (chunk == v2) | (chunk == v3),
-                    };
-                    if (@reduce(.Or, interesting)) {
-                        const mask: u16 = @bitCast(interesting);
-                        i += @ctz(mask);
-                        break;
+        // For <= 8 active candidates, per-unfound 2-byte SIMD `isWordInText`
+        // scans at 16 bytes/cycle and immediately skips already-found names.
+        if (self.small_count > 0) {
+            for (0..self.small_count) |si| {
+                const name = self.small_names[si];
+                const is_value = self.small_is_value[si];
+                if (!is_value) {
+                    if (found.contains(name)) continue;
+                    if (isWordInText(name, text)) {
+                        try found.put(name, {});
                     }
-                    i += 16;
-                }
-                if (i >= text.len) break;
-                if (!self.filter.hasFirstByte(text[i]) or (i > 0 and module_syntax.ident_char_table[text[i - 1]])) {
-                    i += 1;
-                    continue;
-                }
-                const start = i;
-                i += 1;
-                while (i < text.len and module_syntax.ident_char_table[text[i]]) i += 1;
-                const word = text[start..i];
-                if (!self.filter.mayContainLengthAndLast(word)) continue;
-                const candidate = self.names.getPtr(word) orelse continue;
-                try found.put(word, {});
-                if (candidate.kind == .function_decl or candidate.kind == .variable_decl) {
-                    mentions_value = true;
-                } else if (!self.filter.has_value_decl and found.count() == count) {
-                    return false;
+                } else {
+                    if (!has_colliding and value_refs.contains(name)) continue;
+                    if (isWordInText(name, text)) {
+                        try found.put(name, {});
+                        mentions_value = true;
+                    }
                 }
             }
             return mentions_value;
@@ -1681,7 +1683,7 @@ const CandidateWords = struct {
             try found.put(word, {});
             if (candidate.kind == .function_decl or candidate.kind == .variable_decl) {
                 mentions_value = true;
-            } else if (!self.filter.has_value_decl and found.count() == count) {
+            } else if (!self.filter.has_value_decl and !has_colliding and found.count() == count) {
                 return false;
             }
         }

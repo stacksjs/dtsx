@@ -2515,6 +2515,10 @@ pub fn extractInterfaceDefault(s: *Scanner, decl_start: usize, is_exported: bool
         const ext_start = s.pos;
         var depth: isize = 0;
         while (s.pos < s.len) {
+            if (!return_type_special_table[s.source[s.pos]]) {
+                s.pos = skipToTypeSpecial(s.source, s.pos);
+                continue;
+            }
             if (s.skipNonCode()) continue;
             const c = s.source[s.pos];
             if (c == ch.CH_LANGLE) {
@@ -2530,17 +2534,42 @@ pub fn extractInterfaceDefault(s: *Scanner, decl_start: usize, is_exported: bool
     }
 
     s.skipWhitespaceAndComments();
+    const body_start = s.pos;
     const raw_body = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
     const body = cleanBraceBlock(s, raw_body);
 
-    // Build DTS text — direct alloc + memcpy for better cache behavior on the
-    // many-interfaces hot path.
+    // Zero-copy fast path: when the cleaned body is still a direct slice of
+    // `s.source` and the header is already canonical `[export ]interface ... { ... }`
+    // (or `export default interface ...` / `declare interface ...`), slice `s.source`
+    // directly with zero allocation and zero memcpy. `emitter.zig` prepends `declare `
+    // straight into the final output buffer.
     const export_prefix: []const u8 = if (is_default) "export default " else if (is_exported) "export " else "";
     const declare_kw: []const u8 = if (is_default) "interface " else "declare interface ";
     const extends_kw: []const u8 = if (extends_clause.len > 0) " extends " else "";
-    const total = export_prefix.len + declare_kw.len + name.len + generics.len +
-        extends_kw.len + extends_clause.len + 1 + body.len;
+    const body_is_source_slice = body.len > 0 and body.ptr == raw_body.ptr and body_start < s.len and s.source[body_start] == ch.CH_LBRACE;
     const text = blk: {
+        if (body_is_source_slice) {
+            const body_end = body_start + body.len;
+            const raw_decl = s.source[decl_start..body_end];
+            const clean_prefix_len: usize = if (is_default)
+                "export default interface ".len
+            else if (is_exported)
+                "export interface ".len
+            else
+                "interface ".len;
+            const clean_expected = clean_prefix_len + name.len + generics.len + extends_kw.len + extends_clause.len + 1 + body.len;
+            if (raw_decl.len == clean_expected and
+                ((is_default and ch.startsWith(raw_decl, "export default interface ")) or
+                    (!is_default and is_exported and ch.startsWith(raw_decl, "export interface ")) or
+                    (!is_default and !is_exported and ch.startsWith(raw_decl, "interface "))) and
+                s.source[body_start - 1] == ' ' and
+                (extends_clause.len == 0 or ch.startsWith(raw_decl[clean_prefix_len + name.len + generics.len ..], " extends ")))
+            {
+                break :blk raw_decl;
+            }
+        }
+        const total = export_prefix.len + declare_kw.len + name.len + generics.len +
+            extends_kw.len + extends_clause.len + 1 + body.len;
         const buf = s.allocator.alloc(u8, total) catch break :blk @as([]const u8, "");
         var tp: usize = 0;
         @memcpy(buf[tp..][0..export_prefix.len], export_prefix);
@@ -2669,12 +2698,27 @@ pub fn extractTypeAlias(s: *Scanner, decl_start: usize, is_exported: bool) Decla
     const type_body = s.sliceTrimmed(type_start, pos);
     if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
 
-    // Direct alloc — fixed-shape "[export ]type name<G> = body".
+    // Zero-copy fast path when source already has canonical `[export ]type name<G> = body`.
     const export_prefix: []const u8 = if (is_exported) "export " else "";
     const type_kw = "type ";
     const eq_sep = " = ";
     const total = export_prefix.len + type_kw.len + name.len + generics.len + eq_sep.len + type_body.len;
     const text = blk: {
+        if (type_body.len > 0) {
+            const src_base = @intFromPtr(s.source.ptr);
+            const body_addr = @intFromPtr(type_body.ptr);
+            if (body_addr >= src_base and body_addr <= src_base + s.len) {
+                const body_offset = body_addr - src_base;
+                const eq_offset = decl_start + export_prefix.len + type_kw.len + name.len + generics.len;
+                if (body_offset == eq_offset + 3 and
+                    ch.startsWith(s.source[decl_start..], export_prefix) and
+                    ch.startsWith(s.source[decl_start + export_prefix.len ..], type_kw) and
+                    ch.startsWith(s.source[eq_offset..], eq_sep))
+                {
+                    break :blk s.source[decl_start .. decl_start + total];
+                }
+            }
+        }
         const buf = s.allocator.alloc(u8, total) catch break :blk @as([]const u8, "");
         var tp: usize = 0;
         @memcpy(buf[tp..][0..export_prefix.len], export_prefix);
@@ -2892,6 +2936,10 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
         var bracket_depth: isize = 0;
         var brace_depth: isize = 0;
         while (s.pos < s.len) {
+            if (!return_type_special_table[s.source[s.pos]]) {
+                s.pos = skipToTypeSpecial(s.source, s.pos);
+                continue;
+            }
             if (s.skipNonCode()) continue;
             const c = s.source[s.pos];
             if (c == ch.CH_LANGLE) {
@@ -2994,10 +3042,14 @@ fn buildClassBodyDts(s: *Scanner, name: []const u8) []const u8 {
 fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     if (s.pos >= s.len or s.source[s.pos] != ch.CH_LBRACE) return "{}";
     s.pos += 1; // skip {
+    s.skipWhitespaceAndComments();
+    if (s.pos < s.len and s.source[s.pos] == ch.CH_RBRACE) {
+        s.pos += 1;
+        return "{}";
+    }
 
     var members = std.array_list.Managed([]const u8).init(s.allocator);
     defer members.deinit();
-    try members.ensureTotalCapacity(16);
     var fields = std.StringHashMap([]const u8).init(s.allocator);
     defer fields.deinit();
     var pending = std.array_list.Managed(@import("semantic_context.zig").PendingReturn).init(s.allocator);

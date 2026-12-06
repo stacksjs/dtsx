@@ -894,6 +894,9 @@ pub fn processDeclarationsWithContext(
 pub const SourceFacts = struct {
     /// Whether the source has a top-level import/export (Scanner.external_module).
     external_module: ?bool = null,
+    /// When false, skip `toOwnedSlice()` compaction (used when writing directly
+    /// into a caller scratch buffer or arena).
+    exact_owned_result: bool = true,
 };
 
 /// Emission for callers that just scanned `source_code` and can hand over the
@@ -946,7 +949,7 @@ fn processDeclarationsInternal(
             .unknown_decl => continue,
         };
         group_counts[g] += 1;
-        estimated_output_len += if (d.kind == .import_decl) @min(d.text.len, 1024) else d.text.len + 4;
+        estimated_output_len += if (d.kind == .import_decl) @min(d.text.len, 1024) else d.text.len + 12;
         if (keep_comments) {
             if (d.leading_comments) |comments| {
                 for (comments) |cm| estimated_output_len += cm.len + 2;
@@ -1014,26 +1017,25 @@ fn processDeclarationsInternal(
     const modules_idx = group_indices[group_offsets[7]..write_pos[7]];
     const exports_idx = group_indices[group_offsets[8]..write_pos[8]];
 
-    // Parse exports to track exported items
+    // Parse exports to track exported items — skip all export container allocations
+    // when the file has no standalone `export { ... }` / `export default ...` statements.
     const exports_len = exports_idx.len;
     var exported_items = std.StringHashMap(void).init(alloc);
-    try exported_items.ensureTotalCapacity(@intCast(@max(exports_len * 4, 8)));
     var type_export_stmts = std.array_list.Managed([]const u8).init(alloc);
-    try type_export_stmts.ensureTotalCapacity(@max(exports_len / 2, 2));
     var value_export_stmts = std.array_list.Managed([]const u8).init(alloc);
-    try value_export_stmts.ensureTotalCapacity(@max(exports_len / 2, 2));
     var default_exports = std.array_list.Managed([]const u8).init(alloc);
-    // Use linear array for small export counts (faster than HashMap for <=16 entries),
-    // and HashMap for large barrel files to avoid O(E^2) dedup.
     const use_export_map = exports_len > 16;
     var seen_exports_arr = std.array_list.Managed([]const u8).init(alloc);
-    if (!use_export_map) try seen_exports_arr.ensureTotalCapacity(@max(exports_len, 4));
     var seen_exports_map = std.StringHashMap(void).init(alloc);
-    if (use_export_map) try seen_exports_map.ensureTotalCapacity(@intCast(exports_len));
-
-    // Reusable buffer for building export statements (kept warm via alloc.dupe).
     var stmt_buf = std.array_list.Managed(u8).init(alloc);
-    try stmt_buf.ensureTotalCapacity(256);
+    if (exports_len > 0) {
+        try exported_items.ensureTotalCapacity(@intCast(@max(exports_len * 4, 8)));
+        try type_export_stmts.ensureTotalCapacity(@max(exports_len / 2, 2));
+        try value_export_stmts.ensureTotalCapacity(@max(exports_len / 2, 2));
+        if (!use_export_map) try seen_exports_arr.ensureTotalCapacity(@max(exports_len, 4));
+        if (use_export_map) try seen_exports_map.ensureTotalCapacity(@intCast(exports_len));
+        try stmt_buf.ensureTotalCapacity(256);
+    }
 
     for (exports_idx) |eidx| {
         const decl = declarations[eidx];
@@ -1456,8 +1458,19 @@ fn processDeclarationsInternal(
                     }
                 },
                 .interface_decl => {
-                    // Fast path: text already has correct keywords → direct emit
-                    if (decl.text.len > 0 and (ch.startsWith(decl.text, "export declare interface") or
+                    // Fast paths: zero-copy `export interface ...` / `interface ...` slices
+                    // or pre-formatted `export declare interface ...` emit straight into result.
+                    if (decl.text.len > 0 and ch.startsWith(decl.text, "export interface ")) {
+                        if (result.items.len > 0) try result.append('\n');
+                        try appendFormattedComments(&result, decl.leading_comments, keep_comments);
+                        try result.appendSlice("export declare ");
+                        try result.appendSlice(decl.text[7..]);
+                    } else if (decl.text.len > 0 and ch.startsWith(decl.text, "interface ")) {
+                        if (result.items.len > 0) try result.append('\n');
+                        try appendFormattedComments(&result, decl.leading_comments, keep_comments);
+                        try result.appendSlice("declare ");
+                        try result.appendSlice(decl.text);
+                    } else if (decl.text.len > 0 and (ch.startsWith(decl.text, "export declare interface") or
                         ch.startsWith(decl.text, "declare interface") or
                         ch.startsWith(decl.text, "export default interface")))
                     {
@@ -1567,7 +1580,7 @@ fn processDeclarationsInternal(
     // Arena callers (result_alloc == alloc) avoid toOwnedSlice()'s failed-resize full copy.
     const content_len = result.items.len;
     try result.append(0);
-    if (result_alloc.ptr == alloc.ptr) return result.items[0..content_len];
+    if (!facts.exact_owned_result or result_alloc.ptr == alloc.ptr) return result.items[0..content_len];
     const owned = try result.toOwnedSlice();
     return owned[0..content_len];
 }

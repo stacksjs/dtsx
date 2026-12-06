@@ -94,34 +94,43 @@ pub fn isEscaped(source: []const u8, index: usize) bool {
 }
 
 /// Find needle in haystack starting from start position.
-/// For single-byte needles, uses SIMD. For multi-byte, uses SIMD first-byte scan + verify.
+/// For single-byte needles, uses 16-byte SIMD. For multi-byte needles, uses
+/// 2-byte SIMD (simultaneously matching needle[0] and needle[len - 1]) so
+/// rare-pair matches avoid false-positive verification storms.
 pub inline fn indexOf(haystack: []const u8, needle: []const u8, start: usize) ?usize {
     if (needle.len == 0) return if (start <= haystack.len) start else null;
     if (start + needle.len > haystack.len) return null;
     if (needle.len == 1) return indexOfChar(haystack, needle[0], start);
-    // SIMD first-byte scan: find positions where needle[0] matches, then verify rest
     const first = needle[0];
+    const last_off = needle.len - 1;
+    const last = needle[last_off];
     const search = haystack[start..];
+    const v_first: @Vector(16, u8) = @splat(first);
+    const v_last: @Vector(16, u8) = @splat(last);
     var i: usize = 0;
-    while (i + needle.len <= search.len) {
-        // SIMD: scan for first byte of needle
-        while (i + 16 <= search.len) {
-            const chunk: @Vector(16, u8) = search[i..][0..16].*;
-            const match_mask = chunk == @as(@Vector(16, u8), @splat(first));
-            if (@reduce(.Or, match_mask)) {
-                const bits: u16 = @bitCast(match_mask);
-                const offset = @ctz(bits);
-                i += offset;
-                break;
+    while (i + last_off + 16 <= search.len) {
+        const c0: @Vector(16, u8) = search[i..][0..16].*;
+        const c1: @Vector(16, u8) = search[i + last_off ..][0..16].*;
+        const both = (c0 == v_first) & (c1 == v_last);
+        if (@reduce(.Or, both)) {
+            var bits: u16 = @bitCast(both);
+            while (bits != 0) {
+                const off = @ctz(bits);
+                const pos = i + off;
+                if (needle.len == 2 or std.mem.eql(u8, search[pos + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])) {
+                    return start + pos;
+                }
+                bits &= bits - 1;
             }
-            i += 16;
         }
-        if (i + needle.len > search.len) return null;
-        // Verify full needle match
-        if (search[i] == first and std.mem.eql(u8, search[i..][0..needle.len], needle)) {
+        i += 16;
+    }
+    while (i + needle.len <= search.len) : (i += 1) {
+        if (search[i] == first and search[i + last_off] == last and
+            (needle.len == 2 or std.mem.eql(u8, search[i + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])))
+        {
             return start + i;
         }
-        i += 1;
     }
     return null;
 }

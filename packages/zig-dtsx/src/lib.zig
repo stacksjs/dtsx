@@ -78,8 +78,60 @@ export fn process_source_checked_v2(
     return result.ptr;
 }
 
+/// Allocator that backs the first output buffer allocation directly inside a
+/// caller-provided scratch buffer (`out_buf[0..out_cap]`), eliminating both the
+/// arena allocation and the final memcpy on the FFI hot path. If the output
+/// grows past `out_cap`, it seamlessly falls back to `fallback`.
+const OutputBufferAllocator = struct {
+    scratch: []u8,
+    fallback: std.mem.Allocator,
+    used_scratch: bool = false,
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocator(self: *OutputBufferAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OutputBufferAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.used_scratch and len <= self.scratch.len and alignment.toByteUnits() <= 1) {
+            self.used_scratch = true;
+            return self.scratch.ptr;
+        }
+        return self.fallback.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *OutputBufferAllocator = @ptrCast(@alignCast(ctx));
+        if (memory.ptr == self.scratch.ptr) {
+            return new_len <= self.scratch.len;
+        }
+        return self.fallback.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *OutputBufferAllocator = @ptrCast(@alignCast(ctx));
+        if (memory.ptr == self.scratch.ptr) {
+            return if (new_len <= self.scratch.len) memory.ptr else null;
+        }
+        return self.fallback.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OutputBufferAllocator = @ptrCast(@alignCast(ctx));
+        if (memory.ptr == self.scratch.ptr) return;
+        self.fallback.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 /// Zero-alloc-return error-aware emission into a caller-provided scratch buffer.
-/// When the emitted output fits in `out_buf[0..out_cap]`, copies directly into
+/// When the emitted output fits in `out_buf[0..out_cap]`, emits directly into
 /// `out_buf`, writes `out_len` and `out_status = 0`, and returns `null` (caller
 /// skips `free_result`). When output exceeds `out_cap`, allocates via c_allocator
 /// and returns a non-null pointer that must be released with `free_result`.
@@ -111,16 +163,20 @@ export fn process_source_into_v2(
         return null;
     };
 
+    var out_buf_alloc = OutputBufferAllocator{
+        .scratch = out_buf[0..out_cap],
+        .fallback = arena_alloc,
+    };
     const default_import_order = [_][]const u8{"bun"};
     const dts_output = emitter.processScannedDeclarations(
         arena_alloc,
-        arena_alloc,
+        out_buf_alloc.allocator(),
         scanner.declarations.items,
         source,
         keep_comments,
         &default_import_order,
         null,
-        .{ .external_module = scanner.external_module },
+        .{ .external_module = scanner.external_module, .exact_owned_result = false },
     ) catch |err| {
         out_status.* = emissionStatus(err);
         return null;
@@ -128,7 +184,9 @@ export fn process_source_into_v2(
 
     out_len.* = @intCast(dts_output.len);
     if (dts_output.len <= out_cap) {
-        if (dts_output.len > 0) @memcpy(out_buf[0..dts_output.len], dts_output);
+        if (dts_output.len > 0 and dts_output.ptr != out_buf) {
+            @memcpy(out_buf[0..dts_output.len], dts_output);
+        }
         return null;
     }
 
