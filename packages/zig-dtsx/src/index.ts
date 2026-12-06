@@ -39,7 +39,7 @@ const checkedStatus = new Uint32Array(1)
 // Pre-allocated input/output buffers; grow only when needed.
 // Avoids per-call Uint8Array allocation and eliminates the second free_result FFI call.
 let inputBuf = new Uint8Array(4 * 1024 * 1024) // 4 MB initial
-let outputBuf = new Uint8Array(256 * 1024) // 256 KB initial
+let outputBuf = Buffer.allocUnsafe(256 * 1024) // 256 KB initial
 let inputPtr = ptr(inputBuf)
 let outputPtr = ptr(outputBuf)
 const checkedLenPtr = ptr(checkedLength)
@@ -281,12 +281,12 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
     if (overflow) {
       const text = readResult(overflow, length)
       if (length > outputBuf.length) {
-        outputBuf = new Uint8Array(length * 2)
+        outputBuf = Buffer.allocUnsafe(length * 2)
         outputPtr = ptr(outputBuf)
       }
       return text
     }
-    return length ? decoder.decode(outputBuf.subarray(0, length)) : ''
+    return length ? outputBuf.toString('utf8', 0, length) : ''
   }
 
   if (checkedLib) {

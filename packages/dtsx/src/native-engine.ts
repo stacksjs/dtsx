@@ -230,7 +230,7 @@ export function nativeEngineAvailable(engine?: DeclarationEngine): boolean {
 
 const encoder = new TextEncoder()
 let input = new Uint8Array(1024 * 1024)
-let outputBuf = new Uint8Array(256 * 1024)
+let outputBuf = Buffer.allocUnsafe(256 * 1024)
 const outLength = new BigUint64Array(1)
 const outStatus = new Uint32Array(1)
 let inputPtr = 0
@@ -279,12 +279,12 @@ export function emitNativeSourceFast(
     if (overflow) {
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
-        outputBuf = new Uint8Array(length * 2)
+        outputBuf = Buffer.allocUnsafe(length * 2)
         outputPtr = 0
       }
       return text
     }
-    return length ? native.decode(outputBuf.subarray(0, length)) : ''
+    return length ? outputBuf.toString('utf8', 0, length) : ''
   }
   return emitWithNativeEngine(source, { keepComments, isolatedDeclarations, sourceFile, engine })
 }
@@ -324,12 +324,12 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
     if (overflow) {
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
-        outputBuf = new Uint8Array(length * 2)
+        outputBuf = Buffer.allocUnsafe(length * 2)
         outputPtr = 0
       }
       return text
     }
-    return length ? native.decode(outputBuf.subarray(0, length)) : ''
+    return length ? outputBuf.toString('utf8', 0, length) : ''
   }
   let result: unknown
   if (hasRichContext || (options.sourceFile !== undefined && !native.checkedV2)) {

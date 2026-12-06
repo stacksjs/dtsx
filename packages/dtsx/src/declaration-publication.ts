@@ -123,9 +123,13 @@ function publicationFailure(message: string, errors: unknown[], phase: string, r
  * Callers prepare bundles before publication; cache saving and processFile
  * remain separate caller operations.
  */
-export async function publishDeclarationOutputs(config: DtsGenerationConfig, pending: ReadonlyMap<string, DeclarationOutput>): Promise<void> {
+export async function publishDeclarationOutputs(
+  config: DtsGenerationConfig,
+  pending: ReadonlyMap<string, DeclarationOutput>,
+  options?: { skipSafetyCheck?: boolean },
+): Promise<void> {
   if (config.dryRun || pending.size === 0 && !config.clean) return
-  await assertSafeOutputConfiguration(config)
+  if (!options?.skipSafetyCheck) await assertSafeOutputConfiguration(config)
   const outdir = resolve(config.cwd, config.outdir)
   if (pending.size === 0 && !await inspect(outdir)) return
 
@@ -149,7 +153,9 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
   let committed = false
 
   async function containedParent(path: string, canonicalOutdir: string): Promise<void> {
-    const parent = await getCanonicalPath(dirname(path))
+    const parentDir = dirname(path)
+    if (parentDir === outdir) return
+    const parent = await getCanonicalPath(parentDir)
     if (!isWithinRoot(parent, canonicalOutdir)) throw new Error(`Declaration publication parent escapes outdir: ${path}`)
     if (isWithinRoot(parent, resolve(canonicalOutdir, '.dtsx-publication'))) throw new Error(`Declaration publication target overlaps its transaction directory: ${path}`)
   }
@@ -200,7 +206,7 @@ export async function publishDeclarationOutputs(config: DtsGenerationConfig, pen
     }
 
     await mkdir(resolve(lock, 'staged'))
-    await mkdir(resolve(lock, 'backups'))
+    if (existing.size > 0) await mkdir(resolve(lock, 'backups'))
     const targets = new Map<string, PublicationTarget>()
     for (const path of new Set([...existing.keys(), ...outputs.keys()])) {
       const index = targets.size.toString()

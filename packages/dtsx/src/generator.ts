@@ -228,7 +228,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   }> => {
     let sourceCode: string | undefined
     try {
-      const outputPath = getDeclarationOutputPath(file, config)
+      const outputPath = project.outputBySource.get(file) ?? getDeclarationOutputPath(file, config)
 
       const showDiff = async (content: string): Promise<void> => {
         if (!config.diff) return
@@ -417,18 +417,20 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
       if ((project.augmentationImports.get(file)?.size ?? 0) > 0) continue
       const source = preReadSources.get(file)
       if (source === undefined) continue
-      const inferenceSources = await resolveFileInferenceSources(
-        file,
-        source,
-        source,
-        config,
-        preReadSources,
-        monomorphicExportsCache,
-        project.reExports.get(file),
-      )
-      if (inferenceSources.size > 0) {
-        preResolvedInferenceSources.set(file, inferenceSources)
-        continue
+      if (!config.isolatedDeclarations && source.includes('import') && source.includes('(')) {
+        const inferenceSources = await resolveFileInferenceSources(
+          file,
+          source,
+          source,
+          config,
+          preReadSources,
+          monomorphicExportsCache,
+          project.reExports.get(file),
+        )
+        if (inferenceSources.size > 0) {
+          preResolvedInferenceSources.set(file, inferenceSources)
+          continue
+        }
       }
       batchFiles.push(file)
       batchItems.push({ source, sourceFile: file })
@@ -634,7 +636,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   // Prepare linked bundle bytes too before the sole publication commit. A
   // bundle preparation or destination failure must preserve every prior output.
   if (!config.dryRun) {
-    await publishDeclarationOutputs(config, pendingOutputs)
+    await publishDeclarationOutputs(config, pendingOutputs, { skipSafetyCheck: true })
   }
 
   // Cache entries describe a successfully published project, including bundles.
