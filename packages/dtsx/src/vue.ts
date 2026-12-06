@@ -820,6 +820,16 @@ export function filterLocalValueStatements(content: string, componentType: strin
   return result
 }
 
+/** Remove every non-exported top-level `const/let/var` and `function` statement. */
+export function removeLocalValueStatements(content: string): string {
+  const spans = findLocalValueStatements(content)
+  let result = content
+  for (let i = spans.length - 1; i >= 0; i--) {
+    result = result.slice(0, spans[i].start) + result.slice(spans[i].end)
+  }
+  return result
+}
+
 /** Check for an identifier outside strings and comments. */
 function containsIdentifierReference(content: string, name: string): boolean {
   let i = 0

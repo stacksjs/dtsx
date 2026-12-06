@@ -6,7 +6,7 @@
  * the normal semantic or isolated declaration scanner runs.
  */
 import type { PropsResolution } from './vue'
-import { collapseTypeText, extractDefaultExportOptions, filterLocalValueStatements, findMacroCall, findMatching, getOptionValue, mapRuntimeProps, maskNonCode, removeInlinedDeclaration, resolveEmitsType, resolveExposedType, resolvePropsType, skipNonCode, stripMacroStatements } from './vue'
+import { collapseTypeText, extractDefaultExportOptions, filterLocalValueStatements, findMacroCall, findMatching, getOptionValue, mapRuntimeProps, maskNonCode, removeInlinedDeclaration, removeLocalValueStatements, resolveEmitsType, resolveExposedType, resolvePropsType, skipNonCode, stripMacroStatements } from './vue'
 
 export interface StxScriptBlock {
   /** TypeScript or JavaScript source contained by the block. */
@@ -233,19 +233,27 @@ function filterTopLevelRuntimeStatements(content: string): string {
  */
 export function transformStxToTs(source: string): string {
   const blocks = parseStxScripts(source).filter(isDeclarationBearingBlock)
-  let scriptContent = blocks.map(block => block.content).join('\n')
+  const scriptContent = blocks.map(block => block.content).join('\n')
   let optionsProps: string | null = null
 
   const extraction = extractDefaultExportOptions(scriptContent)
   if (extraction.passthrough) return scriptContent
-  scriptContent = extraction.script
   if (extraction.options) {
     const propsOption = getOptionValue(extraction.options, 'props')
     if (propsOption) optionsProps = mapRuntimeProps(propsOption)
   }
 
-  const rawScript = scriptContent
-  let filteredScript = stripStxCompilerStatements(scriptContent)
+  // Every block still describes the component's props, emits and slots.
+  const rawScript = extraction.script
+  // A `<script client>` block runs in the browser, in its own scope, and is
+  // interpolated (`const max = {{ maxValue }}`) before it runs. Its local
+  // values are never the server bindings an export refers to, so keep only its
+  // type-level and exported declarations. Otherwise a client local that reuses
+  // a server local's name would make the export's source value ambiguous.
+  const declarationContent = blocks
+    .map(block => block.context === 'client' ? removeLocalValueStatements(block.content) : block.content)
+    .join('\n')
+  let filteredScript = stripStxCompilerStatements(extractDefaultExportOptions(declarationContent).script)
   const propsResolution = resolveStxProps(rawScript)
   const props = propsResolution?.type ?? optionsProps ?? '{}'
   const emits = resolveEmitsType(rawScript, null)

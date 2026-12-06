@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generate } from '../src/generator'
@@ -266,6 +266,56 @@ describe('stx project generation', () => {
       await expectParsesUnderTsc(panel, {
         'types.d.ts': types,
       })
+    })
+  }
+
+  for (const isolatedDeclarations of [false, true]) {
+    it(`infers server exports whose locals a client block redeclares in ${isolatedDeclarations ? 'isolated' : 'semantic'} mode`, async () => {
+      const tempDir = await createTempDir()
+      await mkdir(join(tempDir, 'src'))
+      // Calendar.stx shape: the client block re-reads each exported value into
+      // a local of the same name as the server local behind the export.
+      await writeFile(join(tempDir, 'src', 'Calendar.stx'), `<script server>
+export const value = $props.value || null
+const minDate = $props.minDate || null
+const minIso = minDate ? 'min' : null
+const maxIso = 'max' as string | null
+export const minIsoValue = minIso
+export const maxIsoValue = maxIso
+function clientOnly(): number { return 1 }
+export const total = clientOnly()
+</script>
+
+<script client>
+const minIso = {{ minIsoValue }}
+const maxIso = {{ maxIsoValue }}
+let clientOnly = maxIso ? new Date(maxIso) : null
+function liveDate() { return minIso }
+</script>
+
+<div>{{ value }}</div>
+`)
+      await writeFile(join(tempDir, 'src', 'ComboboxOptions.stx'), `<script server>
+export const as = $props.as || 'ul'
+export const statusTag = as === 'ul' || as === 'ol' ? 'li' : 'div'
+</script>
+`)
+      await generate({ cwd: tempDir, root: './src', outdir: './dist', entrypoints: ['Calendar.stx', 'ComboboxOptions.stx'], isolatedDeclarations, clean: true })
+
+      const calendar = await readFile(join(tempDir, 'dist', 'Calendar.d.ts'), 'utf8')
+      expect(calendar).toContain(`declare const minIso: 'min' | null;`)
+      expect(calendar).toContain('declare const maxIso: string | null;')
+      // Isolated mode never follows a local alias; semantic mode names it.
+      const alias = (local: string): string => isolatedDeclarations ? 'unknown' : `typeof ${local}`
+      expect(calendar).toContain(`export declare const minIsoValue: ${alias('minIso')};`)
+      expect(calendar).toContain(`export declare const maxIsoValue: ${alias('maxIso')};`)
+      expect(calendar).toContain('export declare const total:')
+      expect(calendar).not.toMatch(/declare (?:let|const) clientOnly\b/)
+      expect(calendar.match(/declare const minIso\b/g)).toHaveLength(1)
+      expect(calendar.match(/declare const maxIso\b/g)).toHaveLength(1)
+      expect(calendar).not.toContain('liveDate')
+      expect(calendar).not.toContain('{{')
+      expect(await readFile(join(tempDir, 'dist', 'ComboboxOptions.d.ts'), 'utf8')).toContain(`export declare const statusTag: 'li' | 'div';`)
     })
   }
 
