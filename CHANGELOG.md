@@ -1,5 +1,131 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/dtsx/compare/v0.11.57...v0.12.0)
+
+## ✨ Features
+
+- handle regex literals in returns/fields, strip nullish LHS in ??, and infer built-ins ([71a46a5](https://github.com/stacksjs/dtsx/commit/71a46a5)) _(by Chris Breuer)_
+- preserve import/export attributes, namespace multi-declarators/generators, and using bindings ([0ef374f](https://github.com/stacksjs/dtsx/commit/0ef374f)) _(by Chris Breuer)_
+- infer generator yield/return types, Object.assign intersections, and Array.from/of element types ([325262c](https://github.com/stacksjs/dtsx/commit/325262c)) _(by Chris Breuer)_
+- infer tuple/array destructured params, strip nested defaults, and infer setters from getters ([9adab6b](https://github.com/stacksjs/dtsx/commit/9adab6b)) _(by Chris Breuer)_
+- infer Readonly types for Object.freeze object, array, and identifier arguments ([856233a](https://github.com/stacksjs/dtsx/commit/856233a)) _(by Chris Breuer)_
+- infer destructured object parameter types in function body returns ([8ff48ac](https://github.com/stacksjs/dtsx/commit/8ff48ac)) _(by Chris Breuer)_
+- infer non-null assertions (expr!) as NonNullable and fix trailing-! ASI boundary ([1eca91b](https://github.com/stacksjs/dtsx/commit/1eca91b)) _(by Chris Breuer)_
+- infer tagged template literals (tag`...`) as ReturnType<typeof tag> ([bfd46e8](https://github.com/stacksjs/dtsx/commit/bfd46e8)) _(by Chris Breuer)_
+- infer Set<T> and Map<K, V> literal types on class fields unless shadowed ([0ddf36f](https://github.com/stacksjs/dtsx/commit/0ddf36f)) _(by Chris Breuer)_
+- infer instantiation expressions (fn<T>) as typeof fn<T> and retain targets ([a5c84c0](https://github.com/stacksjs/dtsx/commit/a5c84c0)) _(by Chris Breuer)_
+- infer Set<T> and Map<K, V> types from array literal constructor arguments ([24dcce2](https://github.com/stacksjs/dtsx/commit/24dcce2)) _(by Chris Breuer)_
+
+## 🐛 Bug Fixes
+
+- pin FFI out-parameters against GC relocation and pass TypedArrays directly ([2a506a6](https://github.com/stacksjs/dtsx/commit/2a506a6)) _(by Chris Breuer)_
+- **zig-dtsx**: infer JSX.Element for parenthesized one-line JSX arrow bodies ([059a4ad](https://github.com/stacksjs/dtsx/commit/059a4ad)) _(by Chris Breuer)_
+- **zig-dtsx**: keep generated @defaultValue when source comments are dropped ([fb652c5](https://github.com/stacksjs/dtsx/commit/fb652c5)) _(by Chris Breuer)_
+- fix splitTypeMembers variable reference and narrow Buffer/canonicalOutdir types ([a7e6955](https://github.com/stacksjs/dtsx/commit/a7e6955)) _(by Chris Breuer)_
+- harden output-normalizer, formatter wrapping, Vue SFC parsing, and type-mappings ([5f0f303](https://github.com/stacksjs/dtsx/commit/5f0f303)) _(by Chris Breuer)_
+- infer unique symbol, lower extends class expressions, handle computed keys/setters, and harden expandos ([310b28e](https://github.com/stacksjs/dtsx/commit/310b28e)) _(by Chris Breuer)_
+- harden IIFE skipping, conditional type scope/refs, braced ambient modules, generators, and module graph ([4ba3282](https://github.com/stacksjs/dtsx/commit/4ba3282)) _(by Chris Breuer)_
+- **bundler**: guard enum members and optional generic methods, quote external names, keep multiline types, and preserve local export type ([1697ac6](https://github.com/stacksjs/dtsx/commit/1697ac6)) _(by Chris Breuer)_
+- lower computed/namespace enums, infer default local calls in Zig, fix async field ASI, and avoid AnonymousClass collisions ([9bf9870](https://github.com/stacksjs/dtsx/commit/9bf9870)) _(by Chris Breuer)_
+- harden decorators, inline block comments, multiline generics, param colons, shorthand ambient modules, and type-from check ([a20030a](https://github.com/stacksjs/dtsx/commit/a20030a)) _(by Chris Breuer)_
+- handle regexes in object/array inference, spaced as const, async Promise unions, and named generic fn exprs ([1d833da](https://github.com/stacksjs/dtsx/commit/1d833da)) _(by Chris Breuer)_
+- **publication**: restore sequential stop-on-first-error renames in backup and install phases ([7aca021](https://github.com/stacksjs/dtsx/commit/7aca021)) _(by Chris Breuer)_
+- **bundler**: preserve type-only imports/exports, guard type predicates, handle quoted/default/import-equals, and fast-path parseModule ([15fa315](https://github.com/stacksjs/dtsx/commit/15fa315)) _(by Chris Breuer)_
+- handle non-single-space import whitespace, guard narrow prefix checks, and harden inferTypeFromDefault ([1ef8ccd](https://github.com/stacksjs/dtsx/commit/1ef8ccd)) _(by Chris Breuer)_
+- fix param splitter comparison angle brackets and harden body return scanning ([3942455](https://github.com/stacksjs/dtsx/commit/3942455)) _(by Chris Breuer)_
+- guard extractSatisfiesType and extractAssertion against arrows, ternaries, binary ops, and regexes ([c896174](https://github.com/stacksjs/dtsx/commit/c896174)) _(by Chris Breuer)_
+- fix overloaded expando order, post-export decorators, getter this parsing, and numeric accessors ([1f80d9c](https://github.com/stacksjs/dtsx/commit/1f80d9c)) _(by Chris Breuer)_
+- fix as const satisfies returns, string export * as, and default async ASI ([2bdbe3f](https://github.com/stacksjs/dtsx/commit/2bdbe3f)) _(by Chris Breuer)_
+- fix arrow return inference, body call parity, and TS import.meta handling ([13f6ce6](https://github.com/stacksjs/dtsx/commit/13f6ce6)) _(by Chris Breuer)_
+- prevent for-loop/catch local bindings and generator helper scopes from leaking ([21d48a7](https://github.com/stacksjs/dtsx/commit/21d48a7)) _(by Chris Breuer)_
+- fix Promise static parity, withResolvers, and bundle-linker renameIdentifiers ([e5aff9f](https://github.com/stacksjs/dtsx/commit/e5aff9f)) _(by Chris Breuer)_
+- preserve accessor modifier, chained top-level decorators, and declare module statements ([e28f35d](https://github.com/stacksjs/dtsx/commit/e28f35d)) _(by Chris Breuer)_
+- preserve class heritage clauses, fix namespace parity bugs, and order expando members ([7953ca1](https://github.com/stacksjs/dtsx/commit/7953ca1)) _(by Chris Breuer)_
+- strip stray @defaultValue comments from arrow expression return types ([0127cfc](https://github.com/stacksjs/dtsx/commit/0127cfc)) _(by Chris Breuer)_
+- prune unused imports in comments/strings and prefilter import usage scan ([8834724](https://github.com/stacksjs/dtsx/commit/8834724)) _(by Chris Breuer)_
+- support nested as/satisfies assertions and balanced container matching in inferNarrowType ([4b2e66d](https://github.com/stacksjs/dtsx/commit/4b2e66d)) _(by Chris Breuer)_
+- recognize generic JSX components (<Comp<T> />) as JSX.Element ([5821421](https://github.com/stacksjs/dtsx/commit/5821421)) _(by Chris Breuer)_
+- align top-level await, Promise.resolve nesting, and logical folding across engines ([bd0fbd8](https://github.com/stacksjs/dtsx/commit/bd0fbd8)) _(by Chris Breuer)_
+- align await, BigInt/Symbol, #private fields, and guarded unary ops in body return inference ([727d460](https://github.com/stacksjs/dtsx/commit/727d460)) _(by Chris Breuer)_
+- narrow as-const object and array class fields to readonly types ([08c29fd](https://github.com/stacksjs/dtsx/commit/08c29fd)) _(by Chris Breuer)_
+- avoid duplicating triple-slash reference directives in leading comments ([02de673](https://github.com/stacksjs/dtsx/commit/02de673)) _(by Chris Breuer)_
+- align nested ternary, instanceof/in, bitwise, and BigInt arithmetic across engines ([86108b4](https://github.com/stacksjs/dtsx/commit/86108b4)) _(by Chris Breuer)_
+- support local import alias declarations (import X = NS.Y) without eating following statements ([f5303f4](https://github.com/stacksjs/dtsx/commit/f5303f4)) _(by Chris Breuer)_
+- **dtsx**: prevent cache-key aliasing for non-default importOrder values ([aa6b39d](https://github.com/stacksjs/dtsx/commit/aa6b39d)) _(by Chris Breuer)_
+- support satisfies on class fields, namespace variables, and default exports ([aa37d92](https://github.com/stacksjs/dtsx/commit/aa37d92)) _(by Chris Breuer)_
+- handle class member/parameter decorators and constructor readonly type params ([9a78bc6](https://github.com/stacksjs/dtsx/commit/9a78bc6)) _(by Chris Breuer)_
+- align import defer, regex, NaN/Infinity, and guarded unary inference across engines ([55ef8e0](https://github.com/stacksjs/dtsx/commit/55ef8e0)) _(by Chris Breuer)_
+- infer arrow and function expression types on class fields and guard function prefixes ([96a5db3](https://github.com/stacksjs/dtsx/commit/96a5db3)) _(by Chris Breuer)_
+- strip overload implementation signatures for class constructors and methods ([6bf14c6](https://github.com/stacksjs/dtsx/commit/6bf14c6)) _(by Chris Breuer)_
+- retain referenced private declarations for export = assignments ([c0f67c8](https://github.com/stacksjs/dtsx/commit/c0f67c8)) _(by Chris Breuer)_
+- **zig-dtsx**: move pre-export ambient variables into private closure for modules ([603dfd2](https://github.com/stacksjs/dtsx/commit/603dfd2)) _(by Chris Breuer)_
+- support export default interface and export as namespace in both engines ([ab922ca](https://github.com/stacksjs/dtsx/commit/ab922ca)) _(by Chris Breuer)_
+- handle escaped quotes in collapseWhitespace and nested templates/commas in type inference ([e828495](https://github.com/stacksjs/dtsx/commit/e828495)) _(by Chris Breuer)_
+- **zig-dtsx**: include quotes in template interpolation SIMD mask ([4d03442](https://github.com/stacksjs/dtsx/commit/4d03442)) _(by Chris Breuer)_
+
+## ⚡ Performance Improvements
+
+- **dtsx**: pass externalModule fact, pre-filter resolveReferencedTypes, O(1) trivia comment bail-out, and typed var fast path ([4d3935c](https://github.com/stacksjs/dtsx/commit/4d3935c)) _(by Chris Breuer)_
+- **zig-dtsx**: worker-local direct-read bump buffers, batched atomics, flat path slab, and 4 MiB worker stacks ([cfd94f1](https://github.com/stacksjs/dtsx/commit/cfd94f1)) _(by Chris Breuer)_
+- **dtsx**: collapse publication syscall waves, sync pre-emitted loop, optimize bundle-linker, and use utf8Slice/utf8Write FFI ([94707d5](https://github.com/stacksjs/dtsx/commit/94707d5)) _(by Chris Breuer)_
+- **zig-dtsx**: pre-filter resolveReferencedTypes, 2-byte SIMD indexOf, direct-into-out_buf emit, and zero-copy type/interface ([87399d8](https://github.com/stacksjs/dtsx/commit/87399d8)) _(by Chris Breuer)_
+- **dtsx**: port zero-tokenization ASI and computed-keys fast paths, zero-copy cleanBraceBlock, and gate type ASI on newlines ([7b0a702](https://github.com/stacksjs/dtsx/commit/7b0a702)) _(by Chris Breuer)_
+- **dtsx**: reduce publication syscalls, reuse output paths, and zero-subarray Buffer.toString FFI decode ([fc5b52f](https://github.com/stacksjs/dtsx/commit/fc5b52f)) _(by Chris Breuer)_
+- **dtsx**: zero-tokenization scanModuleReferences, single-pass scanReExportSpecifiers, and faster bundle-linker ([99ffde0](https://github.com/stacksjs/dtsx/commit/99ffde0)) _(by Chris Breuer)_
+- **zig-dtsx**: merge project read/emit into single thread pool, run chunk 0 on caller, and O_EXCL fresh-outdir fast path ([62bf8bc](https://github.com/stacksjs/dtsx/commit/62bf8bc)) _(by Chris Breuer)_
+- **zig-dtsx**: gate batch threading by total bytes, SIMD type skippers, and multiline buildDtsParams fast path ([c29d7d6](https://github.com/stacksjs/dtsx/commit/c29d7d6)) _(by Chris Breuer)_
+- **zig-dtsx**: zero-copy arena emitter output, lazy RegexCursor, O(1) trivia comment bail-out, and direct type/var emit ([9cfae12](https://github.com/stacksjs/dtsx/commit/9cfae12)) _(by Chris Breuer)_
+- **dtsx**: skip non-entry bundle writes, fast-path literal entrypoints, dirent cache, and lexical bail-outs ([661d56e](https://github.com/stacksjs/dtsx/commit/661d56e)) _(by Chris Breuer)_
+- **dtsx**: eliminate inproc wrapper overhead with lazy hashing, cached env, and positional native fast path ([08b9a8e](https://github.com/stacksjs/dtsx/commit/08b9a8e)) _(by Chris Breuer)_
+- skip param order tokenization when valid, speed up CandidateWords/comments, and optimize CLI project I/O ([da2b660](https://github.com/stacksjs/dtsx/commit/da2b660)) _(by Chris Breuer)_
+- **zig-dtsx**: shrink Declaration struct, exact-size emitter buffer, multiline simple_import, and lazy value_inference ([a932907](https://github.com/stacksjs/dtsx/commit/a932907)) _(by Chris Breuer)_
+- **zig-dtsx**: gate ARM64 NEON bitcasts with @reduce, SIMD lineCommentEnd, and cache __dtsx_ prefix scan ([c8f8321](https://github.com/stacksjs/dtsx/commit/c8f8321)) _(by Chris Breuer)_
+- **dtsx**: avoid whole-file lex in module detection, expando scan, const alias check, and monomorphic exports ([e7e1a52](https://github.com/stacksjs/dtsx/commit/e7e1a52)) _(by Chris Breuer)_
+- add checked v2 native batch FFI and wire parallel multi-file native emission ([eab4703](https://github.com/stacksjs/dtsx/commit/eab4703)) _(by Chris Breuer)_
+- **dtsx**: optimize bundle-linker, batch publication renames, cache readdir, and prefilter import-usage ([32eb3e7](https://github.com/stacksjs/dtsx/commit/32eb3e7)) _(by Chris Breuer)_
+- **dtsx**: reuse project re-export scans and add zero-tokenization parseImportDetailed fast path ([e3d402c](https://github.com/stacksjs/dtsx/commit/e3d402c)) _(by Chris Breuer)_
+- skip whole-file lex on simple callable variable headers and run single BFS per node in augmentation graph ([d1ce6b8](https://github.com/stacksjs/dtsx/commit/d1ce6b8)) _(by Chris Breuer)_
+- **zig-dtsx**: add ASCII bitmask hints in inferNarrowType, single-lex bodyParameters, and direct comment writes in emitter ([95fbf87](https://github.com/stacksjs/dtsx/commit/95fbf87)) _(by Chris Breuer)_
+- **zig-dtsx**: fast-path extractImport, directCall, inferTypeFromDefault, and class member scanning ([8bca72b](https://github.com/stacksjs/dtsx/commit/8bca72b)) _(by Chris Breuer)_
+- **zig-dtsx**: parallelize CLI --batch, eliminate double SHA-256, and buffer stdout ([53dbee3](https://github.com/stacksjs/dtsx/commit/53dbee3)) _(by Chris Breuer)_
+- **dtsx**: fast-path TS inferNarrowType literals and optimize bundle-linker renameIdentifiers ([586a8f5](https://github.com/stacksjs/dtsx/commit/586a8f5)) _(by Chris Breuer)_
+- **zig-dtsx**: use flat tables and first-byte operator dispatch in value_inference and pack FFI buffers ([b501a0a](https://github.com/stacksjs/dtsx/commit/b501a0a)) _(by Chris Breuer)_
+- **dtsx**: cache monomorphic exports and skip unnecessary rich-context FFI in project builds ([9aaef78](https://github.com/stacksjs/dtsx/commit/9aaef78)) _(by Chris Breuer)_
+- eliminate O(N^2) lexical regex context rescans in Zig and TS ([16da2f6](https://github.com/stacksjs/dtsx/commit/16da2f6)) _(by Chris Breuer)_
+- **zig-dtsx**: optimize emitter maps/buffers, computed_keys snapshots, and resolver merge ([da19bc2](https://github.com/stacksjs/dtsx/commit/da19bc2)) _(by Chris Breuer)_
+- **dtsx**: deduplicate backup parent checks and parallelize publication inspect passes ([bb961f3](https://github.com/stacksjs/dtsx/commit/bb961f3)) _(by Chris Breuer)_
+- **dtsx**: memoize module resolver lookups, reuse single-entry reachability, and fast-exit specifier rewriting ([0233bf0](https://github.com/stacksjs/dtsx/commit/0233bf0)) _(by Chris Breuer)_
+- **zig-dtsx**: fast-path computed_keys.attach to skip tokenizing literals, aliases, and non-constant initializers ([366e351](https://github.com/stacksjs/dtsx/commit/366e351)) _(by Chris Breuer)_
+- **dtsx**: fast-path bundle-linker ambient checks, path resolution, and identifier renaming ([8ac49c2](https://github.com/stacksjs/dtsx/commit/8ac49c2)) _(by Chris Breuer)_
+- **dtsx**: deduplicate parent directory checks and mkdir during publication commit ([64d7ed0](https://github.com/stacksjs/dtsx/commit/64d7ed0)) _(by Chris Breuer)_
+- **dtsx**: reuse pre-read sources, skip re-exports in inferenceSources, and parallelize BFS/staging I/O ([c102110](https://github.com/stacksjs/dtsx/commit/c102110)) _(by Chris Breuer)_
+- add zero-alloc-return process_source_into_v2 FFI path with cached pointers ([0836f8e](https://github.com/stacksjs/dtsx/commit/0836f8e)) _(by Chris Breuer)_
+- **zig-dtsx**: optimize skipWhitespaceAndComments, table-drive parseObjectProperties, and SIMD findMatchingBracket ([a5b60a9](https://github.com/stacksjs/dtsx/commit/a5b60a9)) _(by Chris Breuer)_
+- **zig-dtsx**: SIMD first-byte prefilter and early-exit in CandidateWords.collect ([c3acd3d](https://github.com/stacksjs/dtsx/commit/c3acd3d)) _(by Chris Breuer)_
+- **zig-dtsx**: lookup-table fast paths in buildDtsParams, extractReturnType, extractTypeAlias, and SIMD cleanBraceBlock ([9fceced](https://github.com/stacksjs/dtsx/commit/9fceced)) _(by Chris Breuer)_
+- **zig-dtsx**: jump directly to SIMD lane with @ctz in bracket, statement, and initializer scanners ([81d2042](https://github.com/stacksjs/dtsx/commit/81d2042)) _(by Chris Breuer)_
+- **zig-dtsx**: single-pass buildDtsParams passthrough, stack buffer, and fast extractReturnType ([5bda5a2](https://github.com/stacksjs/dtsx/commit/5bda5a2)) _(by Chris Breuer)_
+- **zig-dtsx**: avoid whole-file tokenization in semantic_context and fast-exit JsxReader ([8cb0c8f](https://github.com/stacksjs/dtsx/commit/8cb0c8f)) _(by Chris Breuer)_
+- **zig-dtsx**: fast-path enum lowering for simple string literals and headers ([c442173](https://github.com/stacksjs/dtsx/commit/c442173)) _(by Chris Breuer)_
+- **zig-dtsx**: pre-screen module augmentations in parallel during project reads ([093122e](https://github.com/stacksjs/dtsx/commit/093122e)) _(by Chris Breuer)_
+- **dtsx**: add non-contextual FFI v2 path and zero-alloc SDK cache key ([3fc5b79](https://github.com/stacksjs/dtsx/commit/3fc5b79)) _(by Chris Breuer)_
+- **zig-dtsx**: skip redundant tokenization in computed keys, value inference, and imports ([6ac17aa](https://github.com/stacksjs/dtsx/commit/6ac17aa)) _(by Chris Breuer)_
+- **zig-dtsx**: optimize resolveReferencedTypes with 3-way filter and lazy maps ([f1973b0](https://github.com/stacksjs/dtsx/commit/f1973b0)) _(by Chris Breuer)_
+- **zig-dtsx**: defer class member comment extraction and stack-buffer leading comments ([cfcb0ea](https://github.com/stacksjs/dtsx/commit/cfcb0ea)) _(by Chris Breuer)_
+- **zig-dtsx**: fast-path primitive literals and object parsing in type inference ([216eb7d](https://github.com/stacksjs/dtsx/commit/216eb7d)) _(by Chris Breuer)_
+- **zig-dtsx**: avoid eager whole-file tokenization during scanning ([8eaa749](https://github.com/stacksjs/dtsx/commit/8eaa749)) _(by Chris Breuer)_
+
+## ✅ Tests
+
+- pin declarations for an identifier named `as` after an operator ([f28f94d](https://github.com/stacksjs/dtsx/commit/f28f94d)) _(by Chris Breuer)_
+- **engine-option**: tell the engines apart by module specifier quotes ([2036229](https://github.com/stacksjs/dtsx/commit/2036229)) _(by Chris Breuer)_
+- assert inferred number yield types in retained generator fixtures ([461b079](https://github.com/stacksjs/dtsx/commit/461b079)) _(by Chris Breuer)_
+- update edge-cases fixture for inferred Set<number> ([754746a](https://github.com/stacksjs/dtsx/commit/754746a)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/dtsx/compare/v0.11.56...v0.11.57)
 
 ## 🐛 Bug Fixes
