@@ -634,6 +634,36 @@ fn processInterfaceDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep
     return buf[0..pos];
 }
 
+/// Direct-emit a type alias declaration into `result` without intermediate allocations.
+fn appendTypeDeclaration(result: *std.array_list.Managed(u8), decl: Declaration, keep_comments: bool) !void {
+    if (result.items.len > 0) try result.append('\n');
+    try appendFormattedComments(result, decl.leading_comments, keep_comments);
+    if (ch.startsWith(decl.text, "import ")) {
+        try result.appendSlice(decl.text);
+        return;
+    }
+    if (decl.is_exported) {
+        try result.appendSlice("export ");
+    } else {
+        try result.appendSlice("declare ");
+    }
+    if (ch.indexOf(decl.text, "type ", 0)) |type_idx| {
+        const td = decl.text[type_idx..];
+        var end = td.len;
+        while (end > 0 and (td[end - 1] == ';' or td[end - 1] == ' ' or td[end - 1] == '\n' or td[end - 1] == '\r')) end -= 1;
+        const type_def = td[0..end];
+        try result.appendSlice(type_def);
+        if (type_def.len > 0 and type_def[type_def.len - 1] != ';' and type_def[type_def.len - 1] != '}') {
+            try result.append(';');
+        }
+    } else {
+        try result.appendSlice("type ");
+        try result.appendSlice(decl.name);
+        try result.appendSlice(decl.generics);
+        try result.appendSlice(" = any;");
+    }
+}
+
 /// Process a type alias declaration for DTS output
 fn processTypeDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_comments: bool) ![]const u8 {
     const comments = try formatComments(alloc, decl.leading_comments, keep_comments);
@@ -1372,11 +1402,56 @@ fn processDeclarationsInternal(
                     try result.appendSlice(decl.text);
                 },
                 .variable_decl => {
-                    var uncached: ?VariableInference = null;
-                    const processed = try processVariableDeclarationCached(alloc, decl, keep_comments, if (didx < variable_inferences.len) &variable_inferences[didx] else &uncached);
-                    if (processed.len > 0) {
-                        if (result.items.len > 0) try result.append('\n');
-                        try result.appendSlice(processed);
+                    if (decl.inference_error == .unsupported_value_flow) return error.UnsupportedValueFlow;
+                    // Fast direct-emit paths: skip intermediate comments/declaration allocations.
+                    var direct_text = false;
+                    if (decl.type_annotation.len == 0 and decl.inferred_type.len > 0) {
+                        direct_text = true;
+                    } else if (decl.type_annotation.len > 0 and decl.value.len == 0) {
+                        direct_text = true;
+                    } else if (decl.type_annotation.len > 0 and decl.value.len > 0) {
+                        var ve: usize = decl.value.len;
+                        while (ve > 0 and (decl.value[ve - 1] == ' ' or decl.value[ve - 1] == '\t' or
+                            decl.value[ve - 1] == '\n' or decl.value[ve - 1] == '\r')) : (ve -= 1)
+                        {}
+                        const ends_as_const = ve >= 8 and std.mem.eql(u8, decl.value[ve - 8 .. ve], "as const");
+                        if (!ends_as_const) {
+                            const kind: []const u8 = if (decl.modifiers) |mods| (if (mods.len > 0) mods[0] else "const") else "const";
+                            if (!std.mem.eql(u8, kind, "const") or !type_inf.isGenericType(decl.type_annotation)) {
+                                direct_text = true;
+                            }
+                        }
+                    }
+                    if (direct_text) {
+                        if (decl.text.len > 0) {
+                            if (result.items.len > 0) try result.append('\n');
+                            try appendFormattedComments(&result, decl.leading_comments, keep_comments);
+                            try result.appendSlice(decl.text);
+                        }
+                    } else {
+                        var uncached: ?VariableInference = null;
+                        const slot = if (didx < variable_inferences.len) &variable_inferences[didx] else &uncached;
+                        const kind: []const u8 = if (decl.modifiers) |mods| (if (mods.len > 0) mods[0] else "const") else "const";
+                        if (slot.* == null) slot.* = try inferVariableDeclaration(alloc, decl, kind);
+                        const inf = slot.*.?;
+                        if (inf.default_val == null or !keep_comments) {
+                            if (result.items.len > 0) try result.append('\n');
+                            try appendFormattedComments(&result, decl.leading_comments, keep_comments);
+                            if (decl.is_exported) try result.appendSlice("export ");
+                            try result.appendSlice("declare ");
+                            try result.appendSlice(kind);
+                            try result.append(' ');
+                            try result.appendSlice(decl.name);
+                            try result.appendSlice(": ");
+                            try result.appendSlice(inf.type_annotation);
+                            try result.append(';');
+                        } else {
+                            const processed = try processVariableDeclarationCached(alloc, decl, keep_comments, slot);
+                            if (processed.len > 0) {
+                                if (result.items.len > 0) try result.append('\n');
+                                try result.appendSlice(processed);
+                            }
+                        }
                     }
                 },
                 .interface_decl => {
@@ -1397,11 +1472,7 @@ fn processDeclarationsInternal(
                     }
                 },
                 .type_decl => {
-                    const processed = try processTypeDeclaration(alloc, decl, keep_comments);
-                    if (processed.len > 0) {
-                        if (result.items.len > 0) try result.append('\n');
-                        try result.appendSlice(processed);
-                    }
+                    try appendTypeDeclaration(&result, decl, keep_comments);
                 },
                 .enum_decl => {
                     // Fast path: text already has correct keywords → direct emit
@@ -1492,8 +1563,10 @@ fn processDeclarationsInternal(
 
     // Append null terminator so FFI callers get a C string without extra copy.
     // Returned slice length does NOT include the null byte.
+    // Arena callers (result_alloc == alloc) avoid toOwnedSlice()'s failed-resize full copy.
     const content_len = result.items.len;
     try result.append(0);
+    if (result_alloc.ptr == alloc.ptr) return result.items[0..content_len];
     const owned = try result.toOwnedSlice();
     return owned[0..content_len];
 }

@@ -80,7 +80,9 @@ pub const Scanner = struct {
     initializer_type_reader: ?initializer_types.Reader = null,
     jsx_reader: ?lexical.JsxReader = null,
     jsx_syntax: ?bool = null,
-    regex_cursor: ?lexical.RegexCursor = null,
+    regex_cursor: ?*lexical.RegexCursor = null,
+    last_trivia_end: usize = 0,
+    last_trivia_had_comment: bool = false,
 
     pub fn init(allocator: Allocator, source: []const u8, keep_comments: bool, isolated_declarations: bool) Scanner {
         // Pre-size declarations: avoid both mid-scan reallocs on dense files
@@ -105,7 +107,10 @@ pub const Scanner = struct {
     }
 
     pub fn deinit(self: *Scanner) void {
-        if (self.regex_cursor) |*cursor| cursor.deinit();
+        if (self.regex_cursor) |cursor| {
+            cursor.deinit();
+            self.allocator.destroy(cursor);
+        }
         if (self.jsx_reader) |*reader| reader.deinit();
         if (self.initializer_type_reader) |*reader| reader.deinit();
         if (self.source_tokens) |tokens| self.allocator.free(tokens);
@@ -180,18 +185,22 @@ pub const Scanner = struct {
 
     /// Skip whitespace and comments (line and block)
     pub fn skipWhitespaceAndComments(self: *Scanner) void {
-        var pos = self.pos;
+        const start = self.pos;
+        var pos = start;
         const len = self.len;
         if (pos >= len) return;
         const src = self.source;
         var c = src[pos];
         if (c != ch.CH_SPACE and c != ch.CH_TAB and c != ch.CH_LF and c != ch.CH_CR and c != ch.CH_SLASH) return;
 
+        var saw_comment = false;
         while (true) {
             while (c == ch.CH_SPACE or c == ch.CH_TAB or c == ch.CH_LF or c == ch.CH_CR) {
                 pos += 1;
                 if (pos >= len) {
                     self.pos = pos;
+                    self.last_trivia_had_comment = if (start == self.last_trivia_end) (self.last_trivia_had_comment or saw_comment) else saw_comment;
+                    self.last_trivia_end = pos;
                     return;
                 }
                 c = src[pos];
@@ -199,22 +208,28 @@ pub const Scanner = struct {
             if (c == ch.CH_SLASH and pos + 1 < len) {
                 const next = src[pos + 1];
                 if (next == ch.CH_SLASH) {
+                    saw_comment = true;
                     // Line comment — SIMD scan via indexOfChar.
                     pos = @min(ch.lineCommentEnd(src, pos + 2) + 1, len);
                     if (pos >= len) {
                         self.pos = pos;
+                        self.last_trivia_had_comment = true;
+                        self.last_trivia_end = pos;
                         return;
                     }
                     c = src[pos];
                     continue;
                 }
                 if (next == ch.CH_STAR) {
+                    saw_comment = true;
                     // Block comment — `*/` is two specific bytes; the SIMD
                     // first-byte scan in indexOf handles this efficiently.
                     if (ch.indexOf(src, "*/", pos + 2)) |e| {
                         pos = e + 2;
                         if (pos >= len) {
                             self.pos = pos;
+                            self.last_trivia_had_comment = true;
+                            self.last_trivia_end = pos;
                             return;
                         }
                         c = src[pos];
@@ -222,11 +237,17 @@ pub const Scanner = struct {
                     } else {
                         self.pending_error = error.InvalidContext;
                         self.pos = len;
+                        self.last_trivia_had_comment = true;
+                        self.last_trivia_end = len;
                         return;
                     }
                 }
             }
             self.pos = pos;
+            if (pos > start) {
+                self.last_trivia_had_comment = if (start == self.last_trivia_end) (self.last_trivia_had_comment or saw_comment) else saw_comment;
+                self.last_trivia_end = pos;
+            }
             return;
         }
     }
@@ -372,8 +393,12 @@ pub const Scanner = struct {
 
     /// Check if `/` at current pos starts a regex literal (not division).
     pub fn isRegexStart(self: *Scanner) bool {
-        if (self.regex_cursor == null) self.regex_cursor = .{};
-        return lexical.isRegexStartWithCursor(self.source, self.pos, &self.regex_cursor.?);
+        if (self.regex_cursor == null) {
+            const cursor = self.allocator.create(lexical.RegexCursor) catch return lexical.isRegexStart(self.source, self.pos);
+            cursor.* = .{};
+            self.regex_cursor = cursor;
+        }
+        return lexical.isRegexStartWithCursor(self.source, self.pos, self.regex_cursor.?);
     }
 
     /// Skip a regex literal /.../ including flags.
@@ -1049,9 +1074,9 @@ pub const Scanner = struct {
         }
     }
 
-    /// Return true when `using` at `self.pos` starts an ES2025 `using <ident> ...` binding (no line terminator).
-    pub fn isUsingBinding(self: *const Scanner) bool {
-        var p = self.pos + 5;
+    /// Return true when `using` at `start_pos` starts an ES2025 `using <ident> ...` binding (no line terminator).
+    fn isUsingBindingAt(self: *const Scanner, start_pos: usize) bool {
+        var p = start_pos + 5;
         var saw_ws = false;
         while (p < self.len) {
             const c = self.source[p];
@@ -1067,6 +1092,11 @@ pub const Scanner = struct {
             } else break;
         }
         return saw_ws and p < self.len and ch.isIdentStart(self.source[p]);
+    }
+
+    /// Return true when `using` at `self.pos` starts an ES2025 `using <ident> ...` binding (no line terminator).
+    pub fn isUsingBinding(self: *const Scanner) bool {
+        return self.isUsingBindingAt(self.pos);
     }
 
     /// Return true when `await` at `self.pos` is followed on the same line by `using <ident> ...`.
@@ -1088,9 +1118,7 @@ pub const Scanner = struct {
         }
         if (!saw_ws or p + 5 > self.len or !std.mem.eql(u8, self.source[p .. p + 5], "using")) return false;
         if (p + 5 < self.len and ch.isIdentChar(self.source[p + 5])) return false;
-        var probe = self.*;
-        probe.pos = p;
-        return probe.isUsingBinding();
+        return self.isUsingBindingAt(p);
     }
 
     /// Skip trailing `with { ... }` or `assert { ... }` import/export attributes.

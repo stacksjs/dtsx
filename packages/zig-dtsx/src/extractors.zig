@@ -55,6 +55,7 @@ fn lastIndexOfBlockCommentOpen(source: []const u8, end: usize) ?usize {
 /// Extract leading JSDoc/block/single-line comments before position
 pub fn extractLeadingComments(s: *Scanner, decl_start: usize) ?[]const []const u8 {
     if (!s.keep_comments or decl_start == 0) return null;
+    if (decl_start == s.last_trivia_end and !s.last_trivia_had_comment) return null;
 
     var p: isize = @as(isize, @intCast(decl_start)) - 1;
     while (p >= 0 and ch.isWhitespace(s.source[@intCast(p)])) p -= 1;
@@ -2641,11 +2642,18 @@ fn typeAliasLineBoundary(s: *Scanner, last_code_end: usize) bool {
             if (std.mem.eql(u8, word, prefix)) return false;
         }
     }
-    var next = s.*;
-    next.skipWhitespaceAndComments();
-    if (next.pos >= next.len) return true;
-    if (std.mem.indexOfScalar(u8, "|&[.<?:", next.source[next.pos]) != null) return false;
-    if (next.matchWord("extends") or next.matchWord("is") or std.mem.startsWith(u8, next.source[next.pos..], "=>")) return false;
+    const saved_pos = s.pos;
+    const saved_trivia_end = s.last_trivia_end;
+    const saved_trivia_comment = s.last_trivia_had_comment;
+    defer {
+        s.pos = saved_pos;
+        s.last_trivia_end = saved_trivia_end;
+        s.last_trivia_had_comment = saved_trivia_comment;
+    }
+    s.skipWhitespaceAndComments();
+    if (s.pos >= s.len) return true;
+    if (std.mem.indexOfScalar(u8, "|&[.<?:", s.source[s.pos]) != null) return false;
+    if (s.matchWord("extends") or s.matchWord("is") or std.mem.startsWith(u8, s.source[s.pos..], "=>")) return false;
     return true;
 }
 
