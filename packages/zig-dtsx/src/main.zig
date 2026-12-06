@@ -452,33 +452,46 @@ const WorkerCtx = struct {
     fresh_outdir: *std.atomic.Value(bool),
 };
 
-fn readProjectSource(alloc: std.mem.Allocator, input_dir_fd: c_int, input_name_z: [*:0]const u8) ![]const u8 {
-    return if (builtin.os.tag == .windows)
-        try readFile(alloc, std.mem.span(input_name_z))
-    else read_source: {
+/// Per-worker bump slab for direct-into-slab `read()` calls during Phase 1,
+/// avoiding per-file `c_allocator` contention and eliminating the stack-buffer
+/// memcpy for files < 64 KiB.
+const ReadBumpBuffer = struct {
+    arena: std.mem.Allocator,
+    slab: []u8 = &.{},
+    used: usize = 0,
+
+    const SLAB_SIZE: usize = 512 * 1024;
+    const DIRECT_READ_MIN_AVAIL: usize = 64 * 1024;
+
+    fn readSource(self: *ReadBumpBuffer, input_dir_fd: c_int, input_name_z: [*:0]const u8) ![]const u8 {
+        if (builtin.os.tag == .windows) {
+            return try readFile(self.arena, std.mem.span(input_name_z));
+        }
         const fd = c.openat(input_dir_fd, input_name_z, c.O_RDONLY);
         if (fd < 0) return error.InputReadFailure;
         var closed = false;
         defer if (!closed) {
             _ = c.close(fd);
         };
-        // Fast path: read up to 64 KB in a single read() syscall, saving 2 lseek()
-        // syscalls on >99% of TypeScript source files.
-        var stack_buf: [64 * 1024]u8 = undefined;
+
+        if (self.slab.len - self.used < DIRECT_READ_MIN_AVAIL) {
+            self.slab = try self.arena.alloc(u8, SLAB_SIZE);
+            self.used = 0;
+        }
+        const start_off = self.used;
+        const max_direct = self.slab.len - start_off;
         var total: usize = 0;
         var hit_eof = false;
-        while (total < stack_buf.len) {
-            const count = c.read(fd, @ptrCast(&stack_buf[total]), stack_buf.len - total);
+        while (total < max_direct) {
+            const count = c.read(fd, @ptrCast(self.slab.ptr + start_off + total), max_direct - total);
             if (count < 0) return error.InputReadFailure;
             if (count == 0) {
                 hit_eof = true;
                 break;
             }
             total += @as(usize, @intCast(count));
-            // Most regular files return the entire file on the first read when < 64 KB.
-            // Only loop to confirm EOF if the first read was smaller than the buffer.
-            if (total < stack_buf.len) {
-                const probe = c.read(fd, @ptrCast(&stack_buf[total]), stack_buf.len - total);
+            if (total < max_direct) {
+                const probe = c.read(fd, @ptrCast(self.slab.ptr + start_off + total), max_direct - total);
                 if (probe < 0) return error.InputReadFailure;
                 if (probe == 0) {
                     hit_eof = true;
@@ -488,22 +501,18 @@ fn readProjectSource(alloc: std.mem.Allocator, input_dir_fd: c_int, input_name_z
             }
         }
         if (hit_eof) {
-            const buf = try alloc.alloc(u8, total);
-            if (total > 0) @memcpy(buf, stack_buf[0..total]);
             const close_result = c.close(fd);
             closed = true;
-            if (close_result != 0) {
-                alloc.free(buf);
-                return error.InputReadFailure;
-            }
-            break :read_source buf;
+            if (close_result != 0) return error.InputReadFailure;
+            self.used = start_off + total;
+            return self.slab[start_off .. start_off + total];
         }
-        // Large file (>= 64 KB): seek to end to size exact buffer and read remainder.
+        // Very large file exceeding remaining slab space: seek and allocate exact buffer.
         const end_off = c.lseek(fd, 0, c.SEEK_END);
         if (end_off < 0 or c.lseek(fd, @intCast(total), c.SEEK_SET) < 0) return error.InputReadFailure;
         const size: usize = @intCast(end_off);
-        const buf = try alloc.alloc(u8, @max(size, total));
-        @memcpy(buf[0..total], stack_buf[0..total]);
+        const buf = try self.arena.alloc(u8, @max(size, total));
+        @memcpy(buf[0..total], self.slab[start_off .. start_off + total]);
         while (total < size) {
             const count = c.read(fd, @ptrCast(buf.ptr + total), size - total);
             if (count <= 0) return error.InputReadFailure;
@@ -512,9 +521,9 @@ fn readProjectSource(alloc: std.mem.Allocator, input_dir_fd: c_int, input_name_z
         const close_result = c.close(fd);
         closed = true;
         if (close_result != 0) return error.InputReadFailure;
-        break :read_source buf[0..total];
-    };
-}
+        return buf[0..total];
+    }
+};
 
 /// One checked file operation. Emission completes before the destination opens.
 /// This retains legacy direct publication; it is not a project transaction.
@@ -577,6 +586,7 @@ const ProjectWorkerCtx = struct {
     output_dir_fd: c_int,
     tasks: []FileTask,
     failures: []?anyerror,
+    source_arena: *std.heap.ArenaAllocator,
     read_next: *std.atomic.Value(usize),
     read_completed: *std.atomic.Value(usize),
     work_next: *std.atomic.Value(usize),
@@ -585,9 +595,12 @@ const ProjectWorkerCtx = struct {
     fresh_outdir: *std.atomic.Value(bool),
 };
 
-/// Sources outlive the workers and are released with the process, so they
-/// come from the thread-safe C allocator instead of the setup arena.
+/// Each worker reads files directly into its own thread-local bump arena (zero
+/// malloc lock contention and zero stack-to-heap memcpy), batch-updates
+/// `read_completed` once per chunk, and proceeds straight into Phase 2 on the
+/// same warm threads when no module augmentations or read failures occurred.
 fn projectWorkerFn(ctx: ProjectWorkerCtx) void {
+    var reader = ReadBumpBuffer{ .arena = ctx.source_arena.allocator() };
     var local_aug = false;
     const total = ctx.tasks.len;
     const batch_size: usize = 4;
@@ -596,18 +609,17 @@ fn projectWorkerFn(ctx: ProjectWorkerCtx) void {
         if (start >= total) break;
         const end = @min(start + batch_size, total);
         for (start..end) |idx| {
-            ctx.tasks[idx].source = readProjectSource(std.heap.c_allocator, ctx.input_dir_fd, ctx.tasks[idx].input_name_z) catch |err| {
+            ctx.tasks[idx].source = reader.readSource(ctx.input_dir_fd, ctx.tasks[idx].input_name_z) catch |err| {
                 ctx.failures[idx] = err;
                 ctx.any_read_failure.store(true, .monotonic);
-                _ = ctx.read_completed.fetchAdd(1, .release);
                 continue;
             };
             if (!local_aug and !ctx.has_potential_augmentation.load(.monotonic) and augmentation_graph.mayAugmentModule(ctx.tasks[idx].source)) {
                 local_aug = true;
                 ctx.has_potential_augmentation.store(true, .monotonic);
             }
-            _ = ctx.read_completed.fetchAdd(1, .release);
         }
+        _ = ctx.read_completed.fetchAdd(end - start, .release);
     }
     // Wait until every file has finished Phase 1 so augmentation & error flags are final.
     while (ctx.read_completed.load(.acquire) < total) {
@@ -717,26 +729,45 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
             };
         }
     } else {
+        // Pack all input/output NUL-terminated paths into one flat buffer instead of
+        // two arena allocations per file.
+        var total_path_bytes: usize = 0;
+        for (filenames) |filename| {
+            total_path_bytes += filename.len + 1 + (filename.len - 3) + 6;
+        }
+        const path_slab = try sa.alloc(u8, total_path_bytes);
+        var path_pos: usize = 0;
         for (filenames, 0..) |filename, idx| {
-            const name_z = try sa.dupeSentinel(u8, filename, 0);
+            const in_start = path_pos;
+            @memcpy(path_slab[path_pos .. path_pos + filename.len], filename);
+            path_slab[path_pos + filename.len] = 0;
+            path_pos += filename.len + 1;
+
             const stem = filename[0 .. filename.len - 3];
-            const out_buf = try sa.alloc(u8, stem.len + 6);
-            @memcpy(out_buf[0..stem.len], stem);
-            @memcpy(out_buf[stem.len .. stem.len + 5], ".d.ts");
-            out_buf[stem.len + 5] = 0;
+            const out_start = path_pos;
+            @memcpy(path_slab[path_pos .. path_pos + stem.len], stem);
+            @memcpy(path_slab[path_pos + stem.len .. path_pos + stem.len + 5], ".d.ts");
+            path_slab[path_pos + stem.len + 5] = 0;
+            path_pos += stem.len + 6;
+
             tasks[idx] = .{
-                .input_name_z = name_z.ptr,
-                .output_name_z = @ptrCast(out_buf.ptr),
+                .input_name_z = @ptrCast(path_slab.ptr + in_start),
+                .output_name_z = @ptrCast(path_slab.ptr + out_start),
                 .keep_comments = keep_comments,
                 .isolated_declarations = isolated_declarations,
             };
         }
     }
 
-    // Every source is read once in Phase 1. When no module augmentations or read
-    // failures exist (the common case), the same warm worker threads immediately
-    // run Phase 2 emission & write without spawning a second thread pool.
+    // Every source is read once in Phase 1 into worker-local bump arenas. When no
+    // module augmentations or read failures exist (the common case), the same warm
+    // worker threads immediately run Phase 2 emission & write without spawning a
+    // second thread pool.
     const thread_count = projectThreadCount(filenames.len);
+    const worker_source_arenas = try sa.alloc(std.heap.ArenaAllocator, thread_count);
+    for (worker_source_arenas) |*arena| arena.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer for (worker_source_arenas) |*arena| arena.deinit();
+
     var has_potential_augmentation = std.atomic.Value(bool).init(false);
     var any_read_failure = std.atomic.Value(bool).init(false);
     var fresh_outdir = std.atomic.Value(bool).init(true);
@@ -745,12 +776,13 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
         var read_completed = std.atomic.Value(usize).init(0);
         var work_next = std.atomic.Value(usize).init(0);
         const project_contexts = try sa.alloc(ProjectWorkerCtx, thread_count);
-        for (project_contexts) |*ctx| {
+        for (project_contexts, 0..) |*ctx, ti| {
             ctx.* = .{
                 .input_dir_fd = input_dir_fd,
                 .output_dir_fd = output_dir_fd,
                 .tasks = tasks,
                 .failures = failures,
+                .source_arena = &worker_source_arenas[ti],
                 .read_next = &read_next,
                 .read_completed = &read_completed,
                 .work_next = &work_next,

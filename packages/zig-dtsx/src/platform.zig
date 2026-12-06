@@ -73,9 +73,10 @@ pub const CrashReporter = struct {
 extern "c" fn sysconf(name: c_int) c_long;
 extern "c" fn realpath(noalias path: [*:0]const u8, noalias resolved: ?[*]u8) ?[*:0]u8;
 
-/// Stack given to each worker, the standard library's own default: inference
-/// recurses through nested expressions, and libc's 512 KiB default is small.
-const worker_stack_size = 16 * 1024 * 1024;
+/// Stack given to each worker: inference recurses through nested expressions,
+/// so libc's 512 KiB default is small, while 4 MiB keeps virtual memory setup
+/// fast across many worker threads.
+const worker_stack_size = 4 * 1024 * 1024;
 
 /// `_SC_NPROCESSORS_ONLN` from Darwin's <unistd.h>.
 const darwin_sc_nprocessors_onln: c_int = 58;
