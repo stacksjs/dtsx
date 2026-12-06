@@ -30,20 +30,19 @@ function platformSlug(): string | null {
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-const outLenBuffer = new BigUint64Array(1)
-const outLenBufferIsolated = new BigUint64Array(1)
+// Back scalar FFI out-parameters by an external non-moving Buffer so JSC GC
+// can never relocate them as inline FastTypedArrays.
+const outMeta = Buffer.allocUnsafe(64)
+const outLenBuffer = new BigUint64Array(outMeta.buffer, outMeta.byteOffset, 1)
+const outLenBufferIsolated = new BigUint64Array(outMeta.buffer, outMeta.byteOffset + 8, 1)
 // Reused out-parameters for the checked entrypoint (calls are synchronous).
-const checkedLength = new BigUint64Array(1)
-const checkedStatus = new Uint32Array(1)
+const checkedLength = new BigUint64Array(outMeta.buffer, outMeta.byteOffset + 16, 1)
+const checkedStatus = new Uint32Array(outMeta.buffer, outMeta.byteOffset + 24, 1)
 
 // Pre-allocated input/output buffers; grow only when needed.
 // Avoids per-call Uint8Array allocation and eliminates the second free_result FFI call.
 let inputBuf = Buffer.allocUnsafe(4 * 1024 * 1024) // 4 MB initial
 let outputBuf = Buffer.allocUnsafe(256 * 1024) // 256 KB initial
-let inputPtr = ptr(inputBuf)
-let outputPtr = ptr(outputBuf)
-const checkedLenPtr = ptr(checkedLength)
-const checkedStatusPtr = ptr(checkedStatus)
 const hasUtf8Slice = typeof (outputBuf as any).utf8Slice === 'function'
 const hasUtf8Write = typeof (inputBuf as any).utf8Write === 'function'
 
@@ -235,15 +234,14 @@ export function processSourceWithContext(sourceCode: string, context: SourceEmis
   const maxBytes = sourceCode.length * 3
   if (maxBytes > inputBuf.length) {
     inputBuf = Buffer.allocUnsafe(maxBytes)
-    inputPtr = ptr(inputBuf)
   }
   const written = hasUtf8Write ? (inputBuf as any).utf8Write(sourceCode, 0) : encoder.encodeInto(sourceCode, inputBuf).written
   const serializedContext = JSON.stringify(context)
   if (typeof serializedContext !== 'string') throw new Error('Invalid native emission context')
   const contextBytes = encoder.encode(serializedContext)
   const result = contextLib.symbols.process_source_with_context_v1(
-    inputPtr, written, keepComments, isolatedDeclarations,
-    ptr(contextBytes), contextBytes.length, checkedLenPtr, checkedStatusPtr,
+    inputBuf, written, keepComments, isolatedDeclarations,
+    contextBytes, contextBytes.length, checkedLength, checkedStatus,
   )
   if (checkedStatus[0] !== 0) {
     if (result) free_result(result, Number(checkedLength[0]))
@@ -266,14 +264,13 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
   const maxBytes = sourceCode.length * 3 // UTF-8 worst case
   if (maxBytes > inputBuf.length) {
     inputBuf = Buffer.allocUnsafe(maxBytes)
-    inputPtr = ptr(inputBuf)
   }
   const written = hasUtf8Write ? (inputBuf as any).utf8Write(sourceCode, 0) : encoder.encodeInto(sourceCode, inputBuf).written
 
   if (intoV2Lib) {
     const overflow = intoV2Lib.symbols.process_source_into_v2(
-      inputPtr, written, keepComments, isolatedDeclarations, -1,
-      outputPtr, outputBuf.length, checkedLenPtr, checkedStatusPtr,
+      inputBuf, written, keepComments, isolatedDeclarations, -1,
+      outputBuf, outputBuf.length, checkedLength, checkedStatus,
     )
     const length = Number(checkedLength[0])
     if (checkedStatus[0] !== 0) {
@@ -284,7 +281,6 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
       const text = readResult(overflow, length)
       if (length > outputBuf.length) {
         outputBuf = Buffer.allocUnsafe(length * 2)
-        outputPtr = ptr(outputBuf)
       }
       return text
     }
@@ -292,7 +288,7 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
   }
 
   if (checkedLib) {
-    const result = checkedLib.symbols.process_source_checked_v1(inputPtr, written, keepComments, isolatedDeclarations, checkedLenPtr, checkedStatusPtr)
+    const result = checkedLib.symbols.process_source_checked_v1(inputBuf, written, keepComments, isolatedDeclarations, checkedLength, checkedStatus)
     const length = Number(checkedLength[0])
     if (checkedStatus[0] !== 0) {
       if (result) free_result(result, length)
@@ -350,9 +346,8 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
   }
   if (totalMaxBytes > inputBuf.length) {
     inputBuf = Buffer.allocUnsafe(totalMaxBytes)
-    inputPtr = ptr(inputBuf)
   }
-  const basePtr = BigInt(inputPtr)
+  const basePtr = BigInt(ptr(inputBuf))
   const inputPtrsArray = new BigUint64Array(count)
   const inputLensArray = new BigUint64Array(count)
   let offset = 0
@@ -377,12 +372,12 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
   // Call batch API
   if (checkedBatchLib) {
     checkedBatchLib.symbols.process_batch_checked_v1(
-      ptr(inputPtrsArray), ptr(inputLensArray), count, keepComments,
-      ptr(outPtrsArray), ptr(outLensArray), threadCount, ptr(outStatuses),
+      inputPtrsArray, inputLensArray, count, keepComments,
+      outPtrsArray, outLensArray, threadCount, outStatuses,
     )
   }
   else {
-    _process_batch(ptr(inputPtrsArray), ptr(inputLensArray), count, keepComments, ptr(outPtrsArray), ptr(outLensArray), threadCount)
+    _process_batch(inputPtrsArray, inputLensArray, count, keepComments, outPtrsArray, outLensArray, threadCount)
   }
 
   // Read results
@@ -398,7 +393,7 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
     return results
   }
   finally {
-    _free_batch_results(ptr(outPtrsArray), ptr(outLensArray), count)
+    _free_batch_results(outPtrsArray, outLensArray, count)
   }
 }
 

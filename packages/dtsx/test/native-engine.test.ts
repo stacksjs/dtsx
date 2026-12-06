@@ -34,6 +34,14 @@ describe.skipIf(!nativeEngineAvailable())('SDK native engine', () => {
     expect(processSource(unterminated, 'rejected.ts')).toBe(processSourceWithTypeScriptEngine(unterminated, 'rejected.ts'))
   })
 
+  test('FFI status out-parameters stay valid across heavy GC cycles', () => {
+    for (let i = 0; i < 2000; i++) {
+      expect(emitWithNativeEngine(`export const v${i} = ${i}`, { keepComments: true, isolatedDeclarations: false, sourceFile: `gc${i}.ts` })).toBe(`export declare const v${i}: ${i};`)
+      if (i % 400 === 0) Bun.gc(true)
+    }
+    expect(emitWithNativeEngine('export const a = `unterminated', { keepComments: true, isolatedDeclarations: false })).toBeNull()
+  })
+
   test('passes inference sources through the context ABI', () => {
     const source = `import { make } from './make'\nexport const made = make(1)`
     const output = emitWithNativeEngine(source, {

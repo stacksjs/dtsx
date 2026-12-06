@@ -19,9 +19,9 @@ import { fileURLToPath } from 'node:url'
 interface NativeLibrary {
   checked: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   checkedV2: ((source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown) | null
-  intoV2: ((sourcePtr: number, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outBufPtr: number, outBufCap: number, outLenPtr: number, outStatusPtr: number) => unknown) | null
-  batchV2: ((inputPtrs: number, inputLens: number, count: number, keepComments: boolean, isolated: boolean, jsxModes: number, outPtrs: number, outLens: number, threadCount: number, outStatuses: number) => void) | null
-  freeBatch: ((outPtrs: number, outLens: number, count: number) => void) | null
+  intoV2: ((source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, jsxSyntax: number, outBuf: Uint8Array, outBufCap: number, outLen: BigUint64Array, outStatus: Uint32Array) => unknown) | null
+  batchV2: ((inputPtrs: BigUint64Array, inputLens: BigUint64Array, count: number, keepComments: boolean, isolated: boolean, jsxModes: Int8Array, outPtrs: BigUint64Array, outLens: BigUint64Array, threadCount: number, outStatuses: Uint32Array) => void) | null
+  freeBatch: ((outPtrs: BigUint64Array, outLens: BigUint64Array, count: number) => void) | null
   ptrOf: (buf: Uint8Array | Int8Array | BigUint64Array | Uint32Array) => number
   contextual: (source: Uint8Array, length: number, keepComments: boolean, isolated: boolean, context: Uint8Array, contextLength: number, outLength: BigUint64Array, outStatus: Uint32Array) => unknown
   read: (result: unknown, length: number) => string
@@ -218,12 +218,6 @@ function load(): NativeLibrary | null {
 function library(): NativeLibrary | null {
   if (loaded === undefined) {
     loaded = load()
-    if (loaded) {
-      inputPtr = loaded.ptrOf(input)
-      outputPtr = loaded.ptrOf(outputBuf)
-      outLengthPtr = loaded.ptrOf(outLength)
-      outStatusPtr = loaded.ptrOf(outStatus)
-    }
   }
   return loaded
 }
@@ -239,12 +233,11 @@ export function nativeEngineAvailable(engine?: DeclarationEngine): boolean {
 const encoder = new TextEncoder()
 let input = Buffer.allocUnsafe(1024 * 1024)
 let outputBuf = Buffer.allocUnsafe(256 * 1024)
-const outLength = new BigUint64Array(1)
-const outStatus = new Uint32Array(1)
-let inputPtr = 0
-let outputPtr = 0
-let outLengthPtr = 0
-let outStatusPtr = 0
+// Back scalar FFI out-parameters by an external non-moving Buffer so JSC GC
+// can never relocate them as inline FastTypedArrays.
+const outMeta = Buffer.allocUnsafe(64)
+const outLength = new BigUint64Array(outMeta.buffer, outMeta.byteOffset, 1)
+const outStatus = new Uint32Array(outMeta.buffer, outMeta.byteOffset + 8, 1)
 const hasUtf8Slice = typeof (outputBuf as any).utf8Slice === 'function'
 const hasUtf8Write = typeof (input as any).utf8Write === 'function'
 
@@ -270,7 +263,6 @@ export function emitNativeSourceFast(
   const maxBytes = source.length * 3
   if (maxBytes > input.length) {
     input = Buffer.allocUnsafe(maxBytes)
-    inputPtr = native.ptrOf(input)
   }
   const written = hasUtf8Write ? (input as any).utf8Write(source, 0) : encoder.encodeInto(source, input).written
   if (native.intoV2) {
@@ -278,8 +270,8 @@ export function emitNativeSourceFast(
       ? -1
       : (sourceFile.endsWith('.tsx') || sourceFile.endsWith('.jsx') ? 1 : 0)
     const overflow = native.intoV2(
-      inputPtr, written, keepComments, isolatedDeclarations, jsxSyntax,
-      outputPtr, outputBuf.length, outLengthPtr, outStatusPtr,
+      input, written, keepComments, isolatedDeclarations, jsxSyntax,
+      outputBuf, outputBuf.length, outLength, outStatus,
     )
     const length = Number(outLength[0])
     if (outStatus[0] !== 0) {
@@ -290,7 +282,6 @@ export function emitNativeSourceFast(
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
         outputBuf = Buffer.allocUnsafe(length * 2)
-        outputPtr = native.ptrOf(outputBuf)
       }
       return text
     }
@@ -310,7 +301,6 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
   if (!native) return null
   if (source.length * 3 > input.length) {
     input = Buffer.allocUnsafe(source.length * 3)
-    inputPtr = native.ptrOf(input)
   }
   const written = hasUtf8Write ? (input as any).utf8Write(source, 0) : encoder.encodeInto(source, input).written
   const hasRichContext = (options.inferenceSources?.size ?? 0) > 0 || (options.augmentationImports?.size ?? 0) > 0
@@ -319,8 +309,8 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
       ? -1
       : (options.sourceFile.endsWith('.tsx') || options.sourceFile.endsWith('.jsx') ? 1 : 0)
     const overflow = native.intoV2(
-      inputPtr, written, options.keepComments, options.isolatedDeclarations, jsxSyntax,
-      outputPtr, outputBuf.length, outLengthPtr, outStatusPtr,
+      input, written, options.keepComments, options.isolatedDeclarations, jsxSyntax,
+      outputBuf, outputBuf.length, outLength, outStatus,
     )
     const length = Number(outLength[0])
     if (outStatus[0] !== 0) {
@@ -331,7 +321,6 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
         outputBuf = Buffer.allocUnsafe(length * 2)
-        outputPtr = native.ptrOf(outputBuf)
       }
       return text
     }
@@ -392,10 +381,9 @@ export function emitBatchWithNativeEngine(
   }
   if (totalMaxBytes > input.length) {
     input = Buffer.allocUnsafe(totalMaxBytes)
-    inputPtr = native.ptrOf(input)
   }
 
-  const basePtr = BigInt(inputPtr)
+  const basePtr = BigInt(native.ptrOf(input))
   const inputPtrs = new BigUint64Array(count)
   const inputLens = new BigUint64Array(count)
   const jsxModes = new Int8Array(count)
@@ -419,20 +407,18 @@ export function emitBatchWithNativeEngine(
   const outPtrs = new BigUint64Array(count)
   const outLens = new BigUint64Array(count)
   const outStatuses = new Uint32Array(count)
-  const outPtrsPtr = native.ptrOf(outPtrs)
-  const outLensPtr = native.ptrOf(outLens)
 
   native.batchV2(
-    native.ptrOf(inputPtrs),
-    native.ptrOf(inputLens),
+    inputPtrs,
+    inputLens,
     count,
     options.keepComments,
     options.isolatedDeclarations,
-    native.ptrOf(jsxModes),
-    outPtrsPtr,
-    outLensPtr,
+    jsxModes,
+    outPtrs,
+    outLens,
     options.threadCount ?? 0,
-    native.ptrOf(outStatuses),
+    outStatuses,
   )
 
   try {
@@ -448,6 +434,6 @@ export function emitBatchWithNativeEngine(
     return results
   }
   finally {
-    native.freeBatch(outPtrsPtr, outLensPtr, count)
+    native.freeBatch(outPtrs, outLens, count)
   }
 }

@@ -131,6 +131,13 @@ describeIf('native and TypeScript engine parity', () => {
     expect(native).toBe(expected)
   })
 
+  test('generic arrow JSX components with nested closing tags return JSX.Element in both engines', () => {
+    const source = `export interface CollectionProps<T> { items: T[] }\nexport const Collection = <T,>({ items }: CollectionProps<T>) => (\n  <ul>{items.map(item => <li>{String(item)}</li>)}</ul>\n)`
+    const expected = `export declare const Collection: <T,>({ items }: CollectionProps<T>) => JSX.Element;\nexport declare interface CollectionProps<T> { items: T[] }`
+    expect(processSourceWithTypeScriptEngine(source, 'parity.tsx', true, ['bun'], false).trim()).toBe(expected)
+    expect(processSource(source, true, false).trim()).toBe(expected)
+  })
+
   test('every pinned declaration file parses', () => {
     const transpiler = new Bun.Transpiler({ loader: 'ts' })
     for (const [name, , , expected] of cases) {
