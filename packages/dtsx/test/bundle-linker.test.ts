@@ -102,4 +102,52 @@ describe('linkBundle', () => {
     expect(result.content).toContain('as "my-ns"')
     expect(result.content).toContain('as "my-a"')
   })
+
+  it('preserves enum member names, optional generic methods, quoted external names, multiline type continuations, and local export type', () => {
+    const stmts = splitTopLevelStatements([
+      'export type Union = string |',
+      'number;',
+      'export type Cond<T> = T extends string ?',
+      'number :',
+      'boolean;',
+    ].join('\n'))
+    expect(stmts.map(s => s.text)).toEqual([
+      'export type Union = string |\nnumber;',
+      'export type Cond<T> = T extends string ?\nnumber :\nboolean;',
+    ])
+
+    const a = '/proj/src/a.ts'
+    const b = '/proj/src/b.ts'
+    const c = '/proj/src/c.ts'
+    const entry = '/proj/src/index.ts'
+    const dts = new Map([
+      [a, 'export declare interface Foo { a: number }'],
+      [b, [
+        'export declare interface Foo { b: string }',
+        'export declare enum Status { Foo = "foo", Bar = "bar" }',
+        'export declare interface Api { Foo?<T>(x: T): Foo }',
+      ].join('\n')],
+      [c, [
+        'import { "foo-bar" as fooBar, type "baz-qux" as BazQux } from \'ext-pkg\';',
+        'export declare const x: typeof fooBar;',
+        'export type Y = BazQux;',
+        'export { fooBar };',
+      ].join('\n')],
+      [entry, [
+        'import { OnlyType } from \'ext-type\';',
+        'export type { OnlyType };',
+        'export { Foo } from \'./a\';',
+        'export { Status, Api } from \'./b\';',
+        'export { x, Y, fooBar } from \'./c\';',
+      ].join('\n')],
+    ])
+    const result = linkBundle(entry, [entry, a, b, c], dts, { cwd: '/proj' })
+    expect(result.content).toContain('Foo = "foo"')
+    expect(result.content).toContain('Foo?<T>(x: T): Foo_1')
+    expect(result.content).toContain('"foo-bar" as')
+    expect(result.content).toContain('"baz-qux" as')
+    expect(result.content).toContain('export type { OnlyType } from \'ext-type\';')
+    expect(result.content).not.toContain('import { OnlyType } from \'ext-type\';')
+    expect(() => new Bun.Transpiler({ loader: 'ts' }).transformSync(result.content)).not.toThrow()
+  })
 })

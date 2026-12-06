@@ -21,7 +21,7 @@ import { dirname, extname, join, relative, resolve } from 'node:path'
 import { isExternalModuleSource } from './declaration-references'
 import { scanAmbientDeclarationMembers } from './extractor/scanner'
 import { resolveRelativeSpecifier } from './module-graph'
-import { decodeStringLiteral, tokenizeDeclarationSyntax } from './module-references'
+import { decodeStringLiteral, quoteModuleSpecifier, tokenizeDeclarationSyntax } from './module-references'
 import { parseImportDetailed } from './processor/imports'
 
 export interface LinkBundleOptions {
@@ -67,6 +67,8 @@ interface ModuleInfo {
   imports: Map<string, { specifier: string, imported: string, isTypeOnly: boolean }>
   /** Exported name -> local name, for `export <decl>`, `export { a as b }` and `export default X` */
   localExports: Map<string, string>
+  /** Subset of `localExports` exported via `export type { ... }` or `export { type ... }` */
+  localExportTypeOnly: Set<string>
   /** `export { a as b } from 'x'` */
   namedReExports: Array<{ specifier: string, imported: string, exported: string, isTypeOnly: boolean }>
   /** `export * from 'x'` */
@@ -212,7 +214,7 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
       continue
     }
     if (depth === 0 && c === 10 /* \n */) {
-      if (i + 1 < n && isStmtStartChar(text.charCodeAt(i + 1))) flush(i + 1)
+      if (i + 1 < n && isStmtStartChar(text.charCodeAt(i + 1)) && !endsWithContinuation(text, i)) flush(i + 1)
       i++
       continue
     }
@@ -220,6 +222,33 @@ export function splitTopLevelStatements(text: string): DeclarationStatement[] {
   }
   flush(n)
   return statements
+}
+
+const STMT_CONTINUATION_WORDS = new Set(['extends', 'keyof', 'typeof', 'infer', 'readonly', 'is', 'asserts', 'unique', 'in', 'new'])
+
+function endsWithContinuation(text: string, nlPos: number): boolean {
+  let j = nlPos - 1
+  while (j >= 0 && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9 || text.charCodeAt(j) === 13)) j--
+  if (j < 0) return false
+  const ch = text.charCodeAt(j)
+  if (ch === 124 /* | */ || ch === 38 /* & */ || ch === 63 /* ? */ || ch === 58 /* : */
+    || ch === 61 /* = */ || ch === 44 /* , */ || ch === 46 /* . */ || ch === 43 /* + */
+    || ch === 45 /* - */ || ch === 60 /* < */) {
+    return true
+  }
+  if (ch === 62 /* > */ && j > 0 && text.charCodeAt(j - 1) === 61 /* = */) return true
+  if (isIdentPartCode(ch)) {
+    let wStart = j
+    while (wStart > 0 && isIdentPartCode(text.charCodeAt(wStart - 1))) wStart--
+    if (STMT_CONTINUATION_WORDS.has(text.slice(wStart, j + 1))) return true
+  }
+  return false
+}
+
+function formatModuleExportName(name: string): string {
+  if (/^[\w$]+$/.test(name)) return name
+  if (name.length >= 2 && ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith('\'') && name.endsWith('\'')))) return name
+  return quoteModuleSpecifier(name, '"')
 }
 
 function isCommentOnly(chunk: string): boolean {
@@ -289,6 +318,7 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
     declared: new Set(),
     imports: new Map(),
     localExports: new Map(),
+    localExportTypeOnly: new Set(),
     namedReExports: [],
     starReExports: [],
     namespaceReExports: [],
@@ -380,7 +410,10 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
         }
         match = text.match(/^export\s+(type\s+)?\{([\s\S]*)\}$/)
         if (match) {
-          for (const spec of parseSpecifierList(match[2], Boolean(match[1]))) info.localExports.set(spec.exported, spec.local)
+          for (const spec of parseSpecifierList(match[2], Boolean(match[1]))) {
+            info.localExports.set(spec.exported, spec.local)
+            if (spec.isTypeOnly) info.localExportTypeOnly.add(spec.exported)
+          }
           continue
         }
         match = text.match(/^export\s+default\s+([\w$]+)$/)
@@ -600,7 +633,9 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
   let lastNonNewline = 59 // ';'
   let atMemberStart = true
   let prevWasAsserts = false
+  let sawEnumHeader = false
   const containers: number[] = []
+  const containerIsEnum: boolean[] = []
   while (i < n) {
     if (literalEnds !== undefined) {
       const literalEnd = literalEnds.get(i)
@@ -648,11 +683,14 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
       const word = text.slice(i, j)
       const replacement = renames.get(word)
       const container = containers.length > 0 ? containers[containers.length - 1] : 0
+      const inEnum = containerIsEnum.length > 0 && containerIsEnum[containerIsEnum.length - 1]
       const isModifierPos: boolean = atMemberStart && MEMBER_MODIFIERS.has(word)
+      if (word === 'enum') sawEnumHeader = true
       if (replacement !== undefined && lastSignificant !== 46 /* '.' */ && !shadowed?.has(i)) {
         let k = j
         while (k < n && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9)) k++
         const kc = text.charCodeAt(k)
+        const isEnumMember = atMemberStart && inEnum
         const isPropOrParamKey = atMemberStart
           && (kc === 58 /* ':' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 58))
         const isFollowedByIs = kc === 105 /* i */ && k + 1 < n && text.charCodeAt(k + 1) === 115 /* s */
@@ -660,13 +698,13 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
         const isTypePredicateParam = prevWasAsserts
           || ((lastSignificant === 58 /* ':' */ || lastSignificant === 62 /* '>' */) && isFollowedByIs)
         let isMethodName = false
-        if (atMemberStart && container === 123 /* '{' */) {
+        if (atMemberStart && container === 123 /* '{' */ && !inEnum) {
           if (kc === 40 /* '(' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 40)) {
             isMethodName = true
           }
-          else if (kc === 60 /* '<' */) {
+          else if (kc === 60 /* '<' */ || (kc === 63 /* '?' */ && text.charCodeAt(k + 1) === 60)) {
             let depth = 1
-            let m = k + 1
+            let m = kc === 60 ? k + 1 : k + 2
             while (m < n && depth > 0) {
               const mc = text.charCodeAt(m)
               if (mc === 60) depth++
@@ -677,7 +715,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
             if (depth === 0 && text.charCodeAt(m) === 40 /* '(' */) isMethodName = true
           }
         }
-        if (!isPropOrParamKey && !isMethodName && !isTypePredicateParam) {
+        if (!isEnumMember && !isPropOrParamKey && !isMethodName && !isTypePredicateParam) {
           out += text.slice(chunkStart, i) + replacement
           chunkStart = j
         }
@@ -691,6 +729,8 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
     }
     if (code === 123 /* '{' */ || code === 40 /* '(' */ || code === 91 /* '[' */) {
       containers.push(code)
+      containerIsEnum.push(code === 123 && sawEnumHeader)
+      if (code === 123) sawEnumHeader = false
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = code === 123 || code === 40
@@ -698,6 +738,7 @@ export function renameIdentifiers(text: string, renames: Map<string, string>): s
     }
     else if (code === 125 /* '}' */ || code === 41 /* ')' */ || code === 93 /* ']' */) {
       if (containers.length > 0) containers.pop()
+      if (containerIsEnum.length > 0) containerIsEnum.pop()
       lastSignificant = code
       lastNonNewline = code
       atMemberStart = code === 125
@@ -880,7 +921,13 @@ export function linkBundle(
 
     for (const [exported, local] of info.localExports) {
       const binding = resolveLocal(info, local)
-      if (binding) result.set(exported, binding)
+      if (!binding) continue
+      if (info.localExportTypeOnly.has(exported) && (binding.kind === 'external' || binding.kind === 'external-namespace')) {
+        result.set(exported, { ...binding, isTypeOnly: true })
+      }
+      else {
+        result.set(exported, binding)
+      }
     }
     for (const reExport of info.namedReExports) {
       const binding = resolveImport(info, reExport.specifier, reExport.imported, reExport.isTypeOnly)
@@ -960,7 +1007,8 @@ export function linkBundle(
     const members: string[] = []
     for (const [exported, binding] of exportsOf(file)) {
       const local = bindingName(binding, exported === 'default' ? '_default' : exported)
-      members.push(local === exported ? exported : `${local} as ${exported}`)
+      const fmtExported = formatModuleExportName(exported)
+      members.push(local === fmtExported ? fmtExported : `${local} as ${fmtExported}`)
     }
     if (externalStars.get(file)?.size) {
       warnings.push(`${relative(options.cwd, file)}: 'export * from' an external module cannot be expressed inside namespace '${name}'`)
@@ -979,12 +1027,15 @@ export function linkBundle(
     for (const [name, bundleName] of bundleNames.get(file)!) {
       if (name !== bundleName) renames.set(name, bundleName)
     }
-    for (const [local, imported] of info.imports) {
-      if (info.declared.has(local)) continue
-      const binding = resolveImport(info, imported.specifier, imported.imported, imported.isTypeOnly)
-      if (!binding) continue
-      const target = bindingName(binding, local)
-      if (target !== local) renames.set(local, target)
+    const hasBodyContent = info.declarations.length > 0 || info.verbatim.length > 0 || info.augmentations.length > 0
+    if (hasBodyContent) {
+      for (const [local, imported] of info.imports) {
+        if (info.declared.has(local)) continue
+        const binding = resolveImport(info, imported.specifier, imported.imported, imported.isTypeOnly)
+        if (!binding) continue
+        const target = bindingName(binding, local)
+        if (target !== local) renames.set(local, target)
+      }
     }
 
     const lines: string[] = []
@@ -1035,18 +1086,20 @@ export function linkBundle(
   const clause: string[] = []
   const externalReExports: string[] = []
   for (const [exported, binding] of entryExports) {
+    const fmtExported = formatModuleExportName(exported)
     if (binding.kind === 'external') {
       const kw = binding.isTypeOnly ? 'export type' : 'export'
-      externalReExports.push(`${kw} { ${binding.imported === exported ? exported : `${binding.imported} as ${exported}`} } from '${binding.source}';`)
+      const fmtImported = formatModuleExportName(binding.imported)
+      externalReExports.push(`${kw} { ${binding.imported === exported ? fmtExported : `${fmtImported} as ${fmtExported}`} } from '${binding.source}';`)
       continue
     }
     if (binding.kind === 'external-namespace') {
       const kw = binding.isTypeOnly ? 'export type' : 'export'
-      externalReExports.push(`${kw} * as ${exported} from '${binding.source}';`)
+      externalReExports.push(`${kw} * as ${fmtExported} from '${binding.source}';`)
       continue
     }
     const local = bindingName(binding, exported === 'default' ? '_default' : exported)
-    clause.push(local === exported ? exported : `${local} as ${exported}`)
+    clause.push(local === fmtExported ? fmtExported : `${local} as ${fmtExported}`)
   }
   for (const [source, isTypeOnly] of externalStars.get(entry) ?? []) {
     externalReExports.push(`${isTypeOnly ? 'export type' : 'export'} * from '${source}';`)
@@ -1060,7 +1113,10 @@ export function linkBundle(
     importsBySource.set(source, group)
     if (imported === '*') group.namespaces.push(entryInfo)
     else if (imported === 'default') group.defaults.push(entryInfo)
-    else group.named.push({ text: imported === entryInfo.local ? entryInfo.local : `${imported} as ${entryInfo.local}`, isTypeOnly: entryInfo.isTypeOnly })
+    else {
+      const fmtImported = formatModuleExportName(imported)
+      group.named.push({ text: imported === entryInfo.local && fmtImported === entryInfo.local ? entryInfo.local : `${fmtImported} as ${entryInfo.local}`, isTypeOnly: entryInfo.isTypeOnly })
+    }
   }
   const importLines: string[] = []
   for (const [source, group] of [...importsBySource].sort(([a], [b]) => a.localeCompare(b))) {
