@@ -16,7 +16,7 @@ import { decodeStringLiteral, parseImportEquals, scanModuleReferences, sourceSyn
 import { isBigIntLiteral } from '../numeric-literals'
 import { defaultedObjectBinding, defaultedObjectBindingParameter, normalizeDefaultParameterOrder } from '../parameters'
 import { extractAllImportedItems } from '../processor/imports'
-import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, isRegexLiteral, isValidTopLevelTypeTail, leadingSourceComments, numericLiteralType } from '../processor/type-inference'
+import { classFieldDefaultDoc, extractSatisfiesType, indentNestedType, inferCallType, inferFunctionBodyReturnType, inferFunctionType, inferGeneratorBodyReturnType, inferNarrowType, inferNewExpressionType, isFunctionExpression, isNumericLiteral, isRegexLiteral, isValidTopLevelTypeTail, leadingSourceComments, numericLiteralType, stripTrailingAsConst } from '../processor/type-inference'
 import { createReturnTypeScope } from '../return-type-scope'
 import { inferDeclarationCallTypes, inferDeclarationValueAliases } from '../value-inference'
 
@@ -2272,7 +2272,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   function inferTypeFromDefault(value: string): string {
     const v = value.trim()
     if (!v) return 'unknown'
-    if (v.endsWith(' as const') && !isFunctionExpression(v))
+    if (stripTrailingAsConst(v) !== null && !isFunctionExpression(v))
       return inferNarrowType(v, true, false, 0)
     const known = knownExpressionType(v)
     if (known) return known
@@ -2305,6 +2305,22 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         i = findQuotedValueEnd(text, i, c) - 1
         continue
       }
+      if (c === CH_SLASH && text.charCodeAt(i + 1) === CH_SLASH) {
+        const nl = text.indexOf('\n', i + 2)
+        if (nl === -1) break
+        i = nl
+        continue
+      }
+      if (c === CH_SLASH && text.charCodeAt(i + 1) === CH_STAR) {
+        const end = text.indexOf('*/', i + 2)
+        if (end === -1) break
+        i = end + 1
+        continue
+      }
+      if (c === CH_SLASH && open !== CH_LANGLE && isRegexStartAt(text, i)) {
+        i = skipRegexLiteral(text, i) - 1
+        continue
+      }
       if (c === open) depth++
       else if (c === close) {
         depth--
@@ -2319,8 +2335,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     let v = value.trim()
     // `x as const` narrows to the literal type of `x` — strip the assertion
     // and infer from the underlying value (e.g. `'threads' as const` → "threads").
-    if (v.endsWith('as const'))
-      v = v.slice(0, -8).trim()
+    const strippedAsConst = stripTrailingAsConst(v)
+    if (strippedAsConst !== null)
+      v = strippedAsConst
     if (v === 'true' || v === 'false')
       return v
     if (isNumericLiteral(v) || isBigIntLiteral(v))
@@ -2448,9 +2465,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   /** Extract type from `as Type` assertion in initializer */
   function extractAssertion(initText: string): string | null {
-    if (initText.endsWith('as const'))
+    if (stripTrailingAsConst(initText) !== null)
       return null
-    if (!initText.includes(' as '))
+    if (!initText.includes('as'))
       return null
     // Find last ' as ' at depth 0 (not nested inside brackets/braces/parens, strings, comments, or regexes)
     let depth = 0
@@ -2495,7 +2512,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           if (ch === 58 /* : */ || ch === 44 /* , */ || ch === 124 /* | */ || ch === 38 /* & */ || ch === 94 /* ^ */) return null
           if ((ch === 61 /* = */ || ch === 33 /* ! */) && next === 61 /* = */) return null
         }
-        if (ch === 32 /* space */ && i + 4 <= initText.length && initText.substring(i, i + 4) === ' as ') {
+        if (ch <= 32 && i + 4 <= initText.length && initText.charCodeAt(i + 1) === 97 /* a */ && initText.charCodeAt(i + 2) === 115 /* s */ && initText.charCodeAt(i + 3) <= 32) {
           lastAsIdx = i
         }
       }
@@ -2503,7 +2520,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (lastAsIdx === -1) return null
     let afterAs = initText.slice(lastAsIdx + 4).trim()
     if (afterAs.endsWith(';')) afterAs = afterAs.slice(0, -1).trim()
-    return afterAs && isValidTopLevelTypeTail(afterAs) ? afterAs : null
+    return afterAs && afterAs !== 'const' && isValidTopLevelTypeTail(afterAs) ? afterAs : null
   }
 
   /** Extract return type annotation `: ReturnType` after params, before `{` or `;` */
@@ -2813,10 +2830,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           }
           // A comment after the value (`= 1 // note`) is not part of it.
           initializerText = withoutTrailingComments(sliceTrimmed(initStart, pos))
-          if (initializerText.endsWith(' as const') || initializerText === 'const') {
+          const strippedConstInit = stripTrailingAsConst(initializerText)
+          if (strippedConstInit !== null || initializerText === 'const') {
             isAsConst = true
             if (!typeAnnotation) {
-              const val = initializerText.endsWith(' as const') ? initializerText.slice(0, -' as const'.length).trim() : initializerText
+              const val = strippedConstInit ?? initializerText
               const lit = inferLiteralType(val)
               typeAnnotation = lit !== 'unknown' ? lit : undefined
             }
@@ -3748,8 +3766,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
             // fields narrow, as does any readonly field holding a primitive
             // literal (tsc types `readonly name = 'x'` as `'x'`), and plain
             // fields widen.
-            const isConstAssertion = initText.endsWith(' as const')
-            const inferredValue = isConstAssertion ? initText.slice(0, -' as const'.length).trim() : initText
+            const strippedConst = stripTrailingAsConst(initText)
+            const isConstAssertion = strippedConst !== null
+            const inferredValue = strippedConst ?? initText
             if (isConstAssertion && inferredValue.length >= 2 && (inferredValue[0] === '{' || inferredValue[0] === '[')) {
               type = indentNestedType(inferNarrowType(initText, true, false, 0))
             }

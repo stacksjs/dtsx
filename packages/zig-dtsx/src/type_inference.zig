@@ -404,6 +404,13 @@ pub fn parseArrayElements(alloc: std.mem.Allocator, content: []const u8) InferEr
             i = (if (ch.indexOf(content, "*/", i + 2)) |close| close + 2 else content.len) - 1;
             continue;
         }
+        if (c == '/' and @import("lexical.zig").isRegexStart(content, i)) {
+            if (start == null) start = i;
+            const re_end = @import("lexical.zig").skipRegex(content, i);
+            end = re_end;
+            i = re_end - 1;
+            continue;
+        }
         if (ch.isWhitespace(c)) continue;
         if (c == ',' and depth == 0) {
             if (start) |first| try elements.append(content[first..end]);
@@ -600,7 +607,7 @@ fn convertMethodToFunctionType(alloc: std.mem.Allocator, key: []const u8, method
         // No annotation: what the body returns, as for a function.
         const inferred = try inferFunctionBodyReturnType(alloc, after_params, params, 0);
         if (!std.mem.eql(u8, inferred, "unknown") and !std.mem.eql(u8, inferred, "Promise<unknown>")) {
-            return_type = if (is_async and ch.startsWith(inferred, "Promise<") and inferred[inferred.len - 1] == '>') inferred[8 .. inferred.len - 1] else inferred;
+            return_type = if (is_async and isSinglePromiseType(inferred)) inferred[8 .. inferred.len - 1] else inferred;
         } else if (is_async) {
             return_type = "Promise<unknown>";
         }
@@ -615,8 +622,8 @@ fn convertMethodToFunctionType(alloc: std.mem.Allocator, key: []const u8, method
         } else if (is_async) {
             return_type = "Promise<void>";
         }
-    } else if (is_async and !ch.startsWith(return_type, "Promise<") and !ch.startsWith(return_type, "AsyncGenerator<")) {
-        return_type = try std.fmt.allocPrint(alloc, "Promise<{s}>", .{return_type});
+    } else if (is_async) {
+        return_type = try wrapAsyncReturnType(alloc, return_type);
     }
 
     // Clean parameter defaults
@@ -1102,6 +1109,13 @@ fn parseObjectProperties(alloc: std.mem.Allocator, content: []const u8) InferErr
             continue;
         }
 
+        // Skip regex literals so commas, braces, and colons inside patterns
+        // never split object properties or unbalance depth.
+        if (!in_string and c == '/' and @import("lexical.zig").isRegexStart(content, i)) {
+            i = @import("lexical.zig").skipRegex(content, i) - 1;
+            continue;
+        }
+
         if (!in_string and (c == '"' or c == '\'')) {
             // Fast-skip single/double quoted string in one tight scan
             var j = i + 1;
@@ -1270,6 +1284,11 @@ pub fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?
             if (i == str.len) break;
             continue;
         }
+        // Skip regex literals when balancing value delimiters ({}, [], ()).
+        if (c == '/' and open != '<' and @import("lexical.zig").isRegexStart(str, i)) {
+            i = @import("lexical.zig").skipRegex(str, i) - 1;
+            continue;
+        }
         if (c == open) {
             depth += 1;
         } else if (c == close and !(close == '>' and i > 0 and str[i - 1] == '=')) {
@@ -1278,6 +1297,84 @@ pub fn findMatchingBracket(str: []const u8, start: usize, open: u8, close: u8) ?
         }
     }
     return null;
+}
+
+/// If `text` ends with a const assertion (`<expr> as const` with arbitrary
+/// whitespace around `as`), return the trimmed expression before `as`.
+pub fn stripTrailingAsConst(text: []const u8) ?[]const u8 {
+    const trimmed = trim(text);
+    if (trimmed.len < 9 or !ch.endsWith(trimmed, "const")) return null;
+    var i: usize = trimmed.len - 5;
+    if (i == 0 or !ch.isWhitespace(trimmed[i - 1])) return null;
+    while (i > 0 and ch.isWhitespace(trimmed[i - 1])) i -= 1;
+    if (i < 3 or trimmed[i - 2] != 'a' or trimmed[i - 1] != 's') return null;
+    if (ch.isIdentChar(trimmed[i - 3])) return null;
+    return trim(trimmed[0 .. i - 2]);
+}
+
+/// Whether `t` is a single top-level `Promise<...>` type (not a union like
+/// `Promise<number> | string`).
+pub fn isSinglePromiseType(t: []const u8) bool {
+    const s = trim(t);
+    return ch.startsWith(s, "Promise<") and s.len > 9 and s[s.len - 1] == '>' and findMatchingBracket(s, 7, '<', '>') == s.len - 1;
+}
+
+fn splitTopLevelUnion(alloc: std.mem.Allocator, text: []const u8) InferError![][]const u8 {
+    var parts = std.array_list.Managed([]const u8).init(alloc);
+    var paren: i32 = 0;
+    var bracket: i32 = 0;
+    var brace: i32 = 0;
+    var angle: i32 = 0;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '"' or c == '\'' or c == '`') {
+            i = skipQuotedValue(text, i, c) - 1;
+            continue;
+        }
+        if (c == '(') paren += 1 else if (c == ')') paren -= 1 else if (c == '[') bracket += 1 else if (c == ']') bracket -= 1 else if (c == '{') brace += 1 else if (c == '}') brace -= 1 else if (c == '<') angle += 1 else if (c == '>' and (i == 0 or text[i - 1] != '=')) {
+            if (angle > 0) angle -= 1;
+        } else if (c == '|' and paren == 0 and bracket == 0 and brace == 0 and angle == 0) {
+            try parts.append(trim(text[start..i]));
+            start = i + 1;
+        }
+    }
+    try parts.append(trim(text[start..]));
+    return parts.toOwnedSlice();
+}
+
+/// Wrap an inferred return type for an `async` function/method/arrow, unwrapping
+/// any top-level `Promise<U>` union members into a single `Promise<...>` wrapper.
+pub fn wrapAsyncReturnType(alloc: std.mem.Allocator, return_type: []const u8) InferError![]const u8 {
+    const t = trim(return_type);
+    if (isSinglePromiseType(t) or ch.startsWith(t, "AsyncGenerator<")) return t;
+    if (ch.contains(t, "|")) {
+        const parts = try splitTopLevelUnion(alloc, t);
+        if (parts.len > 1) {
+            var unwrapped = std.array_list.Managed([]const u8).init(alloc);
+            for (parts) |part| {
+                var member = trim(part);
+                while (isSinglePromiseType(member)) {
+                    member = trim(member[8 .. member.len - 1]);
+                }
+                if (member.len == 0) continue;
+                var dup = false;
+                for (unwrapped.items) |existing| {
+                    if (std.mem.eql(u8, existing, member)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try unwrapped.append(member);
+            }
+            if (unwrapped.items.len > 0) {
+                const joined = try std.mem.join(alloc, " | ", unwrapped.items);
+                return std.fmt.allocPrint(alloc, "Promise<{s}>", .{joined});
+            }
+        }
+    }
+    return std.fmt.allocPrint(alloc, "Promise<{s}>", .{t});
 }
 
 /// Find the `:` matching a conditional `?` at depth 0, respecting nested ternaries.
@@ -3688,12 +3785,13 @@ pub fn inferNarrowTypeWithKeyConstants(alloc: std.mem.Allocator, value: []const 
     // prevents arrows nested inside asserted arrays or objects from making the
     // whole initializer look like a function, while keeping `() => expr as const`
     // intact so the arrow's return expression retains `as const`.
-    if (ch.endsWith(trimmed, "as const") and !isFunctionExpression(trimmed)) {
-        const without_as_const = trim(trimmed[0 .. trimmed.len - 8]);
-        if (without_as_const.len > 1 and without_as_const[0] == '[' and without_as_const[without_as_const.len - 1] == ']') {
-            return inferArrayTypeWithKeyConstants(alloc, without_as_const, true, depth + 1, key_constants);
+    if (stripTrailingAsConst(trimmed)) |without_as_const| {
+        if (!isFunctionExpression(trimmed)) {
+            if (without_as_const.len > 1 and without_as_const[0] == '[' and without_as_const[without_as_const.len - 1] == ']') {
+                return inferArrayTypeWithKeyConstants(alloc, without_as_const, true, depth + 1, key_constants);
+            }
+            return inferNarrowTypeWithKeyConstants(alloc, without_as_const, true, in_union, depth + 1, key_constants);
         }
-        return inferNarrowTypeWithKeyConstants(alloc, without_as_const, true, in_union, depth + 1, key_constants);
     }
 
     // Named class expressions have the constructor type of their inner name.
@@ -5210,12 +5308,8 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
         if (ch.startsWith(return_type, "Generator<")) {
             try result.appendSlice("AsyncGenerator<");
             try result.appendSlice(return_type["Generator<".len..]);
-        } else if (ch.startsWith(return_type, "Promise<")) {
-            try result.appendSlice(return_type);
         } else {
-            try result.appendSlice("Promise<");
-            try result.appendSlice(return_type);
-            try result.append('>');
+            try result.appendSlice(try wrapAsyncReturnType(alloc, return_type));
         }
         if (in_union) try result.append(')');
         return result.toOwnedSlice();
@@ -5273,12 +5367,10 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
             try result.appendSlice(generics);
             try result.appendSlice(params);
             try result.appendSlice(" => ");
-            if (signature.return_type.len > 0 or ch.startsWith(return_type, "Promise<")) {
+            if (signature.return_type.len > 0) {
                 try result.appendSlice(return_type);
             } else {
-                try result.appendSlice("Promise<");
-                try result.appendSlice(return_type);
-                try result.append('>');
+                try result.appendSlice(try wrapAsyncReturnType(alloc, return_type));
             }
             const func_type = try result.toOwnedSlice();
 

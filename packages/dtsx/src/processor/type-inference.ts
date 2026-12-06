@@ -300,8 +300,8 @@ export function inferNarrowType(value: unknown, isConst: boolean = false, inUnio
   }
 
   // As const assertions (skip when the whole value is a function expression like `() => [1, 2] as const`)
-  if (trimmed.endsWith('as const') && !isFunctionExpression(trimmed)) {
-    const withoutAsConst = trimmed.slice(0, -8).trim()
+  const withoutAsConst = !isFunctionExpression(trimmed) ? stripTrailingAsConst(trimmed) : null
+  if (withoutAsConst !== null) {
     if (withoutAsConst.startsWith('[') && withoutAsConst.endsWith(']')) {
       const content = withoutAsConst.slice(1, -1).trim()
       if (!content)
@@ -1363,7 +1363,7 @@ export function inferFunctionBodyReturnType(body: string, isAsync: boolean = fal
   const returnType = returnTypes.includes('unknown')
     ? 'unknown'
     : returnTypes.length === 0 ? 'void' : joinReturnTypes(returnTypes)
-  return isAsync && !returnType.startsWith('Promise<') ? `Promise<${returnType}>` : returnType
+  return isAsync ? wrapAsyncReturnType(returnType) : returnType
 }
 
 function destructuredTupleMemberType(rawAnnotation: string, index: number, isRest: boolean, hasDefault: boolean): string | null {
@@ -3229,6 +3229,13 @@ export function parseArrayElements(content: string): string[] {
       i = (close === -1 ? content.length : close + 2) - 1
       continue
     }
+    if (c === 47 && isRegexStart(content, i)) {
+      if (start === -1) start = i
+      const reEnd = skipRegexLiteral(content, i)
+      end = reEnd
+      i = reEnd - 1
+      continue
+    }
     if (c === 32 || c === 9 || c === 10 || c === 13) continue
     if (c === 44 && depth === 0) { // ,
       if (start !== -1) elements.push(content.slice(start, end))
@@ -4167,6 +4174,12 @@ function parseObjectProperties(content: string): Array<[string, string]> {
       i++ // Skip '*'
       continue
     }
+    else if (!inString && !inComment && cc === 47 /* / */ && isRegexStart(content, i)) {
+      const reEnd = skipRegexLiteral(content, i)
+      current += content.slice(i, reEnd)
+      i = reEnd - 1
+      continue
+    }
     else if (inComment && cc === 42 /* * */ && nextCode === 47 /* / */) {
       // Closing a block/JSDoc comment, preserve closing delimiter
       commentDepth--
@@ -4558,7 +4571,7 @@ function convertMethodToFunctionType(_methodName: string, _methodDef: string): s
     if (bodyEnd !== -1) {
       const inferred = inferFunctionBodyReturnType(afterParams.slice(1, bodyEnd), isAsync, params)
       if (inferred !== 'unknown' && inferred !== 'Promise<unknown>')
-        returnType = isAsync && inferred.startsWith('Promise<') ? inferred.slice(8, -1) : inferred
+        returnType = isAsync && isSinglePromiseType(inferred) ? inferred.slice(8, -1) : inferred
       else if (isAsync)
         returnType = 'Promise<unknown>'
     }
@@ -4576,9 +4589,9 @@ function convertMethodToFunctionType(_methodName: string, _methodDef: string): s
       returnType = 'Promise<void>'
     }
   }
-  else if (isAsync && !returnType.startsWith('Promise<') && !returnType.startsWith('AsyncGenerator<')) {
+  else if (isAsync) {
     // If async method has explicit non-Promise return type, wrap it
-    returnType = `Promise<${returnType}>`
+    returnType = wrapAsyncReturnType(returnType)
   }
 
   // Clean parameter defaults
@@ -4664,10 +4677,39 @@ function findReturnTypeBoundary(value: string, start: number): ReturnTypeBoundar
 export function findMatchingBracket(str: string, start: number, openChar: string, closeChar: string): number {
   let depth = 0
   for (let i = start; i < str.length; i++) {
-    if (str[i] === openChar) {
+    const ch = str[i]
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      i++
+      while (i < str.length) {
+        if (str[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (str[i] === ch) break
+        i++
+      }
+      continue
+    }
+    if (ch === '/' && i + 1 < str.length && str[i + 1] === '/') {
+      const nl = str.indexOf('\n', i + 2)
+      if (nl === -1) break
+      i = nl
+      continue
+    }
+    if (ch === '/' && i + 1 < str.length && str[i + 1] === '*') {
+      const end = str.indexOf('*/', i + 2)
+      if (end === -1) break
+      i = end + 1
+      continue
+    }
+    if (ch === '/' && openChar !== '<' && isRegexStart(str, i)) {
+      i = skipRegexLiteral(str, i) - 1
+      continue
+    }
+    if (ch === openChar) {
       depth++
     }
-    else if (str[i] === closeChar) {
+    else if (ch === closeChar) {
       // Don't treat the '>' of an arrow type (`=>`) as closing an angle bracket
       if (closeChar === '>' && i > 0 && str[i - 1] === '=') continue
       depth--
@@ -4677,6 +4719,79 @@ export function findMatchingBracket(str: string, start: number, openChar: string
     }
   }
   return -1
+}
+
+/**
+ * If `text` ends with a const assertion (`<expr> as const` with arbitrary
+ * whitespace around `as`), return the trimmed expression before `as`.
+ */
+export function stripTrailingAsConst(text: string): string | null {
+  const trimmed = text.trim()
+  if (trimmed.length < 9 || !trimmed.endsWith('const')) return null
+  let i = trimmed.length - 5
+  if (i === 0 || trimmed.charCodeAt(i - 1) > 32) return null
+  while (i > 0 && trimmed.charCodeAt(i - 1) <= 32) i--
+  if (i < 3 || trimmed[i - 2] !== 'a' || trimmed[i - 1] !== 's') return null
+  if (isWordChar(trimmed.charCodeAt(i - 3))) return null
+  return trimmed.slice(0, i - 2).trim()
+}
+
+export function isSinglePromiseType(typeStr: string): boolean {
+  const t = typeStr.trim()
+  return t.startsWith('Promise<') && t.length > 9 && t.endsWith('>') && findMatchingBracket(t, 7, '<', '>') === t.length - 1
+}
+
+function splitTopLevelUnion(text: string): string[] {
+  const parts: string[] = []
+  let paren = 0
+  let bracket = 0
+  let brace = 0
+  let angle = 0
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '"' || ch === '\'' || ch === '`') {
+      i++
+      while (i < text.length) {
+        if (text[i] === '\\') { i += 2; continue }
+        if (text[i] === ch) break
+        i++
+      }
+      continue
+    }
+    if (ch === '(') paren++
+    else if (ch === ')') paren--
+    else if (ch === '[') bracket++
+    else if (ch === ']') bracket--
+    else if (ch === '{') brace++
+    else if (ch === '}') brace--
+    else if (ch === '<') angle++
+    else if (ch === '>' && (i === 0 || text[i - 1] !== '=')) { if (angle > 0) angle-- }
+    else if (ch === '|' && paren === 0 && bracket === 0 && brace === 0 && angle === 0) {
+      parts.push(text.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  parts.push(text.slice(start).trim())
+  return parts
+}
+
+export function wrapAsyncReturnType(returnType: string): string {
+  const t = returnType.trim()
+  if (isSinglePromiseType(t) || t.startsWith('AsyncGenerator<')) return t
+  if (t.includes('|')) {
+    const parts = splitTopLevelUnion(t)
+    if (parts.length > 1) {
+      const unwrapped: string[] = []
+      for (const part of parts) {
+        let member = part.trim()
+        while (isSinglePromiseType(member)) member = member.slice(8, -1).trim()
+        if (member && !unwrapped.includes(member)) unwrapped.push(member)
+      }
+      if (unwrapped.length > 0) return `Promise<${unwrapped.join(' | ')}>`
+    }
+  }
+  return `Promise<${t}>`
 }
 
 /**
@@ -4796,9 +4911,7 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
     const returnType = syncType.slice(arrow + 4).trim()
     const wrappedReturn = returnType.startsWith('Generator<')
       ? `AsyncGenerator<${returnType.slice('Generator<'.length)}`
-      : returnType.startsWith('Promise<')
-        ? returnType
-        : `Promise<${returnType}>`
+      : wrapAsyncReturnType(returnType)
     const funcType = `${syncType.slice(0, arrow + 4)}${wrappedReturn}`
     return inUnion ? `(${funcType})` : funcType
   }
@@ -4855,7 +4968,7 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
       returnType = withoutComments(inferBodyExpressionType(body, collectParameterTypes(signature.params)))
     }
 
-    const funcType = `${generics}${params} => ${explicitReturnType || returnType.startsWith('Promise<') ? returnType : `Promise<${returnType}>`}`
+    const funcType = `${generics}${params} => ${explicitReturnType ? returnType : wrapAsyncReturnType(returnType)}`
     return inUnion ? `(${funcType})` : funcType
   }
 
@@ -4975,21 +5088,21 @@ export function inferFunctionType(value: string, inUnion: boolean = false, _dept
       while (pos < len && trimmed.charCodeAt(pos) <= 32) pos++
     }
 
+    // Skip optional function name before generics (`function myFn<T>(x: T): T`)
+    if (pos < len && (isWordChar(trimmed.charCodeAt(pos)) || trimmed.charCodeAt(pos) === 36 /* $ */)) {
+      while (pos < len && (isWordChar(trimmed.charCodeAt(pos)) || trimmed.charCodeAt(pos) === 36)) pos++
+      while (pos < len && trimmed.charCodeAt(pos) <= 32) pos++
+    }
+
     // Check for generics <...>
     let generics = ''
     if (pos < len && trimmed.charCodeAt(pos) === 60) { // <
-      const genStart = pos
-      let depth = 1
-      pos++
-      while (pos < len && depth > 0) {
-        const c = trimmed.charCodeAt(pos)
-        if (c === 60) depth++
-        // Skip the '>' of arrow types inside constraints (`T extends () => void`)
-        else if (c === 62 && trimmed.charCodeAt(pos - 1) !== 61) depth--
-        pos++
+      const genEnd = findMatchingBracket(trimmed, pos, '<', '>')
+      if (genEnd !== -1) {
+        generics = trimmed.substring(pos, genEnd + 1)
+        pos = genEnd + 1
+        while (pos < len && trimmed.charCodeAt(pos) <= 32) pos++
       }
-      generics = trimmed.substring(genStart, pos)
-      while (pos < len && trimmed.charCodeAt(pos) <= 32) pos++
     }
 
     // Skip optional function name until (

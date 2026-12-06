@@ -756,7 +756,7 @@ fn isBigIntLiteral(v: []const u8) bool {
 pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
     const v = std.mem.trim(u8, value, " \t\r\n");
     if (v.len == 0) return "unknown";
-    if (ch.endsWith(v, " as const") and !type_inf.isFunctionExpression(v)) {
+    if (type_inf.stripTrailingAsConst(v) != null and !type_inf.isFunctionExpression(v)) {
         return type_inf.inferNarrowType(s.allocator, v, true, false, 0) catch |err| {
             s.pending_error = err;
             return "unknown";
@@ -804,7 +804,7 @@ pub fn inferTypeFromDefault(s: *Scanner, value: []const u8) []const u8 {
 /// numeric arithmetic widens to number, and calls fall back to ReturnType.
 pub fn inferLiteralType(alloc: std.mem.Allocator, value: []const u8) []const u8 {
     var v = std.mem.trim(u8, value, " \t\r\n");
-    if (ch.endsWith(v, "as const")) v = std.mem.trim(u8, v[0 .. v.len - 8], " \t\r\n");
+    if (type_inf.stripTrailingAsConst(v)) |stripped| v = stripped;
     if (std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "false")) return v;
     if (v.len > 0 and (isNumericLiteral(v) or isBigIntLiteral(v))) return type_inf.numericLiteralType(alloc, v) catch v;
     // A substitution-free template is its own literal type (`a` is valid type syntax).
@@ -969,9 +969,9 @@ test "withoutTrailingComments keeps literals and drops trailing comments" {
 
 /// Extract type from `as Type` assertion in initializer
 pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
-    if (ch.endsWith(init_text, "as const")) return null;
-    // Cheap pre-check: if ` as ` doesn't appear anywhere, skip the entire walk.
-    if (ch.indexOf(init_text, " as ", 0) == null) return null;
+    if (type_inf.stripTrailingAsConst(init_text) != null) return null;
+    // Cheap pre-check: if `as` doesn't appear anywhere, skip the entire walk.
+    if (ch.indexOf(init_text, "as", 0) == null) return null;
 
     // The last ` as ` outside brackets, braces, parentheses, strings, comments,
     // and regex literals, guarded against lower-precedence operators before `as`.
@@ -1023,8 +1023,8 @@ pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
                 if (c == ':' or c == ',' or c == '|' or c == '&' or c == '^') return null;
                 if ((c == '=' or c == '!') and next == '=') return null;
             }
-            if (c == ' ' and i + 4 <= init_text.len and
-                init_text[i + 1] == 'a' and init_text[i + 2] == 's' and init_text[i + 3] == ' ')
+            if (ch.isWhitespace(c) and i + 4 <= init_text.len and
+                init_text[i + 1] == 'a' and init_text[i + 2] == 's' and ch.isWhitespace(init_text[i + 3]))
             {
                 last_as = i;
             }
@@ -1033,7 +1033,7 @@ pub fn extractAssertion(init_text: []const u8) ?[]const u8 {
     if (last_as) |idx| {
         var after = std.mem.trim(u8, init_text[idx + 4 ..], " \t\r\n");
         if (after.len > 0 and after[after.len - 1] == ';') after = std.mem.trim(u8, after[0 .. after.len - 1], " \t\r\n");
-        if (after.len > 0 and type_inf.isValidTopLevelTypeTail(after)) return after;
+        if (after.len > 0 and !std.mem.eql(u8, after, "const") and type_inf.isValidTopLevelTypeTail(after)) return after;
     }
     return null;
 }
@@ -1947,8 +1947,8 @@ pub fn extractFunction(s: *Scanner, decl_start: usize, is_exported: bool, is_asy
                 s.pending_error = err;
                 break :blk return_type;
             };
-            return_type = if (is_async and !ch.startsWith(inferred, "Promise<"))
-                std.fmt.allocPrint(s.allocator, "Promise<{s}>", .{inferred}) catch |err| blk: {
+            return_type = if (is_async)
+                type_inf.wrapAsyncReturnType(s.allocator, inferred) catch |err| blk: {
                     s.pending_error = err;
                     break :blk inferred;
                 }
@@ -2282,13 +2282,11 @@ fn extractVariableChecked(s: *Scanner, decl_start: usize, kind: []const u8, is_e
                 }
                 // A comment after the value (`= 1 // note`) is not part of it.
                 initializer_text = if (skip_isolated_initializer) "" else withoutTrailingComments(s.sliceTrimmed(init_start, s.pos));
-                if (ch.endsWith(initializer_text, " as const") or std.mem.eql(u8, initializer_text, "const")) {
+                const stripped_as_const = type_inf.stripTrailingAsConst(initializer_text);
+                if (stripped_as_const != null or std.mem.eql(u8, initializer_text, "const")) {
                     is_as_const = true;
                     if (type_annotation.len == 0) {
-                        const val = if (ch.endsWith(initializer_text, " as const"))
-                            std.mem.trim(u8, initializer_text[0 .. initializer_text.len - 9], " \t\r\n")
-                        else
-                            initializer_text;
+                        const val = stripped_as_const orelse initializer_text;
                         const lit = inferLiteralType(s.allocator, val);
                         if (!std.mem.eql(u8, lit, "unknown")) {
                             type_annotation = lit;
@@ -3188,7 +3186,7 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
     for (pending.items) |item| {
         s.class_receiver_static = item.is_static;
         var inferred = try type_inf.inferFunctionBodyReturnTypeGeneric(s.allocator, item.body, item.parameters, 0, s, item.generics);
-        if (item.is_async and !ch.startsWith(inferred, "Promise<")) inferred = try std.fmt.allocPrint(s.allocator, "Promise<{s}>", .{inferred});
+        if (item.is_async) inferred = try type_inf.wrapAsyncReturnType(s.allocator, inferred);
         for (members.items) |*member| {
             if (std.mem.indexOf(u8, member.*, item.marker) != null) {
                 member.* = try std.mem.replaceOwned(u8, s.allocator, member.*, item.marker, try type_inf.indentNestedType(s.allocator, inferred));
@@ -3362,7 +3360,7 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                     ret_type = marker;
                 } else {
                     const inferred = try type_inf.inferFunctionBodyReturnTypeGeneric(s.allocator, s.source[body_start..s.pos], raw_params, 0, s, generics);
-                    ret_type = try type_inf.indentNestedType(s.allocator, if (is_async and !ch.startsWith(inferred, "Promise<")) try std.fmt.allocPrint(s.allocator, "Promise<{s}>", .{inferred}) else inferred);
+                    ret_type = try type_inf.indentNestedType(s.allocator, if (is_async) try type_inf.wrapAsyncReturnType(s.allocator, inferred) else inferred);
                 }
             }
         } else {
@@ -3466,8 +3464,9 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                     // Constructed instance types do not depend on field mutability.
                     prop_type = try @import("semantic_context.zig").deferClassInitializer(s, init_text, false);
                 } else {
-                    const has_const_assertion = ch.endsWith(init_text, " as const");
-                    const inferred_value = if (has_const_assertion) std.mem.trim(u8, init_text[0 .. init_text.len - " as const".len], " \t\r\n") else init_text;
+                    const stripped_const = type_inf.stripTrailingAsConst(init_text);
+                    const has_const_assertion = stripped_const != null;
+                    const inferred_value = stripped_const orelse init_text;
                     // `as const` on an object or array literal narrows to a readonly object or tuple.
                     if (has_const_assertion and inferred_value.len >= 2 and (inferred_value[0] == '{' or inferred_value[0] == '[')) {
                         prop_type = try type_inf.indentNestedType(s.allocator, try type_inf.inferNarrowType(s.allocator, init_text, true, false, 0));
@@ -3475,7 +3474,7 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
                         // static-readonly fields narrow, as does any readonly field holding a
                         // primitive literal: tsc types `readonly name = 'x'` as `'x'`.
                         const is_const_like = has_const_assertion or (is_readonly and (is_static or isPrimitiveLiteralText(inferred_value)));
-                        prop_type = if (is_const_like or ch.endsWith(inferred_value, "as const")) inferLiteralType(s.allocator, inferred_value) else inferTypeFromDefault(s, inferred_value);
+                        prop_type = if (is_const_like or type_inf.stripTrailingAsConst(inferred_value) != null) inferLiteralType(s.allocator, inferred_value) else inferTypeFromDefault(s, inferred_value);
                         if (is_const_like and std.mem.eql(u8, prop_type, "unknown")) prop_type = inferTypeFromDefault(s, inferred_value);
                         if (std.mem.eql(u8, prop_type, "unknown") and inferred_value.len > 0 and ch.isIdentStart(inferred_value[0])) {
                             var identifier = true;
