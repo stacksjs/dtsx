@@ -493,11 +493,14 @@ fn processBatchInternal(
     const tasks = std.heap.c_allocator.alloc(BatchTask, n) catch return;
     defer std.heap.c_allocator.free(tasks);
 
+    var total_bytes: usize = 0;
     for (0..n) |i| {
+        const len_i: usize = @intCast(input_lens[i]);
+        total_bytes += len_i;
         const jsx_syntax: ?bool = if (jsx_modes) |modes| (if (modes[i] < 0) null else modes[i] != 0) else null;
         tasks[i] = .{
             .input = inputs[i],
-            .input_len = @intCast(input_lens[i]),
+            .input_len = len_i,
             .keep_comments = keep_comments,
             .isolated_declarations = isolated_declarations,
             .jsx_syntax = jsx_syntax,
@@ -512,12 +515,14 @@ fn processBatchInternal(
         @intCast(thread_count)
     else
         platform.cpuCount();
-    // Cap the thread count so each thread gets at least ~4 files. Spawn+join
-    // overhead (~100µs per thread) dominates if a thread has only 1-2 small
-    // files to process. Mirrors the heuristic in main.zig:processProject.
+    // Cap thread count by both file count and total input bytes. Spawning pthreads
+    // (16 MiB stack each + arena init) costs ~100 µs/thread and slows down small
+    // batches (e.g. 101 tiny files = ~14 KB) compared to the warm thread-local arena.
     const min_files_per_thread = 4;
+    const min_bytes_per_thread: usize = 48 * 1024;
     const desired_threads = @max(n / min_files_per_thread, 1);
-    const num_threads = @min(@min(max_threads, desired_threads), n);
+    const byte_threads = @max(total_bytes / min_bytes_per_thread, 1);
+    const num_threads = @min(@min(@min(max_threads, desired_threads), byte_threads), n);
 
     if (num_threads <= 1) {
         // Single-threaded: process all sequentially

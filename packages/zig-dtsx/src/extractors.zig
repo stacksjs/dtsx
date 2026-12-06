@@ -647,9 +647,41 @@ pub fn extractParamList(s: *Scanner) []const u8 {
 
 const return_type_special_table: [256]bool = blk: {
     var table: [256]bool = @splat(false);
-    for ("'\"`/()[]<>{};\n\r \t") |byte| table[byte] = true;
+    for ("'\"`/()[]<>{};\n\r") |byte| table[byte] = true;
     break :blk table;
 };
+
+/// 16-byte SIMD scan to the next delimiter/quote/comment/newline byte in type syntax.
+inline fn skipToTypeSpecial(src: []const u8, start: usize) usize {
+    var pos = start;
+    const len = src.len;
+    while (pos + 16 <= len) {
+        const chunk: @Vector(16, u8) = src[pos..][0..16].*;
+        const interesting =
+            (chunk == @as(@Vector(16, u8), @splat('\''))) |
+            (chunk == @as(@Vector(16, u8), @splat('"'))) |
+            (chunk == @as(@Vector(16, u8), @splat('`'))) |
+            (chunk == @as(@Vector(16, u8), @splat('/'))) |
+            (chunk == @as(@Vector(16, u8), @splat('('))) |
+            (chunk == @as(@Vector(16, u8), @splat(')'))) |
+            (chunk == @as(@Vector(16, u8), @splat('['))) |
+            (chunk == @as(@Vector(16, u8), @splat(']'))) |
+            (chunk == @as(@Vector(16, u8), @splat('<'))) |
+            (chunk == @as(@Vector(16, u8), @splat('>'))) |
+            (chunk == @as(@Vector(16, u8), @splat('{'))) |
+            (chunk == @as(@Vector(16, u8), @splat('}'))) |
+            (chunk == @as(@Vector(16, u8), @splat(';'))) |
+            (chunk == @as(@Vector(16, u8), @splat('\n'))) |
+            (chunk == @as(@Vector(16, u8), @splat('\r')));
+        if (@reduce(.Or, interesting)) {
+            const mask: u16 = @bitCast(interesting);
+            return pos + @ctz(mask);
+        }
+        pos += 16;
+    }
+    while (pos < len and !return_type_special_table[src[pos]]) pos += 1;
+    return pos;
+}
 
 /// Extract return type annotation `: ReturnType` after params
 pub fn extractReturnType(s: *Scanner) []const u8 {
@@ -665,17 +697,15 @@ pub fn extractReturnType(s: *Scanner) []const u8 {
         var last_type_token_end = start;
         while (pos < len) {
             if (!return_type_special_table[src[pos]]) {
-                pos += 1;
-                while (pos < len and !return_type_special_table[src[pos]]) pos += 1;
-                last_type_token_end = pos;
+                const next_pos = skipToTypeSpecial(src, pos);
+                var code_end = next_pos;
+                while (code_end > pos and (src[code_end - 1] == ' ' or src[code_end - 1] == '\t')) code_end -= 1;
+                if (code_end > pos) last_type_token_end = code_end;
+                pos = next_pos;
                 continue;
             }
             const c = src[pos];
             switch (c) {
-                ' ', '\t' => {
-                    pos += 1;
-                    continue;
-                },
                 '\'', '"', '`', '/' => {
                     s.pos = pos;
                     if (s.skipNonCode()) {
@@ -1243,7 +1273,10 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
     // Only reject destructuring ({ or [ before colon), defaults (=), decorators (@),
     // comments (/* or //), and leading parameter modifiers (only checked before colon,
     // so `readonly T[]` in a type annotation stays on the zero-alloc passthrough!).
-    if (ch.indexOfChar(raw_params, '\n', 0) == null and inner.len > 0) {
+    // Multiline parameter lists with depth-0 newlines collapse into one buffer
+    // without splitting/rejoining individual parameters.
+    const has_newline = ch.indexOfChar(raw_params, '\n', 0) != null;
+    if (inner.len > 0) {
         var depth: isize = 0;
         var seen_colon = false;
         var at_param_start = true;
@@ -1253,14 +1286,14 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
         var fp_i: usize = 0;
         while (fp_i < inner.len) {
             if (at_param_start) {
-                while (fp_i < inner.len and (inner[fp_i] == ' ' or inner[fp_i] == '\t' or inner[fp_i] == '\r')) fp_i += 1;
+                while (fp_i < inner.len and (inner[fp_i] == ' ' or inner[fp_i] == '\t' or inner[fp_i] == '\r' or inner[fp_i] == '\n')) fp_i += 1;
                 if (fp_i >= inner.len) break;
                 const sc = inner[fp_i];
                 if (sc == 'p' or sc == 'r' or sc == 'o') {
                     for (types.PARAM_MODIFIERS) |mod| {
                         const word_end = fp_i + mod.len;
                         if (ch.startsWith(inner[fp_i..], mod) and word_end < inner.len and !ch.isIdentChar(inner[word_end])) {
-                            const rest = std.mem.trimStart(u8, inner[word_end..], " \t\r");
+                            const rest = std.mem.trimStart(u8, inner[word_end..], " \t\r\n");
                             if (rest.len > 0 and rest[0] != ':' and rest[0] != '?' and rest[0] != '=' and rest[0] != ',') {
                                 can_passthrough = false;
                                 break;
@@ -1271,11 +1304,21 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
                 }
                 at_param_start = false;
             }
-            while (fp_i < inner.len and !param_passthrough_table[inner[fp_i]]) fp_i += 1;
-            if (fp_i >= inner.len) break;
+            while (fp_i < inner.len and !param_passthrough_table[inner[fp_i]]) {
+                if (has_newline and inner[fp_i] == '\n' and depth > 0) {
+                    can_passthrough = false;
+                    break;
+                }
+                fp_i += 1;
+            }
+            if (!can_passthrough or fp_i >= inner.len) break;
             const c = inner[fp_i];
             switch (c) {
                 '\'', '"', '`' => {
+                    if (has_newline) {
+                        can_passthrough = false;
+                        break;
+                    }
                     fp_i = quotedValueEnd(inner, fp_i, c);
                     continue;
                 },
@@ -1323,7 +1366,46 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
             }
             fp_i += 1;
         }
-        if (can_passthrough and seen_colon and colons >= commas + 1) return raw_params;
+        if (can_passthrough and seen_colon and colons >= commas + 1) {
+            if (!has_newline) return raw_params;
+            if (s.allocator.alloc(u8, inner.len + 2)) |buf| {
+                var out_pos: usize = 0;
+                buf[out_pos] = '(';
+                out_pos += 1;
+                var d: isize = 0;
+                var idx: usize = 0;
+                while (idx < inner.len) {
+                    const ch_i = inner[idx];
+                    if (ch_i == '(' or ch_i == '<' or ch_i == '{' or ch_i == '[') {
+                        d += 1;
+                        buf[out_pos] = ch_i;
+                        out_pos += 1;
+                        idx += 1;
+                    } else if (ch_i == ')' or ch_i == '}' or ch_i == ']' or (ch_i == '>' and (idx == 0 or inner[idx - 1] != '='))) {
+                        d -= 1;
+                        buf[out_pos] = ch_i;
+                        out_pos += 1;
+                        idx += 1;
+                    } else if (d == 0 and ch_i == ',') {
+                        while (out_pos > 1 and (buf[out_pos - 1] == ' ' or buf[out_pos - 1] == '\t' or buf[out_pos - 1] == '\r' or buf[out_pos - 1] == '\n')) out_pos -= 1;
+                        buf[out_pos] = ',';
+                        out_pos += 1;
+                        buf[out_pos] = ' ';
+                        out_pos += 1;
+                        idx += 1;
+                        while (idx < inner.len and (inner[idx] == ' ' or inner[idx] == '\t' or inner[idx] == '\r' or inner[idx] == '\n')) idx += 1;
+                    } else {
+                        buf[out_pos] = ch_i;
+                        out_pos += 1;
+                        idx += 1;
+                    }
+                }
+                while (out_pos > 1 and (buf[out_pos - 1] == ' ' or buf[out_pos - 1] == '\t' or buf[out_pos - 1] == '\r' or buf[out_pos - 1] == '\n')) out_pos -= 1;
+                buf[out_pos] = ')';
+                out_pos += 1;
+                return buf[0..out_pos];
+            } else |_| {}
+        }
     }
 
     // Split parameters by comma at depth 0 (stack-buffered for <=16 params)
@@ -2521,17 +2603,15 @@ pub fn extractTypeAlias(s: *Scanner, decl_start: usize, is_exported: bool) Decla
     var last_code_end = type_start;
     while (pos < len) {
         if (!return_type_special_table[src[pos]]) {
-            pos += 1;
-            while (pos < len and !return_type_special_table[src[pos]]) pos += 1;
-            last_code_end = pos;
+            const next_pos = skipToTypeSpecial(src, pos);
+            var code_end = next_pos;
+            while (code_end > pos and (src[code_end - 1] == ' ' or src[code_end - 1] == '\t')) code_end -= 1;
+            if (code_end > pos) last_code_end = code_end;
+            pos = next_pos;
             continue;
         }
         const c = src[pos];
         switch (c) {
-            ' ', '\t' => {
-                pos += 1;
-                continue;
-            },
             '\'', '"', '`', '/' => {
                 const before = pos;
                 s.pos = pos;
