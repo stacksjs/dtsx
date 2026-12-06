@@ -1,5 +1,15 @@
 # Changelog
 
+[Compare changes](https://github.com/stacksjs/dtsx/compare/v0.12.1...v0.12.2)
+
+## 🐛 Bug Fixes
+
+- **stx**: import once what two script blocks import, and keep an exposed client local ([bc402ea](https://github.com/stacksjs/dtsx/commit/bc402ea)) _(by Chris Breuer)_
+
+## Contributors
+
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/dtsx/compare/v0.12.0...v0.12.1)
 
 ## 🐛 Bug Fixes
