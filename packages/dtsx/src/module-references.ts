@@ -273,7 +273,7 @@ export function parseImportEquals(source: string): { name: string, source: strin
 }
 
 /** Zero-tokenization depth-0 scanner for standard static import/export statements. */
-function scanStaticModuleReferencesFast(source: string): ModuleReference[] {
+function scanStaticModuleReferencesFast(source: string): ModuleReference[] | null {
   const references: ModuleReference[] = []
   const n = source.length
   let i = 0
@@ -322,7 +322,10 @@ function scanStaticModuleReferencesFast(source: string): ModuleReference[] {
     let p = pos + 1
     while (p < n) {
       const c = source.charCodeAt(p)
-      if (c === 92 /* \ */) { p += 2; continue }
+      if (c === 92 /* \ */) {
+        p += (p + 2 < n && source.charCodeAt(p + 1) === 13 && source.charCodeAt(p + 2) === 10) ? 3 : 2
+        continue
+      }
       if (c === q) return p + 1
       if (c === 10 || c === 13) return -1
       p++
@@ -480,6 +483,7 @@ function scanStaticModuleReferencesFast(source: string): ModuleReference[] {
       if (c === 105 && wLen === 6 && source.startsWith('import', i)) {
         let p = skipTrivia(wEnd)
         const pc0 = source.charCodeAt(p)
+        if (pc0 === 40 /* ( */) return null
         if (pc0 === 39 || pc0 === 34) {
           const qEnd = pushQuoted(p, 'import', false, 'static-import')
           if (qEnd > p) { i = qEnd; prevNonWs = 39; continue }
@@ -544,7 +548,11 @@ function scanStaticModuleReferencesFast(source: string): ModuleReference[] {
     }
 
     if (isIdentStart(c)) {
-      i = readWordEnd(i)
+      const wEnd = readWordEnd(i)
+      if (c === 105 && wEnd - i === 6 && prevNonWs !== 46 /* . */ && prevNonWs !== 35 /* # */ && source.startsWith('import', i)) {
+        if (source.charCodeAt(skipTrivia(wEnd)) === 40 /* ( */) return null
+      }
+      i = wEnd
       prevNonWs = 97
     }
     else {
@@ -560,8 +568,9 @@ export function scanModuleReferences(source: string): ModuleReference[] {
   if (!source.includes('import') && !source.includes('from') && !source.includes('module')) {
     return []
   }
-  if (!source.includes('import(') && !source.includes('require(') && !(source.includes('declare') && source.includes('module'))) {
-    return scanStaticModuleReferencesFast(source)
+  if (!source.includes('import(') && !source.includes('require') && !(source.includes('declare') && source.includes('module'))) {
+    const fast = scanStaticModuleReferencesFast(source)
+    if (fast !== null) return fast
   }
   const tokens = tokenizeDeclarationSyntax(source)
   const references: ModuleReference[] = []

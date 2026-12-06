@@ -801,7 +801,8 @@ fn processModuleDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_co
     if (is_ambient) {
         // Direct alloc (no ArrayList overhead)
         const dm = "declare module ";
-        const brace_idx_opt = ch.indexOfChar(decl.text, '{', 0);
+        const search_from = if (ch.indexOf(decl.text, decl.name, 0)) |ni| ni + decl.name.len else 0;
+        const brace_idx_opt = ch.indexOfChar(decl.text, '{', search_from);
         const body_ambient = if (brace_idx_opt) |brace_idx| decl.text[brace_idx..] else ";";
         const space_len: usize = if (brace_idx_opt != null) 1 else 0;
         const total_ambient = comments.len + dm.len + decl.name.len + space_len + body_ambient.len;

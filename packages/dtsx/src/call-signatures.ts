@@ -11,7 +11,12 @@ export function functionCounts(source: string): Map<string, number> {
     const start = token.start
     const len = token.end - start
     if (depth === 0 && len === 8 && token.kind === 'word' && source.slice(start, token.end) === 'function') {
-      const next = tokens[index + 1]
+      let nextIndex = index + 1
+      const maybeStar = tokens[nextIndex]
+      if (maybeStar?.kind === 'punctuation' && maybeStar.end - maybeStar.start === 1 && source.charCodeAt(maybeStar.start) === 42 /* * */) {
+        nextIndex++
+      }
+      const next = tokens[nextIndex]
       if (next?.kind === 'word') {
         const name = source.slice(next.start, next.end)
         counts.set(name, (counts.get(name) ?? 0) + 1)

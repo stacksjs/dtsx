@@ -139,15 +139,40 @@ function liftCapturedDeclaration(declaration: Declaration, generics: string, cap
   const own = new Set(genericNames(declaration.generics || ''))
   const rewrite = (text: string, bindLocals: boolean, shadow: ReadonlySet<string>): string => {
     const tokens = tokenizeDeclarationSyntax(text)
+    const frames: Array<{ sawExtends: boolean, condDepth: number }> = [{ sawExtends: false, condDepth: 0 }]
     let output = ''
     let cursor = 0
     for (let index = 0; index < tokens.length; index++) {
       const token = tokens[index]
       const word = text.slice(token.start, token.end)
+      const frame = frames[frames.length - 1]
+      if (token.kind !== 'word') {
+        if (word === '(' || word === '[' || word === '{' || word === '<') {
+          frames.push({ sawExtends: false, condDepth: 0 })
+        }
+        else if ((word === ')' || word === ']' || word === '}' || (word === '>' && text[token.start - 1] !== '=')) && frames.length > 1) {
+          frames.pop()
+        }
+        else if (word === '?' && frame.sawExtends) {
+          frame.sawExtends = false
+          frame.condDepth++
+        }
+        else if (word === ':' && frame.condDepth > 0) {
+          frame.condDepth--
+        }
+        else if (word === ';' && frame.condDepth === 0) {
+          frame.sawExtends = false
+        }
+        continue
+      }
+      if (word === 'extends') {
+        frame.sawExtends = true
+        continue
+      }
       const next = tokens[index + 1] && text.slice(tokens[index + 1].start, tokens[index + 1].end)
       const after = tokens[index + 2] && text.slice(tokens[index + 2].start, tokens[index + 2].end)
       const previous = tokens[index - 1] && text.slice(tokens[index - 1].start, tokens[index - 1].end)
-      if (token.kind !== 'word' || next === ':' || (next === '?' && after === ':')) continue
+      if ((next === ':' && frame.condDepth === 0) || (next === '?' && after === ':')) continue
       const replacement = !shadow.has(word) && previous !== '.' && captured.find(([name]) => name === word)?.[1]
       if (replacement) {
         output += text.slice(cursor, token.start) + replacement
@@ -156,7 +181,13 @@ function liftCapturedDeclaration(declaration: Declaration, generics: string, cap
       else if (bindLocals && locals.has(word) && !shadow.has(word)) {
         const args = captured.map(([, name]) => name).join(', ')
         output += `${text.slice(cursor, token.end)}<${args}${next === '<' ? ', ' : '>'}`
-        cursor = next === '<' ? tokens[++index].end : token.end
+        if (next === '<') {
+          frames.push({ sawExtends: false, condDepth: 0 })
+          cursor = tokens[++index].end
+        }
+        else {
+          cursor = token.end
+        }
       }
     }
     return output + text.slice(cursor)

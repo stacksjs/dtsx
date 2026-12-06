@@ -53,11 +53,23 @@ fn resolve(allocator: std.mem.Allocator, paths: *const std.StringHashMap(usize),
     const end = std.mem.indexOfAny(u8, specifier, "?#") orelse specifier.len;
     const candidate = try std.fs.path.resolveAlloc(allocator, &.{ std.fs.path.dirname(from) orelse "", specifier[0..end] });
     if (paths.get(try normalizedResolvedKey(allocator, candidate))) |index| return index;
-    if (std.mem.endsWith(u8, candidate, ".js")) {
-        const source = try std.fmt.allocPrint(allocator, "{s}.ts", .{candidate[0 .. candidate.len - 3]});
-        if (paths.get(try normalizedResolvedKey(allocator, source))) |index| return index;
+    const runtime_mappings = [_]struct { ext: []const u8, targets: []const []const u8 }{
+        .{ .ext = ".js", .targets = &.{ ".ts", ".tsx", ".d.ts" } },
+        .{ .ext = ".jsx", .targets = &.{ ".tsx", ".ts", ".d.ts" } },
+        .{ .ext = ".mjs", .targets = &.{ ".mts", ".d.mts" } },
+        .{ .ext = ".cjs", .targets = &.{ ".cts", ".d.cts" } },
+    };
+    for (runtime_mappings) |mapping| {
+        if (std.mem.endsWith(u8, candidate, mapping.ext)) {
+            const stem = candidate[0 .. candidate.len - mapping.ext.len];
+            for (mapping.targets) |target| {
+                const source = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, target });
+                if (paths.get(try normalizedResolvedKey(allocator, source))) |index| return index;
+            }
+            break;
+        }
     }
-    for ([_][]const u8{ ".ts", "/index.ts" }) |suffix| {
+    for ([_][]const u8{ ".ts", ".tsx", ".mts", ".cts", ".d.ts", ".d.mts", ".d.cts", "/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.d.ts", "/index.d.mts", "/index.d.cts" }) |suffix| {
         const source = try std.fmt.allocPrint(allocator, "{s}{s}", .{ candidate, suffix });
         if (paths.get(try normalizedResolvedKey(allocator, source))) |index| return index;
     }

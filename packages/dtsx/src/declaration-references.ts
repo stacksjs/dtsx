@@ -292,18 +292,44 @@ export function collectDeclarationValueReferences(declaration: Declaration, refe
       { index: scope.start, name, delta: 1 }, { index: scope.end, name, delta: -1 },
     ])).sort((left, right) => left.index - right.index)
     const active = new Map<string, number>()
+    const frames: Array<{ closeIndex: number, sawExtends: boolean, condDepth: number }> = [{ closeIndex: -1, sawExtends: false, condDepth: 0 }]
     let event = 0
     for (let i = 0; i < tokens.length; i++) {
       while (event < events.length && events[event].index <= i) {
         const entry = events[event++]
         active.set(entry.name, (active.get(entry.name) ?? 0) + entry.delta)
       }
-      if (!word(i) || valuePositions?.has(tokens[i].start) || !typeReferences.candidates.has(text(i)) || genericNames.has(text(i)) || (active.get(text(i)) ?? 0) > 0) continue
+      const current = text(i)
+      if (frames.length > 1 && i === frames[frames.length - 1].closeIndex) {
+        frames.pop()
+      }
+      else if (pairs.has(i)) {
+        frames.push({ closeIndex: pairs.get(i)!, sawExtends: false, condDepth: 0 })
+      }
+      const frame = frames[frames.length - 1]
+      if (!word(i)) {
+        if (current === '?' && frame.sawExtends) {
+          frame.sawExtends = false
+          frame.condDepth++
+        }
+        else if (current === ':' && frame.condDepth > 0) {
+          frame.condDepth--
+        }
+        else if (current === ';' && frame.condDepth === 0) {
+          frame.sawExtends = false
+        }
+        continue
+      }
+      if (current === 'extends') {
+        frame.sawExtends = true
+        continue
+      }
+      if (valuePositions?.has(tokens[i].start) || !typeReferences.candidates.has(current) || genericNames.has(current) || (active.get(current) ?? 0) > 0) continue
       const before = text(i - 1)
       const after = text(i + 1)
       if (before === '.' || before === 'as' && declaration.kind === 'export' || ['const', 'let', 'var', 'function', 'class', 'interface', 'type', 'enum', 'namespace', 'module'].includes(before)) continue
-      if (after === ':' && before !== '?' || after === '?' && [':', '('].includes(text(i + 2)) || after === '(' || after === '<' && text((pairs.get(i + 1) ?? tokens.length) + 1) === '(') continue
-      typeReferences.references.add(text(i))
+      if ((after === ':' && before !== '?' && frame.condDepth === 0) || after === '?' && [':', '('].includes(text(i + 2)) || after === '(' || after === '<' && text((pairs.get(i + 1) ?? tokens.length) + 1) === '(') continue
+      typeReferences.references.add(current)
     }
   }
 

@@ -38,3 +38,19 @@ test('rewriting a module value escapes quotes and controls without changing adja
   const source = "export type { Value } from './options'; // original\n"
   expect(rewriteModuleSpecifiers(source, () => "./option's\nvalue")).toBe("export type { Value } from './option\\'s\\u000avalue'; // original\n")
 })
+
+test('module references handle CRLF string continuations and spaced import/require calls', () => {
+  const fastPathSource = [
+    'const text = "line1\\\r\nline2"',
+    'import { Foo } from "./foo"',
+  ].join('\n')
+  expect(scanReExportSpecifiers(fastPathSource, { includeImports: true }).map(reference => reference.specifier)).toEqual(['./foo'])
+
+  const spacedSource = [
+    'const text = "line1\\\r\nline2"',
+    'import { Foo } from "./foo"',
+    'export type Bar = import ("./bar").Bar',
+    'import baz = require ("./baz")',
+  ].join('\n')
+  expect(scanReExportSpecifiers(spacedSource, { includeImports: true }).map(reference => reference.specifier)).toEqual(['./foo', './baz', './bar'])
+})

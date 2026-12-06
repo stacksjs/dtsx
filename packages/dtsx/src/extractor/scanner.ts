@@ -1028,7 +1028,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         continue
       }
       if (ch === CH_RPAREN) {
-        parenDepth--
+        if (parenDepth > 0) parenDepth--
         STMT_DELIM_RE.lastIndex = idx + 1
         continue
       }
@@ -1038,7 +1038,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         continue
       }
       if (ch === CH_RBRACKET) {
-        bracketDepth--
+        if (bracketDepth > 0) bracketDepth--
         STMT_DELIM_RE.lastIndex = idx + 1
         continue
       }
@@ -5058,8 +5058,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
       }
       else {
-        pos++
+        const before = pos
         skipToStatementEnd()
+        if (pos === before) pos++
       }
     }
     else if (ch0 === 99 /* c */) {
@@ -5091,8 +5092,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         }
       }
       else {
-        pos++
+        const before = pos
         skipToStatementEnd()
+        if (pos === before) pos++
       }
     }
     else if (ch0 === 101 /* e */ && matchWord('enum')) {
@@ -5147,8 +5149,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         skipLeadingDecorators()
       }
       else {
-        pos++
+        const before = pos
         skipToStatementEnd()
+        if (pos === before) pos++
       }
     }
   }

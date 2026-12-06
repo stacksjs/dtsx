@@ -230,7 +230,12 @@ pub fn functionCount(source: []const u8, tokens: []const syntax.SyntaxToken, nam
     for (tokens, 0..) |token, index| {
         const text = source[token.start..token.end];
         if (depth == 0 and std.mem.eql(u8, text, "function") and index + 1 < tokens.len) {
-            const next = tokens[index + 1];
+            var name_index = index + 1;
+            const maybe_star = tokens[name_index];
+            if (maybe_star.kind == .punctuation and maybe_star.end - maybe_star.start == 1 and source[maybe_star.start] == '*' and name_index + 1 < tokens.len) {
+                name_index += 1;
+            }
+            const next = tokens[name_index];
             if (next.kind == .word and std.mem.eql(u8, source[next.start..next.end], name)) count += 1;
         }
         if (std.mem.eql(u8, text, "{") or std.mem.eql(u8, text, "(") or std.mem.eql(u8, text, "[")) depth += 1 else if (std.mem.eql(u8, text, "}") or std.mem.eql(u8, text, ")") or std.mem.eql(u8, text, "]")) depth -= 1;
@@ -285,7 +290,12 @@ fn collectTopLevelFunctionCounts(allocator: std.mem.Allocator, source: []const u
     for (tokens, 0..) |token, index| {
         const text = source[token.start..token.end];
         if (depth == 0 and token.kind == .word and text.len == 8 and std.mem.eql(u8, text, "function") and index + 1 < tokens.len) {
-            const next = tokens[index + 1];
+            var name_index = index + 1;
+            const maybe_star = tokens[name_index];
+            if (maybe_star.kind == .punctuation and maybe_star.end - maybe_star.start == 1 and source[maybe_star.start] == '*' and name_index + 1 < tokens.len) {
+                name_index += 1;
+            }
+            const next = tokens[name_index];
             if (next.kind == .word) {
                 const name = source[next.start..next.end];
                 const gop = try counts.getOrPut(name);

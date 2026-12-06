@@ -425,6 +425,10 @@ pub fn collectReferences(allocator: std.mem.Allocator, declaration: Declaration,
         }.less);
         var active = std.StringHashMap(i64).init(allocator);
         defer active.deinit();
+        const Frame = struct { close_index: ?usize = null, saw_extends: bool = false, cond_depth: usize = 0 };
+        var frames = std.array_list.Managed(Frame).init(allocator);
+        defer frames.deinit();
+        try frames.append(.{});
         var event: usize = 0;
         for (items, 0..) |token, i| {
             while (event < events.items.len and events.items[event].index <= i) : (event += 1) {
@@ -433,14 +437,35 @@ pub fn collectReferences(allocator: std.mem.Allocator, declaration: Declaration,
                 if (!binding.found_existing) binding.value_ptr.* = 0;
                 binding.value_ptr.* += entry.delta;
             }
-            if (token.kind != .word or value_positions.contains(token.start)) continue;
             const name = source[token.start..token.end];
+            if (frames.items.len > 1 and frames.items[frames.items.len - 1].close_index == i) {
+                _ = frames.pop();
+            } else if (pairs.get(i)) |close_idx| {
+                try frames.append(.{ .close_index = close_idx });
+            }
+            const frame = &frames.items[frames.items.len - 1];
+            if (token.kind != .word) {
+                if (std.mem.eql(u8, name, "?") and frame.saw_extends) {
+                    frame.saw_extends = false;
+                    frame.cond_depth += 1;
+                } else if (std.mem.eql(u8, name, ":") and frame.cond_depth > 0) {
+                    frame.cond_depth -= 1;
+                } else if (std.mem.eql(u8, name, ";") and frame.cond_depth == 0) {
+                    frame.saw_extends = false;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, name, "extends")) {
+                frame.saw_extends = true;
+                continue;
+            }
+            if (value_positions.contains(token.start)) continue;
             if (!types.candidates.contains(name) or generic_names.contains(name) or (active.get(name) orelse 0) > 0) continue;
             const before = if (i > 0) text(source, items, i - 1) else "";
             const after = text(source, items, i + 1);
             if (std.mem.eql(u8, before, "as") and declaration.kind == .export_decl) continue;
             if (oneOf(before, &.{ ".", "const", "let", "var", "function", "class", "interface", "type", "enum", "namespace", "module" })) continue;
-            if ((std.mem.eql(u8, after, ":") and !std.mem.eql(u8, before, "?")) or (std.mem.eql(u8, after, "?") and isPunct(source, items, i + 2, ':'))) continue;
+            if ((std.mem.eql(u8, after, ":") and !std.mem.eql(u8, before, "?") and frame.cond_depth == 0) or (std.mem.eql(u8, after, "?") and isPunct(source, items, i + 2, ':'))) continue;
             if (std.mem.eql(u8, after, "(") or (std.mem.eql(u8, after, "?") and isPunct(source, items, i + 2, '('))) continue;
             if (std.mem.eql(u8, after, "<")) {
                 if (pairs.get(i + 1)) |close| {

@@ -424,8 +424,11 @@ export function processModuleDeclaration(decl: Declaration, keepComments: boolea
     // Add module name
     result += decl.name
 
-    // Extract the body from the original text using indexOf
-    const modBraceIdx = decl.text.indexOf('{')
+    // Extract the body from the original text starting after the module name
+    // so braces inside quoted specifiers like `declare module "pkg/{id}"` are skipped.
+    const nameIdx = decl.text.indexOf(decl.name)
+    const searchFrom = nameIdx !== -1 ? nameIdx + decl.name.length : 0
+    const modBraceIdx = decl.text.indexOf('{', searchFrom)
     if (modBraceIdx !== -1) {
       result += ` ${decl.text.slice(modBraceIdx)}`
     }

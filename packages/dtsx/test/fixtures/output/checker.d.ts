@@ -1,4 +1,4 @@
-import { __String, and, Decorator, DiagnosticWithLocation, ExportAssignment, ExportSpecifier, Identifier, ModuleDeclaration, Node, not, or, PropertyAssignment, Signature, some, Symbol, SymbolId, Type, TypeChecker, TypeCheckerHost } from './_namespaces/ts.js';
+import { __String, Decorator, DiagnosticWithLocation, ExportAssignment, ExportSpecifier, Identifier, ModuleDeclaration, Node, PropertyAssignment, Signature, Symbol, SymbolId, Type, TypeChecker, TypeCheckerHost } from './_namespaces/ts.js';
 /** @internal */
 export declare function getNodeId(node: Node): number;
 /** @internal */

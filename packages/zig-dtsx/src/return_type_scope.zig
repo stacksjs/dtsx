@@ -158,9 +158,9 @@ pub const Scope = struct {
         var output = std.array_list.Managed(u8).init(alloc);
         for (exports.items) |result| try local_names.append(result.name);
         for (parsed.declarations.items) |declaration| {
+            if (output.items.len > 0) try output.append('\n');
             if (self.generics.len > 0 and (declaration.kind == .type_decl or declaration.kind == .interface_decl)) {
                 try output.appendSlice(try liftCapturedDeclaration(alloc, declaration, self.generics, self.helper.?, local_names.items));
-                try output.append('\n');
                 continue;
             }
             var text = if (declaration.kind == .variable_decl) emitter.processVariableDeclaration(alloc, declaration, false) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidContext else declaration.text;
@@ -176,7 +176,6 @@ pub const Scope = struct {
                 text = text[tokens[first].start..];
             }
             try output.appendSlice(text);
-            try output.append('\n');
         }
         return .{ .declarations = try alloc.dupe(Declaration, parsed.declarations.items), .text = try output.toOwnedSlice(), .exports = try exports.toOwnedSlice() };
     }
@@ -236,17 +235,40 @@ fn hasName(names: []const []const u8, word: []const u8) bool {
 fn rewriteCaptured(alloc: std.mem.Allocator, text: []const u8, captures: []const Capture, locals: []const []const u8, shadow: []const []const u8, strip_const: bool) Error![]const u8 {
     const tokens = try syntax.tokenizeDeclarationSyntax(alloc, text);
     defer alloc.free(tokens);
+    const Frame = struct { saw_extends: bool = false, cond_depth: usize = 0 };
+    var frames = std.array_list.Managed(Frame).init(alloc);
+    defer frames.deinit();
+    try frames.append(.{});
     var output = std.array_list.Managed(u8).init(alloc);
     var cursor: usize = 0;
     var index: usize = 0;
     while (index < tokens.len) : (index += 1) {
         const token = tokens[index];
-        if (token.kind != .word) continue;
         const word = text[token.start..token.end];
+        const frame = &frames.items[frames.items.len - 1];
+        if (token.kind != .word) {
+            if (std.mem.eql(u8, word, "(") or std.mem.eql(u8, word, "[") or std.mem.eql(u8, word, "{") or std.mem.eql(u8, word, "<")) {
+                try frames.append(.{});
+            } else if ((std.mem.eql(u8, word, ")") or std.mem.eql(u8, word, "]") or std.mem.eql(u8, word, "}") or (std.mem.eql(u8, word, ">") and (token.start == 0 or text[token.start - 1] != '='))) and frames.items.len > 1) {
+                _ = frames.pop();
+            } else if (std.mem.eql(u8, word, "?") and frame.saw_extends) {
+                frame.saw_extends = false;
+                frame.cond_depth += 1;
+            } else if (std.mem.eql(u8, word, ":") and frame.cond_depth > 0) {
+                frame.cond_depth -= 1;
+            } else if (std.mem.eql(u8, word, ";") and frame.cond_depth == 0) {
+                frame.saw_extends = false;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, word, "extends")) {
+            frame.saw_extends = true;
+            continue;
+        }
         const next = if (index + 1 < tokens.len) text[tokens[index + 1].start..tokens[index + 1].end] else "";
         const after = if (index + 2 < tokens.len) text[tokens[index + 2].start..tokens[index + 2].end] else "";
         const previous = if (index > 0) text[tokens[index - 1].start..tokens[index - 1].end] else "";
-        if (std.mem.eql(u8, next, ":") or (std.mem.eql(u8, next, "?") and std.mem.eql(u8, after, ":"))) continue;
+        if ((std.mem.eql(u8, next, ":") and frame.cond_depth == 0) or (std.mem.eql(u8, next, "?") and std.mem.eql(u8, after, ":"))) continue;
         if (strip_const and std.mem.eql(u8, word, "const")) {
             try output.appendSlice(text[cursor..token.start]);
             cursor = token.end;
@@ -273,6 +295,7 @@ fn rewriteCaptured(alloc: std.mem.Allocator, text: []const u8, captures: []const
             }
             if (std.mem.eql(u8, next, "<")) {
                 try output.appendSlice(", ");
+                try frames.append(.{});
                 index += 1;
                 cursor = tokens[index].end;
             } else {
