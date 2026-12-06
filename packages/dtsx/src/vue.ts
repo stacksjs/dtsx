@@ -574,7 +574,7 @@ function splitTypeMembers(body: string): string[] {
       continue
     }
     if (ch === '{' || ch === '[' || ch === '(' || ch === '<') depth++
-    else if (ch === '}' || ch === ']' || ch === ')' || (ch === '>' && text[i - 1] !== '=')) {
+    else if (ch === '}' || ch === ']' || ch === ')' || (ch === '>' && body[i - 1] !== '=')) {
       if (depth > 0) depth--
     }
     if ((ch === ';' || ch === ',' || ch === '\n') && depth === 0) {

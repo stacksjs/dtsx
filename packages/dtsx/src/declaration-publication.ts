@@ -207,12 +207,13 @@ export async function publishDeclarationOutputs(
     if (stagedRes.status === 'rejected') throw stagedRes.reason
     if (cleanRes.status === 'rejected') throw cleanRes.reason
     if (inspectRes.status === 'rejected') throw inspectRes.reason
+    const resolvedCanonicalOutdir = canonRes.value
     const inspected = inspectRes.value
     const verifiedParents = new Set<string>()
     for (const path of outputs.keys()) {
       const parentDir = dirname(path)
       if (!verifiedParents.has(parentDir)) {
-        await containedParent(path, canonicalOutdir!)
+        await containedParent(path, resolvedCanonicalOutdir)
         verifiedParents.add(parentDir)
       }
     }
@@ -224,7 +225,7 @@ export async function publishDeclarationOutputs(
     for (const path of existing.keys()) {
       const parentDir = dirname(path)
       if (!verifiedParents.has(parentDir)) {
-        await containedParent(path, canonicalOutdir!)
+        await containedParent(path, resolvedCanonicalOutdir)
         verifiedParents.add(parentDir)
       }
     }
@@ -274,7 +275,7 @@ export async function publishDeclarationOutputs(
       if (!target.existing) continue
       const parentDir = dirname(target.path)
       if (!backupVerifiedParents.has(parentDir)) {
-        await containedParent(target.path, canonicalOutdir)
+        await containedParent(target.path, resolvedCanonicalOutdir)
         backupVerifiedParents.add(parentDir)
       }
       backupTargets.push(target)
@@ -301,11 +302,11 @@ export async function publishDeclarationOutputs(
       if (!target.staged || !target.stagedIdentity) continue
       const parentDir = dirname(target.path)
       if (!commitVerifiedParents.has(parentDir)) {
-        await containedParent(target.path, canonicalOutdir)
+        await containedParent(target.path, resolvedCanonicalOutdir)
         if (!ensuredDirs.has(parentDir)) {
           await ensureDirectory(parentDir, created)
           ensuredDirs.add(parentDir)
-          await containedParent(target.path, canonicalOutdir)
+          await containedParent(target.path, resolvedCanonicalOutdir)
         }
         commitVerifiedParents.add(parentDir)
       }

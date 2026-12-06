@@ -234,10 +234,10 @@ export function processSourceWithContext(sourceCode: string, context: SourceEmis
   if (!contextLib) throw new Error('Native contextual emission is unavailable in the selected zig-dtsx library; build a library with context ABI v1')
   const maxBytes = sourceCode.length * 3
   if (maxBytes > inputBuf.length) {
-    inputBuf = new Uint8Array(maxBytes)
+    inputBuf = Buffer.allocUnsafe(maxBytes)
     inputPtr = ptr(inputBuf)
   }
-  const { written } = encoder.encodeInto(sourceCode, inputBuf)
+  const written = hasUtf8Write ? (inputBuf as any).utf8Write(sourceCode, 0) : encoder.encodeInto(sourceCode, inputBuf).written
   const serializedContext = JSON.stringify(context)
   if (typeof serializedContext !== 'string') throw new Error('Invalid native emission context')
   const contextBytes = encoder.encode(serializedContext)
