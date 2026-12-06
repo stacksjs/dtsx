@@ -1437,7 +1437,10 @@ fn processDeclarationsInternal(
                         const kind: []const u8 = if (decl.modifiers) |mods| (if (mods.len > 0) mods[0] else "const") else "const";
                         if (slot.* == null) slot.* = try inferVariableDeclaration(alloc, decl, kind);
                         const inf = slot.*.?;
-                        if (inf.default_val == null or !keep_comments) {
+                        // A generated @defaultValue is emitted whether or not source
+                        // comments are kept; only a declaration without one can
+                        // skip the full comment-merging path.
+                        if (inf.default_val == null) {
                             if (result.items.len > 0) try result.append('\n');
                             try appendFormattedComments(&result, decl.leading_comments, keep_comments);
                             if (decl.is_exported) try result.appendSlice("export ");
