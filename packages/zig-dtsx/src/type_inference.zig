@@ -149,6 +149,23 @@ fn isJsxTagNameChar(c: u8) bool {
     return ch.isIdentChar(c) or c == '.' or c == ':' or c == '-';
 }
 
+/// Whether `value` is wrapped in one pair of parentheses that spans it. Only
+/// parentheses are counted: a JSX closing tag (`</ul>)`) must not be read as
+/// the start of a regex literal, which would swallow the closing parenthesis.
+fn hasBalancedOuterParentheses(value: []const u8) bool {
+    if (value.len < 2 or value[0] != '(' or value[value.len - 1] != ')') return false;
+    var depth: usize = 0;
+    for (value, 0..) |c, i| {
+        if (c == '(') {
+            depth += 1;
+        } else if (c == ')') {
+            depth -= 1;
+            if (depth == 0) return i == value.len - 1;
+        }
+    }
+    return false;
+}
+
 /// Detect a complete JSX element or fragment without assuming a particular JSX
 /// runtime. This deliberately requires a matching outer close or a self-close,
 /// keeping angle-bracket assertions and generic arrow functions distinct.
@@ -5486,9 +5503,7 @@ pub fn inferFunctionType(alloc: std.mem.Allocator, value: []const u8, in_union: 
                 return_type = explicit_return_type;
             } else if (body.len > 0 and body[0] == '{') {
                 return_type = try inferFunctionBodyReturnType(alloc, body, signature.params, depth + 1);
-            } else if (isJsxExpression(body) or (body.len >= 2 and body[0] == '(' and body[body.len - 1] == ')' and
-                findMatchingBracket(body, 0, '(', ')') == body.len - 1 and isJsxExpression(trim(body[1 .. body.len - 1]))))
-            {
+            } else if (isJsxExpression(body) or (hasBalancedOuterParentheses(body) and isJsxExpression(trim(body[1 .. body.len - 1])))) {
                 // An arrow inside JSX attributes or children is an
                 // implementation detail, not a higher-order return value.
                 return_type = "JSX.Element";
