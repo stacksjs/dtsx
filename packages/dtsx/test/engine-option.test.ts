@@ -7,11 +7,17 @@ import { generate } from '../src/generator'
 import { emitWithNativeEngine, nativeEngineAvailable, parseDeclarationEngine, resolveDeclarationEngine, setDeclarationEngine } from '../src/native-engine'
 import { clearResultCache, processSource, processSourceDirect } from '../src/process-source'
 
-// Native unwraps awaited promises; the TypeScript engine does not. The
-// difference shows which engine produced a declaration.
-const awaited = 'export const value = await Promise.resolve(1)'
-const nativeOutput = 'export declare const value: number;'
-const typescriptOutput = 'export declare const value: unknown;'
+// Native writes module specifiers with single quotes; the TypeScript engine
+// keeps the quotes of the source. The difference shows which engine produced
+// a declaration. (The engines are held to the same inferred types, so a type
+// cannot tell them apart: `await` unwrapping was the marker until the
+// TypeScript engine learned it too.)
+const marked = 'import type { Value } from "./value"\nexport const value: Value = 1'
+const nativeOutput = `import type { Value } from './value';`
+const typescriptOutput = `import type { Value } from "./value";`
+const declaration = 'export declare const value: Value;'
+const nativeDeclarations = `${nativeOutput}\n${declaration}`
+const typescriptDeclarations = `${typescriptOutput}\n${declaration}`
 const cli = join(import.meta.dir, '../bin/cli.ts')
 const nativeModule = JSON.stringify(join(import.meta.dir, '../src/native-engine'))
 
@@ -84,82 +90,82 @@ console.log(JSON.stringify([...fromEnvironment, resolveDeclarationEngine()]))`
 
 describe('the typescript engine is always selectable', () => {
   test('processSource and processSourceDirect take an engine', () => {
-    expect(processSource(awaited, 'option.ts', true, ['bun'], false, 'typescript')).toBe(typescriptOutput)
-    expect(processSourceDirect(awaited, 'option.ts', true, ['bun'], false, 'typescript')).toBe(typescriptOutput)
+    expect(processSource(marked, 'option.ts', true, ['bun'], false, 'typescript')).toBe(typescriptDeclarations)
+    expect(processSourceDirect(marked, 'option.ts', true, ['bun'], false, 'typescript')).toBe(typescriptDeclarations)
   })
 
   test('the native emitter declines an emission that asks for typescript', () => {
-    expect(emitWithNativeEngine(awaited, { keepComments: true, isolatedDeclarations: false, engine: 'typescript' })).toBeNull()
+    expect(emitWithNativeEngine(marked, { keepComments: true, isolatedDeclarations: false, engine: 'typescript' })).toBeNull()
     expect(nativeEngineAvailable('typescript')).toBe(false)
   })
 
   test('the process engine applies to calls that name none', () => {
     setDeclarationEngine('typescript')
-    expect(processSource(awaited, 'process-default.ts')).toBe(typescriptOutput)
+    expect(processSource(marked, 'process-default.ts')).toBe(typescriptDeclarations)
     expect(nativeEngineAvailable()).toBe(false)
   })
 
   test('generate honours the engine option and rejects an unknown one', () => directory(async (root) => {
-    const entry = join(root, 'awaited.ts')
-    await writeFile(entry, `${awaited}\n`)
+    const entry = join(root, 'marked.ts')
+    await writeFile(entry, `${marked}\n`)
     const base: DtsGenerationOption = { entrypoints: [entry], outdir: join(root, 'out'), clean: false, outputStructure: 'flat', logLevel: 'silent' }
     await generate({ ...base, engine: 'typescript' })
-    expect(await readFile(join(root, 'out', 'awaited.d.ts'), 'utf8')).toContain(typescriptOutput)
+    expect(await readFile(join(root, 'out', 'marked.d.ts'), 'utf8')).toContain(typescriptOutput)
     await expect(generate({ ...base, engine: 'zig' as any })).rejects.toThrow('Invalid engine "zig"')
   }))
 })
 
 describe.skipIf(!nativeEngineAvailable('native'))('native is the default and stays selectable', () => {
   test('each engine keeps its own cached result for one file', () => {
-    expect(processSource(awaited, 'shared.ts')).toBe(nativeOutput)
-    expect(processSource(awaited, 'shared.ts', true, ['bun'], false, 'typescript')).toBe(typescriptOutput)
-    expect(processSource(awaited, 'shared.ts', true, ['bun'], false, 'native')).toBe(nativeOutput)
+    expect(processSource(marked, 'shared.ts')).toBe(nativeDeclarations)
+    expect(processSource(marked, 'shared.ts', true, ['bun'], false, 'typescript')).toBe(typescriptDeclarations)
+    expect(processSource(marked, 'shared.ts', true, ['bun'], false, 'native')).toBe(nativeDeclarations)
     setDeclarationEngine('typescript')
-    expect(processSource(awaited, 'shared.ts')).toBe(typescriptOutput)
-    expect(processSource(awaited, 'shared.ts', true, ['bun'], false, 'native')).toBe(nativeOutput)
+    expect(processSource(marked, 'shared.ts')).toBe(typescriptDeclarations)
+    expect(processSource(marked, 'shared.ts', true, ['bun'], false, 'native')).toBe(nativeDeclarations)
   })
 
   test('generate defaults to native and accepts it by name', () => directory(async (root) => {
-    const entry = join(root, 'awaited.ts')
-    await writeFile(entry, `${awaited}\n`)
+    const entry = join(root, 'marked.ts')
+    await writeFile(entry, `${marked}\n`)
     const base: DtsGenerationOption = { entrypoints: [entry], outdir: join(root, 'out'), clean: false, outputStructure: 'flat', logLevel: 'silent' }
     for (const engine of [undefined, 'native'] as const) {
       await generate({ ...base, engine })
-      expect(await readFile(join(root, 'out', 'awaited.d.ts'), 'utf8')).toContain(nativeOutput)
+      expect(await readFile(join(root, 'out', 'marked.d.ts'), 'utf8')).toContain(nativeOutput)
     }
   }))
 
   test('the CLI --engine flag works on every command, in either position and form', () => directory(async (root) => {
     await mkdir(join(root, 'src'))
-    await writeFile(join(root, 'src/awaited.ts'), `${awaited}\n`)
-    expect(run(['emit', 'src/awaited.ts'], { cwd: root }).stdout).toContain(nativeOutput)
-    expect(run(['emit', 'src/awaited.ts', '--engine', 'native'], { cwd: root, engine: 'typescript' }).stdout).toContain(nativeOutput)
-    expect(run(['emit', 'src/awaited.ts', '--engine', 'typescript'], { cwd: root }).stdout).toContain(typescriptOutput)
-    expect(run(['--engine=typescript', 'emit', 'src/awaited.ts'], { cwd: root }).stdout).toContain(typescriptOutput)
-    expect(run(['emit', 'src/awaited.ts'], { cwd: root, engine: 'typescript' }).stdout).toContain(typescriptOutput)
-    expect(run(['stdin', '--engine', 'typescript'], { stdin: awaited }).stdout).toContain(typescriptOutput)
-    expect(run(['stdin'], { stdin: awaited }).stdout).toContain(nativeOutput)
+    await writeFile(join(root, 'src/marked.ts'), `${marked}\n`)
+    expect(run(['emit', 'src/marked.ts'], { cwd: root }).stdout).toContain(nativeOutput)
+    expect(run(['emit', 'src/marked.ts', '--engine', 'native'], { cwd: root, engine: 'typescript' }).stdout).toContain(nativeOutput)
+    expect(run(['emit', 'src/marked.ts', '--engine', 'typescript'], { cwd: root }).stdout).toContain(typescriptOutput)
+    expect(run(['--engine=typescript', 'emit', 'src/marked.ts'], { cwd: root }).stdout).toContain(typescriptOutput)
+    expect(run(['emit', 'src/marked.ts'], { cwd: root, engine: 'typescript' }).stdout).toContain(typescriptOutput)
+    expect(run(['stdin', '--engine', 'typescript'], { stdin: marked }).stdout).toContain(typescriptOutput)
+    expect(run(['stdin'], { stdin: marked }).stdout).toContain(nativeOutput)
 
     expect(run(['--project', 'src', '--outdir', 'project-ts', '--engine', 'typescript'], { cwd: root }).exitCode).toBe(0)
-    expect(await readFile(join(root, 'project-ts/awaited.d.ts'), 'utf8')).toContain(typescriptOutput)
+    expect(await readFile(join(root, 'project-ts/marked.d.ts'), 'utf8')).toContain(typescriptOutput)
     expect(run(['--project', 'src', '--outdir', 'project-native'], { cwd: root }).exitCode).toBe(0)
-    expect(await readFile(join(root, 'project-native/awaited.d.ts'), 'utf8')).toContain(nativeOutput)
+    expect(await readFile(join(root, 'project-native/marked.d.ts'), 'utf8')).toContain(nativeOutput)
 
     const generated = run(['generate', '--root', 'src', '--outdir', 'generated-ts', '--engine', 'typescript', '--log-level', 'silent'], { cwd: root })
     expect(generated.exitCode, generated.stderr).toBe(0)
-    expect(await readFile(join(root, 'generated-ts/awaited.d.ts'), 'utf8')).toContain(typescriptOutput)
+    expect(await readFile(join(root, 'generated-ts/marked.d.ts'), 'utf8')).toContain(typescriptOutput)
   }), 60_000)
 
   test('a config file selects the engine and the flag overrides it', () => directory(async (root) => {
     await mkdir(join(root, 'src'))
-    await writeFile(join(root, 'src/awaited.ts'), `${awaited}\n`)
+    await writeFile(join(root, 'src/marked.ts'), `${marked}\n`)
     await writeFile(join(root, 'dtsx.config.ts'), `export default { engine: 'typescript' }\n`)
     const fromConfig = run(['generate', '--root', 'src', '--outdir', 'from-config', '--log-level', 'silent'], { cwd: root })
     expect(fromConfig.exitCode, fromConfig.stderr).toBe(0)
-    expect(await readFile(join(root, 'from-config/awaited.d.ts'), 'utf8')).toContain(typescriptOutput)
+    expect(await readFile(join(root, 'from-config/marked.d.ts'), 'utf8')).toContain(typescriptOutput)
     const overridden = run(['generate', '--root', 'src', '--outdir', 'overridden', '--engine', 'native', '--log-level', 'silent'], { cwd: root })
     expect(overridden.exitCode, overridden.stderr).toBe(0)
-    expect(await readFile(join(root, 'overridden/awaited.d.ts'), 'utf8')).toContain(nativeOutput)
+    expect(await readFile(join(root, 'overridden/marked.d.ts'), 'utf8')).toContain(nativeOutput)
   }), 60_000)
 })
 
