@@ -95,14 +95,15 @@ pub fn runOnThreads(comptime Ctx: type, comptime worker: fn (Ctx) void, alloc: s
         return;
     }
     if (!direct_libc) {
-        const threads = try alloc.alloc(?std.Thread, contexts.len);
+        const threads = try alloc.alloc(?std.Thread, contexts.len - 1);
         defer alloc.free(threads);
-        for (contexts, threads) |ctx, *thread| {
+        for (contexts[1..], threads) |ctx, *thread| {
             thread.* = std.Thread.spawn(.{}, worker, .{ctx}) catch blk: {
                 worker(ctx);
                 break :blk null;
             };
         }
+        worker(contexts[0]);
         for (threads) |thread| {
             if (thread) |started| started.join();
         }
@@ -116,7 +117,7 @@ pub fn runOnThreads(comptime Ctx: type, comptime worker: fn (Ctx) void, alloc: s
             return null;
         }
     }.run;
-    const threads = try alloc.alloc(?c.pthread_t, contexts.len);
+    const threads = try alloc.alloc(?c.pthread_t, contexts.len - 1);
     defer alloc.free(threads);
     var attributes: c.pthread_attr_t = undefined;
     const sized = c.pthread_attr_init(&attributes) == .SUCCESS;
@@ -124,7 +125,7 @@ pub fn runOnThreads(comptime Ctx: type, comptime worker: fn (Ctx) void, alloc: s
         _ = c.pthread_attr_destroy(&attributes);
     };
     if (sized) _ = c.pthread_attr_setstacksize(&attributes, worker_stack_size);
-    for (contexts, threads) |*ctx, *thread| {
+    for (contexts[1..], threads) |*ctx, *thread| {
         var handle: c.pthread_t = undefined;
         if (c.pthread_create(&handle, if (sized) &attributes else null, entry, @ptrCast(@constCast(ctx))) == .SUCCESS) {
             thread.* = handle;
@@ -133,6 +134,7 @@ pub fn runOnThreads(comptime Ctx: type, comptime worker: fn (Ctx) void, alloc: s
             worker(ctx.*);
         }
     }
+    worker(contexts[0]);
     for (threads) |thread| {
         if (thread) |started| _ = c.pthread_join(started, null);
     }

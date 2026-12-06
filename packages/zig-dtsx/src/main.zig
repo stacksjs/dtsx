@@ -76,6 +76,7 @@ const c = if (builtin.os.tag == .windows) struct {
     pub const O_RDWR: c_int = 2;
     pub const O_CREAT: c_int = if (bsd_libc) 0x0200 else 0o100;
     pub const O_TRUNC: c_int = if (bsd_libc) 0x0400 else 0o1000;
+    pub const O_EXCL: c_int = if (bsd_libc) 0x0800 else 0o200;
 
     // Stdio FILE* globals. The on-disk symbol names differ between BSD
     // libcs (`__stdinp` etc.) and glibc/musl (`stdin` etc.), so resolve
@@ -221,8 +222,34 @@ fn fileHolds(fd: c_int, size: c_long, data: []const u8) bool {
 /// and cut only when it used to be longer: opening with O_TRUNC instead makes
 /// the filesystem release the old blocks and allocate them again, about twice
 /// the cost.
-fn replaceFileContents(dir_fd: ?c_int, name: [*:0]const u8, data: []const u8) !void {
+fn replaceFileContents(dir_fd: ?c_int, name: [*:0]const u8, data: []const u8, fresh_hint: ?*std.atomic.Value(bool)) !void {
     const mode = @as(c_uint, 0o644);
+    // Fast path for fresh output directories: O_WRONLY | O_CREAT | O_EXCL creates
+    // the file in one openat syscall and skips lseek(SEEK_END) / read-compare / ftruncate.
+    // On the first EEXIST (existing output dir), clear the hint for remaining files.
+    if (fresh_hint) |hint| {
+        if (hint.load(.monotonic)) {
+            const fresh_flags = c.O_WRONLY | c.O_CREAT | c.O_EXCL;
+            const fd = if (dir_fd) |dir| c.openat(dir, name, fresh_flags, mode) else c.open(name, fresh_flags, mode);
+            if (fd >= 0) {
+                var closed = false;
+                defer if (!closed) {
+                    _ = c.close(fd);
+                };
+                var offset: usize = 0;
+                while (offset < data.len) {
+                    const count = c.write(fd, data.ptr + offset, data.len - offset);
+                    if (count <= 0) return error.OutputWriteFailure;
+                    offset += @as(usize, @intCast(count));
+                }
+                const close_result = c.close(fd);
+                closed = true;
+                if (close_result != 0) return error.OutputWriteFailure;
+                return;
+            }
+            hint.store(false, .monotonic);
+        }
+    }
     // Reading the old contents needs read access; a write-only file is
     // simply rewritten.
     var readable = true;
@@ -263,7 +290,7 @@ fn writeFile(alloc: std.mem.Allocator, path: []const u8, data: []const u8) !void
         defer alloc.free(with_newline);
         @memcpy(with_newline[0..data.len], data);
         with_newline[data.len] = '\n';
-        return replaceFileContents(null, path_z.ptr, with_newline);
+        return replaceFileContents(null, path_z.ptr, with_newline, null);
     }
     // As on POSIX, a file that already holds this declaration is left alone.
     if (readFile(alloc, path)) |existing| {
@@ -422,6 +449,7 @@ const WorkerCtx = struct {
     tasks: []const FileTask,
     failures: []?anyerror,
     next_index: *std.atomic.Value(usize),
+    fresh_outdir: *std.atomic.Value(bool),
 };
 
 fn readProjectSource(alloc: std.mem.Allocator, input_dir_fd: c_int, input_name_z: [*:0]const u8) ![]const u8 {
@@ -515,7 +543,7 @@ fn processFileTask(alloc: std.mem.Allocator, ctx: WorkerCtx, task: FileTask) !vo
     } else {
         // Preserve the existing NUL-allocation contract and trailing newline.
         @as([*]u8, @constCast(output.ptr))[output.len] = '\n';
-        try replaceFileContents(ctx.output_dir_fd, task.output_name_z, output.ptr[0 .. output.len + 1]);
+        try replaceFileContents(ctx.output_dir_fd, task.output_name_z, output.ptr[0 .. output.len + 1], ctx.fresh_outdir);
     }
 }
 
@@ -540,36 +568,62 @@ fn workerFn(ctx: WorkerCtx) void {
     }
 }
 
-/// Read context: shared task slice with atomic work-stealing cursor.
-const ReadCtx = struct {
+/// Combined read + emit worker context: reads all project sources in phase 1,
+/// synchronizes on `read_completed == tasks.len`, and when no module augmentations
+/// or read failures occurred, immediately proceeds into phase 2 emission on the
+/// exact same warm threads (eliminating a second pthread spawn/join wave).
+const ProjectWorkerCtx = struct {
     input_dir_fd: c_int,
+    output_dir_fd: c_int,
     tasks: []FileTask,
     failures: []?anyerror,
-    next_index: *std.atomic.Value(usize),
+    read_next: *std.atomic.Value(usize),
+    read_completed: *std.atomic.Value(usize),
+    work_next: *std.atomic.Value(usize),
     has_potential_augmentation: *std.atomic.Value(bool),
+    any_read_failure: *std.atomic.Value(bool),
+    fresh_outdir: *std.atomic.Value(bool),
 };
 
 /// Sources outlive the workers and are released with the process, so they
 /// come from the thread-safe C allocator instead of the setup arena.
-fn readWorkerFn(ctx: ReadCtx) void {
+fn projectWorkerFn(ctx: ProjectWorkerCtx) void {
     var local_aug = false;
     const total = ctx.tasks.len;
     const batch_size: usize = 4;
     while (true) {
-        const start = ctx.next_index.fetchAdd(batch_size, .monotonic);
+        const start = ctx.read_next.fetchAdd(batch_size, .monotonic);
         if (start >= total) break;
         const end = @min(start + batch_size, total);
         for (start..end) |idx| {
             ctx.tasks[idx].source = readProjectSource(std.heap.c_allocator, ctx.input_dir_fd, ctx.tasks[idx].input_name_z) catch |err| {
                 ctx.failures[idx] = err;
+                ctx.any_read_failure.store(true, .monotonic);
+                _ = ctx.read_completed.fetchAdd(1, .release);
                 continue;
             };
             if (!local_aug and !ctx.has_potential_augmentation.load(.monotonic) and augmentation_graph.mayAugmentModule(ctx.tasks[idx].source)) {
                 local_aug = true;
                 ctx.has_potential_augmentation.store(true, .monotonic);
             }
+            _ = ctx.read_completed.fetchAdd(1, .release);
         }
     }
+    // Wait until every file has finished Phase 1 so augmentation & error flags are final.
+    while (ctx.read_completed.load(.acquire) < total) {
+        std.atomic.spinLoopHint();
+    }
+    if (ctx.any_read_failure.load(.monotonic) or ctx.has_potential_augmentation.load(.monotonic)) return;
+
+    // Phase 2 on the same warm threads when no augmentation graph planning is needed.
+    const emit_ctx: WorkerCtx = .{
+        .output_dir_fd = ctx.output_dir_fd,
+        .tasks = ctx.tasks,
+        .failures = ctx.failures,
+        .next_index = ctx.work_next,
+        .fresh_outdir = ctx.fresh_outdir,
+    };
+    workerFn(emit_ctx);
 }
 
 /// Threads worth starting for `file_count` files: each needs about 8 files to
@@ -679,33 +733,44 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
         }
     }
 
-    // Every source is read exactly once, before planning, on as many threads
-    // as the emission below uses. Workers also pre-screen for `declare module '...'`
-    // in parallel so augmentation-free projects skip path resolution and graph setup.
+    // Every source is read once in Phase 1. When no module augmentations or read
+    // failures exist (the common case), the same warm worker threads immediately
+    // run Phase 2 emission & write without spawning a second thread pool.
     const thread_count = projectThreadCount(filenames.len);
     var has_potential_augmentation = std.atomic.Value(bool).init(false);
+    var any_read_failure = std.atomic.Value(bool).init(false);
+    var fresh_outdir = std.atomic.Value(bool).init(true);
     {
         var read_next = std.atomic.Value(usize).init(0);
-        const read_contexts = try sa.alloc(ReadCtx, thread_count);
-        for (read_contexts) |*ctx| {
+        var read_completed = std.atomic.Value(usize).init(0);
+        var work_next = std.atomic.Value(usize).init(0);
+        const project_contexts = try sa.alloc(ProjectWorkerCtx, thread_count);
+        for (project_contexts) |*ctx| {
             ctx.* = .{
                 .input_dir_fd = input_dir_fd,
+                .output_dir_fd = output_dir_fd,
                 .tasks = tasks,
                 .failures = failures,
-                .next_index = &read_next,
+                .read_next = &read_next,
+                .read_completed = &read_completed,
+                .work_next = &work_next,
                 .has_potential_augmentation = &has_potential_augmentation,
+                .any_read_failure = &any_read_failure,
+                .fresh_outdir = &fresh_outdir,
             };
         }
-        try platform.runOnThreads(ReadCtx, readWorkerFn, sa, read_contexts);
+        try platform.runOnThreads(ProjectWorkerCtx, projectWorkerFn, sa, project_contexts);
     }
-    for (filenames, failures) |filename, failure| {
-        if (failure) |err| {
-            writeErr("error: ");
-            writeErr(filename);
-            writeErr(": ");
-            writeErr(@errorName(err));
-            writeErr("\n");
-            return err;
+    if (any_read_failure.load(.monotonic)) {
+        for (filenames, failures) |filename, failure| {
+            if (failure) |err| {
+                writeErr("error: ");
+                writeErr(filename);
+                writeErr(": ");
+                writeErr(@errorName(err));
+                writeErr("\n");
+                return err;
+            }
         }
     }
     if (has_potential_augmentation.load(.monotonic)) {
@@ -745,15 +810,21 @@ fn processProject(alloc: std.mem.Allocator, project_dir: []const u8, out_dir: []
                 .augmentationImports = imports,
             }, file.source);
         }
-    }
 
-    // Emit and write on the same number of threads using dynamic work-stealing.
-    var work_next = std.atomic.Value(usize).init(0);
-    const contexts = try sa.alloc(WorkerCtx, thread_count);
-    for (contexts) |*ctx| {
-        ctx.* = .{ .output_dir_fd = output_dir_fd, .tasks = tasks, .failures = failures, .next_index = &work_next };
+        // Emit and write after augmentation planning.
+        var work_next = std.atomic.Value(usize).init(0);
+        const contexts = try sa.alloc(WorkerCtx, thread_count);
+        for (contexts) |*ctx| {
+            ctx.* = .{
+                .output_dir_fd = output_dir_fd,
+                .tasks = tasks,
+                .failures = failures,
+                .next_index = &work_next,
+                .fresh_outdir = &fresh_outdir,
+            };
+        }
+        try platform.runOnThreads(WorkerCtx, workerFn, sa, contexts);
     }
-    try platform.runOnThreads(WorkerCtx, workerFn, sa, contexts);
     try checkTaskFailures(tasks, failures);
 }
 
