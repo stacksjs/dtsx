@@ -16,6 +16,7 @@ test('operation still succeeds', async () => {
   const value = { preserved: true }
   const result = ${asynchronous ? 'await traceAsync("probe", async () => value)' : 'traceSync("probe", () => value)'}
   expect(result).toBe(value)
+  console.log('probe operation succeeded')
 })
 `)
       const child = Bun.spawn([process.execPath, 'test', '--no-env-file', './probe.test.ts'], {
@@ -23,7 +24,8 @@ test('operation still succeeds', async () => {
       })
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
       expect(code, stdout + stderr).toBe(1)
-      expect(stderr).toContain('(pass) operation still succeeds')
+      // Printed by the probe itself: Bun leaves `(pass)` lines out when it detects an AI agent in the environment.
+      expect(stdout).toContain('probe operation succeeded')
       expect(stderr).toContain('DTSX phase observation failed')
     }
     finally { await rm(directory, { recursive: true, force: true }) }
