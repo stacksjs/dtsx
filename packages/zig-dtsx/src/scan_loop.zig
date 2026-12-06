@@ -163,7 +163,7 @@ pub fn scanMainLoop(s: *Scanner) !void {
     }
 }
 
-fn skipLeadingDecorators(s: *Scanner) void {
+pub fn skipLeadingDecorators(s: *Scanner) void {
     while (s.pos < s.len and s.source[s.pos] == ch.CH_AT) {
         s.pos += 1;
         s.skipWhitespaceAndComments();
@@ -171,19 +171,25 @@ fn skipLeadingDecorators(s: *Scanner) void {
             _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
         } else {
             _ = s.readIdent();
-            while (s.pos < s.len) {
+        }
+        while (s.pos < s.len) {
+            const before_ws = s.pos;
+            s.skipWhitespaceAndComments();
+            if (s.pos >= s.len) break;
+            const dc = s.source[s.pos];
+            if (dc == ch.CH_DOT) {
+                s.pos += 1;
                 s.skipWhitespaceAndComments();
-                if (s.pos >= s.len) break;
-                const dc = s.source[s.pos];
-                if (dc == ch.CH_DOT) {
-                    s.pos += 1;
-                    s.skipWhitespaceAndComments();
-                    _ = s.readIdent();
-                } else if (dc == ch.CH_LBRACKET) {
-                    _ = s.findMatchingClose(ch.CH_LBRACKET, ch.CH_RBRACKET);
-                } else if (dc == ch.CH_LPAREN) {
-                    _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
-                } else break;
+                _ = s.readIdent();
+            } else if (dc == ch.CH_LBRACKET and ch.indexOfChar(s.source[before_ws..s.pos], '\n', 0) == null) {
+                _ = s.findMatchingClose(ch.CH_LBRACKET, ch.CH_RBRACKET);
+            } else if (dc == ch.CH_LANGLE) {
+                _ = s.findMatchingClose(ch.CH_LANGLE, ch.CH_RANGLE);
+            } else if (dc == ch.CH_LPAREN) {
+                _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
+            } else {
+                s.pos = before_ws;
+                break;
             }
         }
         s.skipWhitespaceAndComments();

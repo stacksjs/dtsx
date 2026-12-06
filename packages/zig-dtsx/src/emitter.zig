@@ -643,7 +643,7 @@ fn processTypeDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_comm
     }
 
     const export_prefix: []const u8 = if (decl.is_exported) "export " else "";
-    const declare_prefix: []const u8 = if (!decl.is_exported and !ch.contains(decl.text, " from ")) "declare " else "";
+    const declare_prefix: []const u8 = if (!decl.is_exported) "declare " else "";
 
     // Extract type definition from original text
     var type_def: []const u8 = undefined;
@@ -771,8 +771,10 @@ fn processModuleDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_co
     if (is_ambient) {
         // Direct alloc (no ArrayList overhead)
         const dm = "declare module ";
-        const body_ambient = if (ch.indexOfChar(decl.text, '{', 0)) |brace_idx| decl.text[brace_idx..] else "{}";
-        const total_ambient = comments.len + dm.len + decl.name.len + 1 + body_ambient.len;
+        const brace_idx_opt = ch.indexOfChar(decl.text, '{', 0);
+        const body_ambient = if (brace_idx_opt) |brace_idx| decl.text[brace_idx..] else ";";
+        const space_len: usize = if (brace_idx_opt != null) 1 else 0;
+        const total_ambient = comments.len + dm.len + decl.name.len + space_len + body_ambient.len;
         const buf_ambient = try alloc.alloc(u8, total_ambient);
         var ap: usize = 0;
         if (comments.len > 0) {
@@ -783,8 +785,10 @@ fn processModuleDeclaration(alloc: std.mem.Allocator, decl: Declaration, keep_co
         ap += dm.len;
         @memcpy(buf_ambient[ap..][0..decl.name.len], decl.name);
         ap += decl.name.len;
-        buf_ambient[ap] = ' ';
-        ap += 1;
+        if (brace_idx_opt != null) {
+            buf_ambient[ap] = ' ';
+            ap += 1;
+        }
         @memcpy(buf_ambient[ap..][0..body_ambient.len], body_ambient);
         ap += body_ambient.len;
         return buf_ambient[0..ap];

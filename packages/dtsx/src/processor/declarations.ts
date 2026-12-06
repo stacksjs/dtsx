@@ -278,8 +278,8 @@ export function processTypeDeclaration(decl: Declaration, keepComments: boolean 
     return comments + decl.text
   }
 
-  // For type exports like export type { Foo }
-  if (decl.text.includes('{') && decl.text.includes('}') && decl.text.includes('from')) {
+  // For type re-exports like `export type { Foo } from './bar'`
+  if (decl.text.startsWith('export type {') && decl.text.includes(' from ')) {
     return comments + decl.text
   }
 
@@ -291,7 +291,7 @@ export function processTypeDeclaration(decl: Declaration, keepComments: boolean 
   }
 
   // Only add declare for non-exported type aliases
-  if (!decl.isExported && !decl.text.includes(' from ')) {
+  if (!decl.isExported) {
     result += 'declare '
   }
 
@@ -430,7 +430,7 @@ export function processModuleDeclaration(decl: Declaration, keepComments: boolea
       result += ` ${decl.text.slice(modBraceIdx)}`
     }
     else {
-      result += ' {}'
+      result += ';'
     }
 
     return comments + result

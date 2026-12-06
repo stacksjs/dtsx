@@ -1480,36 +1480,55 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const trimCache: string[] = [] // cache trimmed versions
     const indentCache: number[] = [] // cache indent levels
     let inBlockComment = false
+    let blockCommentIndent = 0
     let minIndent = Infinity
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
 
       if (hasComments) {
+        let work = line
+        let strippedLeadingComment = false
+        let origIndent = 0
+        while (origIndent < line.length && (line.charCodeAt(origIndent) === CH_SPACE || line.charCodeAt(origIndent) === CH_TAB)) origIndent++
+
         if (inBlockComment) {
-          if (line.includes('*/'))
-            inBlockComment = false
-          continue
+          const closeIdx = work.indexOf('*/')
+          if (closeIdx === -1) continue
+          inBlockComment = false
+          work = work.slice(closeIdx + 2)
+          strippedLeadingComment = true
+          origIndent = blockCommentIndent
         }
 
-        const trimmed = line.trim()
+        // Strip any leading inline block comments on the line (e.g. `/* note */ bar: string;`).
+        while (true) {
+          const wt = work.trimStart()
+          if (wt.startsWith('/*')) {
+            const closeIdx = wt.indexOf('*/', 2)
+            if (closeIdx === -1) {
+              inBlockComment = true
+              blockCommentIndent = origIndent
+              work = ''
+              break
+            }
+            work = wt.slice(closeIdx + 2)
+            strippedLeadingComment = true
+            continue
+          }
+          break
+        }
+
+        const trimmed = work.trim()
 
         // Skip standalone comment lines
         if (trimmed.length === 0) continue
         const ch0 = trimmed.charCodeAt(0)
-        if (ch0 === CH_SLASH) {
-          const ch1 = trimmed.charCodeAt(1)
-          if (ch1 === CH_SLASH) continue // //
-          if (ch1 === CH_STAR) { // /* or /**
-            if (!trimmed.includes('*/'))
-              inBlockComment = true
-            continue
-          }
-        }
-        if (ch0 === CH_STAR) continue
+        if (ch0 === CH_SLASH && trimmed.charCodeAt(1) === CH_SLASH) continue // //
+        if (!strippedLeadingComment && ch0 === CH_STAR) continue
 
         // Remove trailing inline comments without regex
-        let cleaned = stripTrailingComment(line)
+        let cleaned = stripTrailingComment(work)
         // Strip trailing semicolons from member lines (DTS convention for interfaces)
         if (cleaned.charCodeAt(cleaned.length - 1) === CH_SEMI)
           cleaned = cleaned.slice(0, -1)
@@ -1518,12 +1537,18 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const ct = cleaned.trim()
         if (!ct) continue
 
+        let iw = 0
+        if (strippedLeadingComment) {
+          iw = origIndent
+          cleaned = origIndent > 0 ? `${' '.repeat(origIndent)}${ct}` : ct
+        }
+        else {
+          while (iw < cleaned.length && isWhitespace(cleaned.charCodeAt(iw))) iw++
+        }
+
         filtered.push(cleaned)
         trimCache.push(ct)
 
-        // Compute indent simultaneously
-        let iw = 0
-        while (iw < cleaned.length && isWhitespace(cleaned.charCodeAt(iw))) iw++
         if (ct !== '{' && ct !== '}') {
           if (iw < minIndent) minIndent = iw
         }
@@ -1596,22 +1621,45 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const raw = source.slice(start, pos)
     // Normalize multi-line generics to single line (avoid regex)
     if (raw.includes('\n')) {
-      // Collapse whitespace/newlines to single spaces
+      // Collapse whitespace/newlines to single spaces while skipping comments
+      // and preserving string/template literal contents verbatim.
       let result = ''
       let prevSpace = false
-      for (let i = 0; i < raw.length; i++) {
+      for (let i = 0; i < raw.length;) {
         const c = raw.charCodeAt(i)
+        if (c === CH_SQUOTE || c === CH_DQUOTE || c === CH_BACKTICK) {
+          const end = findQuotedValueEnd(raw, i, c)
+          result += raw.slice(i, end)
+          prevSpace = false
+          i = end
+          continue
+        }
+        if (c === CH_SLASH && raw.charCodeAt(i + 1) === CH_SLASH) {
+          const nl = raw.indexOf('\n', i + 2)
+          i = nl === -1 ? raw.length : nl
+          continue
+        }
+        if (c === CH_SLASH && raw.charCodeAt(i + 1) === CH_STAR) {
+          const close = raw.indexOf('*/', i + 2)
+          i = close === -1 ? raw.length : close + 2
+          continue
+        }
         if (c === 32 || c === 9 || c === 10 || c === 13) {
-          if (!prevSpace && result.length > 0) { result += ' '; prevSpace = true }
+          if (!prevSpace && result.length > 0 && result.charCodeAt(result.length - 1) !== CH_LANGLE) {
+            result += ' '
+            prevSpace = true
+          }
+          i++
         }
         else {
+          if (c === CH_RANGLE && prevSpace && result.length > 0 && result.charCodeAt(result.length - 1) === 32) {
+            result = result.slice(0, -1)
+          }
           result += raw[i]
           prevSpace = false
+          i++
         }
       }
-      // Trim spaces around < and >
-      if (result.charCodeAt(1) === 32) result = `<${result.slice(2)}`
-      if (result.charCodeAt(result.length - 2) === 32) result = `${result.slice(0, -2)}>`
       return result
     }
     return raw
@@ -1754,21 +1802,25 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (rawParams.indexOf('\n') === -1 && inner.indexOf(':') !== -1
       && inner.indexOf('{') === -1 && inner.indexOf('[') === -1 && inner.indexOf('=') === -1
       && inner.indexOf('@') === -1 && inner.indexOf('...') === -1) {
-      // Verify every param has a type annotation: count colons at depth 0 vs commas at depth 0
-      let colons = 0
-      let commas = 0
+      // Verify every individual parameter has a depth-0 ':' (a conditional type
+      // colon on an earlier parameter must not mask a later untyped parameter).
+      let seenColon = false
+      let allTyped = true
       let depth = 0
       for (let fi = 0; fi < inner.length; fi++) {
         const fc = inner.charCodeAt(fi)
         if (fc === CH_LPAREN || fc === CH_LANGLE || fc === CH_LBRACE) depth++
-        else if (fc === CH_RPAREN || fc === CH_RANGLE || fc === CH_RBRACE) depth--
+        else if (fc === CH_RPAREN || fc === CH_RBRACE) depth--
+        else if (fc === CH_RANGLE && (fi === 0 || inner.charCodeAt(fi - 1) !== CH_EQUAL)) depth--
         else if (depth === 0) {
-          if (fc === CH_COLON) colons++
-          else if (fc === CH_COMMA) commas++
+          if (fc === CH_COLON) seenColon = true
+          else if (fc === CH_COMMA) {
+            if (!seenColon) { allTyped = false; break }
+            seenColon = false
+          }
         }
       }
-      // Every param needs at least one colon (commas + 1 params)
-      if (colons >= commas + 1) {
+      if (allTyped && seenColon) {
         let hasModifier = false
         for (let m = 0; m < PARAM_MODIFIERS.length; m++) {
           const mod = PARAM_MODIFIERS[m]
@@ -2094,27 +2146,53 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return di
   }
 
+  function skipBalancedDelimInText(p: string, start: number, open: number, close: number): number {
+    let di = start + 1
+    let depth = 1
+    while (di < p.length && depth > 0) {
+      const c = p.charCodeAt(di)
+      if (c === CH_SQUOTE || c === CH_DQUOTE || c === CH_BACKTICK) {
+        di = findQuotedValueEnd(p, di, c)
+        continue
+      }
+      if (c === open) depth++
+      else if (c === close && !(close === CH_RANGLE && di > 0 && p.charCodeAt(di - 1) === CH_EQUAL)) depth--
+      di++
+    }
+    return di
+  }
+
   function stripLeadingParamDecorators(raw: string): string {
     let p = raw
     while (p.startsWith('@')) {
       let di = 1
       while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
       if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
-        di = skipBalancedParensInText(p, di)
+        di = skipBalancedDelimInText(p, di, CH_LPAREN, CH_RPAREN)
       }
       else {
         while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
-        while (di < p.length) {
+      }
+      while (di < p.length) {
+        const beforeWs = di
+        while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
+        if (di < p.length && p.charCodeAt(di) === CH_DOT && (di + 1 >= p.length || p.charCodeAt(di + 1) !== CH_DOT)) {
+          di++
           while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
-          if (di < p.length && p.charCodeAt(di) === CH_DOT) {
-            di++
-            while (di < p.length && isWhitespace(p.charCodeAt(di))) di++
-            while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
-          }
-          else if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
-            di = skipBalancedParensInText(p, di)
-          }
-          else break
+          while (di < p.length && isIdentChar(p.charCodeAt(di))) di++
+        }
+        else if (di < p.length && p.charCodeAt(di) === CH_LANGLE) {
+          di = skipBalancedDelimInText(p, di, CH_LANGLE, CH_RANGLE)
+        }
+        else if (di < p.length && p.charCodeAt(di) === CH_LBRACKET) {
+          di = skipBalancedDelimInText(p, di, CH_LBRACKET, CH_RBRACKET)
+        }
+        else if (di < p.length && p.charCodeAt(di) === CH_LPAREN) {
+          di = skipBalancedDelimInText(p, di, CH_LPAREN, CH_RPAREN)
+        }
+        else {
+          di = beforeWs
+          break
         }
       }
       p = p.slice(di).trim()
@@ -2126,14 +2204,14 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   function buildSingleDtsParam(raw: string): string {
     let p = raw.trim()
 
+    // Handle decorators first (e.g. `@dec ...args: string[]`)
+    if (p.startsWith('@'))
+      p = stripLeadingParamDecorators(p)
+
     // Handle rest parameter
     const isRest = p.startsWith('...')
     if (isRest)
       p = p.slice(3).trim()
-
-    // Handle decorators (skip @... before param)
-    if (p.startsWith('@'))
-      p = stripLeadingParamDecorators(p)
 
     // Strip TypeScript constructor parameter modifiers (these only appear in constructor params)
     // Loop to handle stacked modifiers like `public readonly x: number`
@@ -3178,34 +3256,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       // A field's doc comment carries its @defaultValue.
       memberLeadingComments = extractLeadingComments(pos)
 
-      // Skip leading class member decorators (single-line or multi-line: @dec, @a.b(...), @(expr))
-      while (pos < len && source.charCodeAt(pos) === CH_AT) {
-        pos++
-        skipWhitespaceAndComments()
-        if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
-          findMatchingClose(CH_LPAREN, CH_RPAREN)
-        }
-        else {
-          readIdent()
-          while (pos < len) {
-            skipWhitespaceAndComments()
-            const dc = source.charCodeAt(pos)
-            if (dc === CH_DOT) {
-              pos++
-              skipWhitespaceAndComments()
-              readIdent()
-            }
-            else if (dc === CH_LBRACKET) {
-              findMatchingClose(CH_LBRACKET, CH_RBRACKET)
-            }
-            else if (dc === CH_LPAREN) {
-              findMatchingClose(CH_LPAREN, CH_RPAREN)
-            }
-            else break
-          }
-        }
-        skipWhitespaceAndComments()
-      }
+      // Skip leading class member decorators (single-line or multi-line: @dec, @a.b<T>(...), @(expr)())
+      skipLeadingDecorators()
       if (pos >= len || source.charCodeAt(pos) === CH_RBRACE) {
         if (pos < len) pos++
         break
@@ -4372,15 +4424,29 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     skipWhitespaceAndComments()
 
     // Body - process inner declarations for DTS
-    const header = tokenizeDeclarationSyntax(source.slice(declStart, pos))
-    const keywordIndex = header.findIndex(token => token.kind === 'word' && ['namespace', 'module'].includes(source.slice(declStart + token.start, declStart + token.end)))
-    const ambient = header.slice(0, keywordIndex).some(token => token.kind === 'word' && source.slice(declStart + token.start, declStart + token.end) === 'declare')
-    const body = pos < len && source.charCodeAt(pos) === CH_LBRACE ? buildNamespaceBodyDts('  ', name, ambient) : '{}'
+    const isAmbient = name.startsWith('\'') || name.startsWith('"')
+    const hasBody = pos < len && source.charCodeAt(pos) === CH_LBRACE
+    const isShorthandAmbient = isAmbient && !hasBody
+    let body: string
+    if (hasBody) {
+      const header = tokenizeDeclarationSyntax(source.slice(declStart, pos))
+      const keywordIndex = header.findIndex(token => token.kind === 'word' && ['namespace', 'module'].includes(source.slice(declStart + token.start, declStart + token.end)))
+      const ambient = header.slice(0, keywordIndex).some(token => token.kind === 'word' && source.slice(declStart + token.start, declStart + token.end) === 'declare')
+      body = buildNamespaceBodyDts('  ', name, ambient)
+    }
+    else if (isShorthandAmbient) {
+      if (pos < len && source.charCodeAt(pos) === CH_SEMI) pos++
+      body = ';'
+    }
+    else {
+      body = '{}'
+    }
 
     // Build DTS text
-    const text = `${isExported ? 'export ' : ''}declare ${keyword} ${name} ${body}`
+    const text = isShorthandAmbient
+      ? `${isExported ? 'export ' : ''}declare ${keyword} ${name};`
+      : `${isExported ? 'export ' : ''}declare ${keyword} ${name} ${body}`
     const comments = extractLeadingComments(declStart)
-    const isAmbient = name.startsWith('\'') || name.startsWith('"')
 
     return {
       kind: 'module',
@@ -4501,6 +4567,44 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (!skipRuntimeStatement()) skipToStatementEnd()
   }
 
+  function skipLeadingDecorators(): void {
+    while (pos < len && source.charCodeAt(pos) === CH_AT) {
+      pos++
+      skipWhitespaceAndComments()
+      if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
+        findMatchingClose(CH_LPAREN, CH_RPAREN)
+      }
+      else {
+        readIdent()
+      }
+      while (pos < len) {
+        const beforeWs = pos
+        skipWhitespaceAndComments()
+        if (pos >= len) break
+        const dc = source.charCodeAt(pos)
+        if (dc === CH_DOT) {
+          pos++
+          skipWhitespaceAndComments()
+          readIdent()
+        }
+        else if (dc === CH_LBRACKET && !source.slice(beforeWs, pos).includes('\n')) {
+          findMatchingClose(CH_LBRACKET, CH_RBRACKET)
+        }
+        else if (dc === CH_LANGLE) {
+          findMatchingClose(CH_LANGLE, CH_RANGLE)
+        }
+        else if (dc === CH_LPAREN) {
+          findMatchingClose(CH_LPAREN, CH_RPAREN)
+        }
+        else {
+          pos = beforeWs
+          break
+        }
+      }
+      skipWhitespaceAndComments()
+    }
+  }
+
   // --- Main scan loop (first-char dispatch for speed) ---
 
   while (pos < len) {
@@ -4531,51 +4635,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     else if (ch0 === 101 /* e */ && matchWord('export')) {
       pos += 6 // skip 'export'
       skipWhitespaceAndComments()
-      while (pos < len && source.charCodeAt(pos) === CH_AT) {
-        pos++
-        skipWhitespaceAndComments()
-        if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
-          findMatchingClose(CH_LPAREN, CH_RPAREN)
-        }
-        else {
-          readIdent()
-          while (pos < len) {
-            skipWhitespaceAndComments()
-            if (pos >= len) break
-            const dc = source.charCodeAt(pos)
-            if (dc === CH_DOT) { pos++; skipWhitespaceAndComments(); readIdent() }
-            else if (dc === CH_LBRACKET) findMatchingClose(CH_LBRACKET, CH_RBRACKET)
-            else if (dc === CH_LPAREN) findMatchingClose(CH_LPAREN, CH_RPAREN)
-            else break
-          }
-        }
-        skipWhitespaceAndComments()
-      }
+      skipLeadingDecorators()
       const ech = source.charCodeAt(pos)
 
       if (ech === 100 /* d */ && matchWord('default')) {
         pos += 7
         skipWhitespaceAndComments()
-        while (pos < len && source.charCodeAt(pos) === CH_AT) {
-          pos++
-          skipWhitespaceAndComments()
-          if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
-            findMatchingClose(CH_LPAREN, CH_RPAREN)
-          }
-          else {
-            readIdent()
-            while (pos < len) {
-              skipWhitespaceAndComments()
-              if (pos >= len) break
-              const dc = source.charCodeAt(pos)
-              if (dc === CH_DOT) { pos++; skipWhitespaceAndComments(); readIdent() }
-              else if (dc === CH_LBRACKET) findMatchingClose(CH_LBRACKET, CH_RBRACKET)
-              else if (dc === CH_LPAREN) findMatchingClose(CH_LPAREN, CH_RPAREN)
-              else break
-            }
-          }
-          skipWhitespaceAndComments()
-        }
+        skipLeadingDecorators()
         const defaultExpressionStart = pos
         const dch = source.charCodeAt(pos)
 
@@ -4950,32 +5016,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           pos++
       }
       else if (ch === CH_AT) {
-        // Decorator — skip `@expr` including chained member/index/call expressions
-        pos++
-        skipWhitespaceAndComments()
-        if (pos < len && source.charCodeAt(pos) === CH_LPAREN) {
-          findMatchingClose(CH_LPAREN, CH_RPAREN)
-        }
-        else {
-          readIdent()
-          while (pos < len) {
-            skipWhitespaceAndComments()
-            if (pos >= len) break
-            const dc = source.charCodeAt(pos)
-            if (dc === CH_DOT) {
-              pos++
-              skipWhitespaceAndComments()
-              readIdent()
-            }
-            else if (dc === CH_LBRACKET) {
-              findMatchingClose(CH_LBRACKET, CH_RBRACKET)
-            }
-            else if (dc === CH_LPAREN) {
-              findMatchingClose(CH_LPAREN, CH_RPAREN)
-            }
-            else break
-          }
-        }
+        // Decorator — skip `@expr` including chained member/index/type-arg/call expressions
+        skipLeadingDecorators()
       }
       else {
         pos++

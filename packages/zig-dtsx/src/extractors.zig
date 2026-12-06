@@ -590,17 +590,37 @@ pub fn extractGenerics(s: *Scanner) []const u8 {
     // Normalize multi-line generics to single line. indexOfChar is the
     // single-byte SIMD path; the previous code used the multi-byte indexOf.
     if (ch.indexOfChar(raw, '\n', 0) != null) {
-        // Direct alloc: output ≤ input length (whitespace collapsed)
+        // Direct alloc: output ≤ input length (whitespace/comments collapsed)
         const buf = s.allocator.alloc(u8, raw.len) catch return raw;
         var pos: usize = 0;
         var prev_space = false;
-        for (raw) |c| {
+        var i: usize = 0;
+        while (i < raw.len) {
+            const c = raw[i];
+            if (c == '\'' or c == '"' or c == '`') {
+                const str_end = quotedValueEnd(raw, i, c);
+                const slice = raw[i..str_end];
+                @memcpy(buf[pos..][0..slice.len], slice);
+                pos += slice.len;
+                prev_space = false;
+                i = str_end;
+                continue;
+            }
+            if (c == '/' and i + 1 < raw.len and raw[i + 1] == '/') {
+                i = ch.indexOfChar(raw, '\n', i + 2) orelse raw.len;
+                continue;
+            }
+            if (c == '/' and i + 1 < raw.len and raw[i + 1] == '*') {
+                i = if (ch.indexOf(raw, "*/", i + 2)) |close| close + 2 else raw.len;
+                continue;
+            }
             if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
                 if (!prev_space and pos > 0 and buf[pos - 1] != '<') {
                     buf[pos] = ' ';
                     pos += 1;
                     prev_space = true;
                 }
+                i += 1;
             } else {
                 if (c == '>' and prev_space and pos > 0 and buf[pos - 1] == ' ') {
                     pos -= 1;
@@ -608,6 +628,7 @@ pub fn extractGenerics(s: *Scanner) []const u8 {
                 buf[pos] = c;
                 pos += 1;
                 prev_space = false;
+                i += 1;
             }
         }
         return buf[0..pos];
@@ -1281,6 +1302,10 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
                     seen_colon = true;
                 },
                 ',' => if (depth == 0) {
+                    if (!seen_colon) {
+                        can_passthrough = false;
+                        break;
+                    }
                     commas += 1;
                     seen_colon = false;
                     at_param_start = true;
@@ -1297,7 +1322,7 @@ pub fn buildDtsParams(s: *Scanner, raw_params: []const u8) []const u8 {
             }
             fp_i += 1;
         }
-        if (can_passthrough and colons >= commas + 1) return raw_params;
+        if (can_passthrough and seen_colon and colons >= commas + 1) return raw_params;
     }
 
     // Split parameters by comma at depth 0 (stack-buffered for <=16 params)
@@ -1496,25 +1521,33 @@ fn defaultedBindingParam(s: *Scanner, pattern: []const u8, initializer: []const 
     };
 }
 
-/// Strip leading parameter decorators (`@dec`, `@ns.dec("a)")`, `@dec()()`) from a parameter slice.
+/// Strip leading parameter decorators (`@dec`, `@ns.dec<T>("a)")`, `@(expr)()`) from a parameter slice.
 fn stripLeadingParamDecorators(raw: []const u8) []const u8 {
     var p = raw;
     while (p.len > 0 and p[0] == '@') {
         var di: usize = 1;
         while (di < p.len and ch.isWhitespace(p[di])) di += 1;
         if (di < p.len and p[di] == ch.CH_LPAREN) {
-            di = skipBalancedParensInSlice(p, di);
+            di = skipBalancedDelimInSlice(p, di, ch.CH_LPAREN, ch.CH_RPAREN);
         } else {
             while (di < p.len and ch.isIdentChar(p[di])) di += 1;
-            while (di < p.len) {
+        }
+        while (di < p.len) {
+            const before_ws = di;
+            while (di < p.len and ch.isWhitespace(p[di])) di += 1;
+            if (di < p.len and p[di] == ch.CH_DOT and (di + 1 >= p.len or p[di + 1] != ch.CH_DOT)) {
+                di += 1;
                 while (di < p.len and ch.isWhitespace(p[di])) di += 1;
-                if (di < p.len and p[di] == ch.CH_DOT) {
-                    di += 1;
-                    while (di < p.len and ch.isWhitespace(p[di])) di += 1;
-                    while (di < p.len and ch.isIdentChar(p[di])) di += 1;
-                } else if (di < p.len and p[di] == ch.CH_LPAREN) {
-                    di = skipBalancedParensInSlice(p, di);
-                } else break;
+                while (di < p.len and ch.isIdentChar(p[di])) di += 1;
+            } else if (di < p.len and p[di] == ch.CH_LANGLE) {
+                di = skipBalancedDelimInSlice(p, di, ch.CH_LANGLE, ch.CH_RANGLE);
+            } else if (di < p.len and p[di] == ch.CH_LBRACKET) {
+                di = skipBalancedDelimInSlice(p, di, ch.CH_LBRACKET, ch.CH_RBRACKET);
+            } else if (di < p.len and p[di] == ch.CH_LPAREN) {
+                di = skipBalancedDelimInSlice(p, di, ch.CH_LPAREN, ch.CH_RPAREN);
+            } else {
+                di = before_ws;
+                break;
             }
         }
         p = std.mem.trim(u8, p[di..], " \t\r\n");
@@ -1522,7 +1555,7 @@ fn stripLeadingParamDecorators(raw: []const u8) []const u8 {
     return p;
 }
 
-fn skipBalancedParensInSlice(p: []const u8, start: usize) usize {
+fn skipBalancedDelimInSlice(p: []const u8, start: usize, open: u8, close: u8) usize {
     var di = start + 1;
     var depth: isize = 1;
     while (di < p.len and depth > 0) {
@@ -1531,7 +1564,7 @@ fn skipBalancedParensInSlice(p: []const u8, start: usize) usize {
             di = quotedValueEnd(p, di, c);
             continue;
         }
-        if (c == ch.CH_LPAREN) depth += 1 else if (c == ch.CH_RPAREN) depth -= 1;
+        if (c == open) depth += 1 else if (c == close and !(close == ch.CH_RANGLE and di > 0 and p[di - 1] == ch.CH_EQUAL)) depth -= 1;
         di += 1;
     }
     return di;
@@ -1541,12 +1574,12 @@ fn skipBalancedParensInSlice(p: []const u8, start: usize) usize {
 pub fn buildSingleDtsParam(s: *Scanner, raw: []const u8) []const u8 {
     var p = std.mem.trim(u8, raw, " \t\r\n");
 
+    // Handle decorators first (e.g. `@dec ...args: string[]`)
+    if (p.len > 0 and p[0] == '@') p = stripLeadingParamDecorators(p);
+
     // Handle rest parameter
     const is_rest = ch.startsWith(p, "...");
     if (is_rest) p = std.mem.trim(u8, p[3..], " \t\r\n");
-
-    // Handle decorators (skip @... before param)
-    if (p.len > 0 and p[0] == '@') p = stripLeadingParamDecorators(p);
 
     // Strip parameter modifiers — fast-fail by first byte. The 5 PARAM_MODIFIERS
     // ("public", "protected", "private", "readonly", "override") all start with
@@ -2887,29 +2920,8 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
         // Record member start offset; only extract leading comments if a field needs @defaultValue.
         s.member_start_pos = s.pos;
 
-        // Skip leading class member decorators (single-line or multi-line: @dec, @a.b(...), @(expr))
-        while (s.pos < s.len and s.source[s.pos] == ch.CH_AT) {
-            s.pos += 1;
-            s.skipWhitespaceAndComments();
-            if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
-                _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
-            } else {
-                _ = s.readIdent();
-                while (s.pos < s.len) {
-                    s.skipWhitespaceAndComments();
-                    if (s.pos < s.len and s.source[s.pos] == ch.CH_DOT) {
-                        s.pos += 1;
-                        s.skipWhitespaceAndComments();
-                        _ = s.readIdent();
-                    } else if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACKET) {
-                        _ = s.findMatchingClose(ch.CH_LBRACKET, ch.CH_RBRACKET);
-                    } else if (s.pos < s.len and s.source[s.pos] == ch.CH_LPAREN) {
-                        _ = s.findMatchingClose(ch.CH_LPAREN, ch.CH_RPAREN);
-                    } else break;
-                }
-            }
-            s.skipWhitespaceAndComments();
-        }
+        // Skip leading class member decorators (single-line or multi-line: @dec, @a.b<T>(...), @(expr)())
+        @import("scan_loop.zig").skipLeadingDecorators(s);
         if (s.pos >= s.len or s.source[s.pos] == ch.CH_RBRACE) {
             if (s.pos < s.len) s.pos += 1;
             break;
@@ -3799,15 +3811,21 @@ pub fn extractModule(s: *Scanner, decl_start: usize, is_exported: bool, keyword:
     }
 
     s.skipWhitespaceAndComments();
-    const body = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE)
+    const is_ambient = name.len > 0 and (name[0] == '\'' or name[0] == '"');
+    const has_body = s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE;
+    const is_shorthand_ambient = is_ambient and !has_body;
+    const body = if (has_body)
         buildNamespaceBodyDts(s, "  ", name, @import("semantic_context.zig").namespaceHeaderIsAmbient(s, decl_start, s.pos))
-    else
-        "{}";
+    else if (is_shorthand_ambient) blk: {
+        if (s.pos < s.len and s.source[s.pos] == ch.CH_SEMI) s.pos += 1;
+        break :blk ";";
+    } else "{}";
 
-    // Direct alloc — fixed-shape "[export ]declare <keyword> <name> <body>".
+    // Direct alloc — fixed-shape "[export ]declare <keyword> <name>[ <body> | ;]".
     const export_prefix: []const u8 = if (is_exported) "export " else "";
     const declare_kw = "declare ";
-    const total = export_prefix.len + declare_kw.len + keyword.len + 1 + name.len + 1 + body.len;
+    const space_len: usize = if (is_shorthand_ambient) 0 else 1;
+    const total = export_prefix.len + declare_kw.len + keyword.len + 1 + name.len + space_len + body.len;
     const text = blk: {
         const buf = s.allocator.alloc(u8, total) catch break :blk @as([]const u8, "");
         var tp: usize = 0;
@@ -3821,15 +3839,16 @@ pub fn extractModule(s: *Scanner, decl_start: usize, is_exported: bool, keyword:
         tp += 1;
         @memcpy(buf[tp..][0..name.len], name);
         tp += name.len;
-        buf[tp] = ' ';
-        tp += 1;
+        if (!is_shorthand_ambient) {
+            buf[tp] = ' ';
+            tp += 1;
+        }
         @memcpy(buf[tp..][0..body.len], body);
         tp += body.len;
         break :blk @as([]const u8, buf);
     };
 
     const comments = extractLeadingComments(s, decl_start);
-    const is_ambient = name.len > 0 and (name[0] == '\'' or name[0] == '"');
 
     return .{
         .kind = .module_decl,
@@ -4561,6 +4580,7 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
     defer if (heap_lines) |*hl| hl.deinit();
     defer if (heap_indents) |*hi| hi.deinit();
     var in_block_comment = false;
+    var block_comment_indent: usize = 0;
     var min_indent: usize = std.math.maxInt(usize);
 
     var line_start: usize = 0;
@@ -4575,28 +4595,49 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
         var ct: []const u8 = undefined;
 
         if (has_comments) {
+            var work = line;
+            var stripped_leading_comment = false;
+            var orig_indent: usize = 0;
+            while (orig_indent < line.len and (line[orig_indent] == ' ' or line[orig_indent] == '\t')) orig_indent += 1;
+
             if (in_block_comment) {
-                if (ch.contains(line, "*/"))
+                if (ch.indexOf(work, "*/", 0)) |close_idx| {
                     in_block_comment = false;
-                continue;
-            }
-
-            const trimmed = ch.sliceTrimmed(line, 0, line.len);
-            if (trimmed.len == 0) continue;
-
-            // Skip standalone comment lines
-            if (trimmed[0] == '/') {
-                if (trimmed.len > 1 and trimmed[1] == '/') continue;
-                if (trimmed.len > 1 and trimmed[1] == '*') {
-                    if (!ch.contains(trimmed, "*/"))
-                        in_block_comment = true;
+                    work = work[close_idx + 2 ..];
+                    stripped_leading_comment = true;
+                    orig_indent = block_comment_indent;
+                } else {
                     continue;
                 }
             }
-            if (trimmed[0] == '*') continue;
+
+            // Strip any leading inline block comments on the line (e.g. `/* note */ bar: string;`).
+            while (true) {
+                const wt = ch.sliceTrimmed(work, 0, work.len);
+                if (wt.len >= 2 and wt[0] == '/' and wt[1] == '*') {
+                    if (ch.indexOf(wt, "*/", 2)) |close_idx| {
+                        work = wt[close_idx + 2 ..];
+                        stripped_leading_comment = true;
+                        continue;
+                    } else {
+                        in_block_comment = true;
+                        block_comment_indent = orig_indent;
+                        work = "";
+                        break;
+                    }
+                }
+                break;
+            }
+
+            const trimmed = ch.sliceTrimmed(work, 0, work.len);
+            if (trimmed.len == 0) continue;
+
+            // Skip standalone comment lines
+            if (trimmed[0] == '/' and trimmed.len > 1 and trimmed[1] == '/') continue;
+            if (!stripped_leading_comment and trimmed[0] == '*') continue;
 
             // Strip trailing inline comments and whitespace
-            cleaned_line = stripTrailingInlineComment(line);
+            cleaned_line = stripTrailingInlineComment(work);
             if (cleaned_line.len > 0 and cleaned_line[cleaned_line.len - 1] == ';')
                 cleaned_line = cleaned_line[0 .. cleaned_line.len - 1];
             while (iw < cleaned_line.len and (cleaned_line[iw] == ' ' or cleaned_line[iw] == '\t')) iw += 1;
@@ -4604,6 +4645,17 @@ pub fn cleanBraceBlock(s: *Scanner, raw: []const u8) []const u8 {
             while (ct_end > iw and ch.isWhitespace(cleaned_line[ct_end - 1])) ct_end -= 1;
             ct = cleaned_line[iw..ct_end];
             if (ct.len == 0) continue;
+            if (stripped_leading_comment) {
+                iw = orig_indent;
+                if (orig_indent > 0) {
+                    const indented = s.allocator.alloc(u8, orig_indent + ct.len) catch return raw;
+                    @memset(indented[0..orig_indent], ' ');
+                    @memcpy(indented[orig_indent..], ct);
+                    cleaned_line = indented;
+                } else {
+                    cleaned_line = ct;
+                }
+            }
         } else {
             // No comments — trim trailing whitespace and leading indent in one pass
             var end = line.len;
