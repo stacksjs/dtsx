@@ -85,9 +85,11 @@ export function processVariableDeclaration(decl: Declaration, keepComments: bool
   const comments = formatComments(decl.leadingComments, keepComments)
   if (!decl.typeAnnotation && decl.inferredType) return comments + decl.text
 
-  // Fast path: if we have an explicit type annotation and no value needing special inference,
-  // use the scanner's pre-built text directly
-  if (decl.typeAnnotation && !decl.value) {
+  // Fast path: if we have an explicit type annotation and either no initializer
+  // or no generic @defaultValue synthesis is needed, reuse the scanner's
+  // pre-built declaration text directly.
+  if (decl.typeAnnotation && decl.text && (!decl.value || !keepComments || !isGenericType(decl.typeAnnotation))
+    && (decl.isExported ? decl.text.startsWith('export declare ') : decl.text.startsWith('declare '))) {
     return comments + decl.text
   }
 

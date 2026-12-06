@@ -4,6 +4,7 @@
 import type { Declaration, DeclarationKind, ProcessingContext } from '../types'
 import { isExternalModuleSource, isExternalModuleText, isPrivateImportableDeclaration } from '../declaration-references'
 import { extractTripleSlashDirectives } from '../extractor/directives'
+import { getScannedExternalModule } from '../extractor/scanner'
 import { formatComments } from './comments'
 import { processClassDeclaration, processEnumDeclaration, processFunctionDeclaration, processInterfaceDeclaration, processModuleDeclaration, processTypeDeclaration, processVariableDeclaration } from './declarations'
 import { analyzeDeclarationImportUsage } from './import-usage'
@@ -313,7 +314,7 @@ export function processDeclarations(
   // local bindings from becoming implicit named exports. Augmentations alone
   // introduce no local binding and need no extra clause in an existing module.
   // Cheapest conditions first; each check is pure, so the order is free.
-  if (exports.length === 0 && isExternalModuleSource(context.sourceCode)
+  if (exports.length === 0 && (getScannedExternalModule(declarations) ?? isExternalModuleSource(context.sourceCode))
     && (declarations.some(isPrivateImportableDeclaration) || !isExternalModuleText(result))) {
     result += `${result ? '\n' : ''}export {};`
   }

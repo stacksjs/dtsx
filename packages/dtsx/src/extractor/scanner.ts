@@ -43,6 +43,13 @@ const CH_SEMI = 59
 const CH_COLON = 58
 const CH_EQUAL = 61
 const CH_COMMA = 44
+
+const scannedExternalModuleFacts = new WeakMap<Declaration[], boolean>()
+
+/** Retrieve the external-module flag established while scanning `declarations`. */
+export function getScannedExternalModule(declarations: Declaration[]): boolean | undefined {
+  return scannedExternalModuleFacts.get(declarations)
+}
 const CH_DOT = 46
 const CH_QUESTION = 63
 const CH_HASH = 35
@@ -315,12 +322,17 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     return commentLineEnd.exec(source)?.index ?? len
   }
 
+  let lastTriviaEnd = -1
+  let lastTriviaHadComment = false
+
   function skipWhitespaceAndComments(): void {
     // Fast exit: if current char is not whitespace and not '/', nothing to skip
     if (pos >= len) return
     const first = source.charCodeAt(pos)
     if (first !== CH_SPACE && first !== CH_TAB && first !== CH_LF && first !== CH_CR && first !== CH_SLASH) return
 
+    const start = pos
+    let sawComment = false
     while (pos < len) {
       const ch = source.charCodeAt(pos)
       if (ch === CH_SPACE || ch === CH_TAB || ch === CH_LF || ch === CH_CR) {
@@ -331,11 +343,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const next = source.charCodeAt(pos + 1)
         if (next === CH_SLASH) {
           // Line comment: leave its line terminator for ASI
+          sawComment = true
           pos = lineCommentEnd(pos + 2)
           continue
         }
         if (next === CH_STAR) {
           // Block comment — use native indexOf for speed
+          sawComment = true
           const end = source.indexOf('*/', pos + 2)
           pos = end === -1 ? len : end + 2
           continue
@@ -343,6 +357,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       }
       break
     }
+    lastTriviaHadComment = start === lastTriviaEnd ? (lastTriviaHadComment || sawComment) : sawComment
+    lastTriviaEnd = pos
   }
 
   /** An expression without the comments that follow its last token. */
@@ -538,6 +554,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       if (next === CH_SLASH) {
         // Line comment: leave its line terminator for ASI
         pos = lineCommentEnd(pos + 2)
+        lastTriviaHadComment = true
+        lastTriviaEnd = pos
         return true
       }
       if (next === CH_STAR) {
@@ -545,6 +563,8 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         const end = source.indexOf('*/', pos + 2)
         skippedCommentLineBreak = lineCommentEnd(pos + 2) < (end === -1 ? len : end)
         pos = end === -1 ? len : end + 2
+        lastTriviaHadComment = true
+        lastTriviaEnd = pos
         return true
       }
       // Check for regex literal: / not followed by / or *, preceded by non-expression char
@@ -1289,7 +1309,9 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
 
   /** Extract leading JSDoc/block/single-line comments before position */
   function extractLeadingComments(declStart: number): string[] | undefined {
-    if (!keepComments)
+    if (!keepComments || declStart === 0)
+      return undefined
+    if (declStart === lastTriviaEnd && !lastTriviaHadComment)
       return undefined
 
     // Scan backwards from declStart efficiently (no slice/split)
@@ -1299,6 +1321,15 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     while (p >= 0 && isWhitespace(source.charCodeAt(p))) p--
     if (p < 0)
       return undefined
+
+    // Fast-fail before allocating any array or slicing: check if there's even a comment before declStart.
+    if (!(p >= 1 && source.charCodeAt(p) === CH_SLASH && source.charCodeAt(p - 1) === CH_STAR)) {
+      let ls0 = p
+      while (ls0 > 0 && source.charCodeAt(ls0 - 1) !== CH_LF) ls0--
+      while (ls0 <= p && (source.charCodeAt(ls0) === CH_SPACE || source.charCodeAt(ls0) === CH_TAB || source.charCodeAt(ls0) === CH_CR)) ls0++
+      if (ls0 + 1 > p || source.charCodeAt(ls0) !== CH_SLASH || source.charCodeAt(ls0 + 1) !== CH_SLASH)
+        return undefined
+    }
 
     const comments: string[] = []
     let hasBlockComment = false
@@ -5314,6 +5345,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     resolveReferencedTypes(declarations, nonExportedTypes, nonExportedFunctionGroups, privateTypeGroups, externalModule)
   }
 
+  scannedExternalModuleFacts.set(declarations, externalModule)
   return declarations
 
   // Remove the last body-bearing declaration when a function has overload signatures.
@@ -5477,11 +5509,27 @@ class CandidateNames {
   private readonly lengths = new Uint8Array(65)
   private readonly asciiFirstUnits = new Uint8Array(128)
   private nonAsciiFirstUnits: Set<number> | null = null
+  private readonly smallNames: string[] | null = null
+  private readonly smallIsValue: boolean[] | null = null
   readonly size: number
+  readonly hasValueDecl: boolean
+  readonly hasNonFunction: boolean
 
   constructor(private readonly names: ReadonlyMap<string, Declaration>) {
-    for (const name of names.keys()) {
+    let hasValue = false
+    let hasNonFn = false
+    const isSmall = names.size >= 1 && names.size <= 8
+    const sNames: string[] | null = isSmall ? [] : null
+    const sIsVal: boolean[] | null = isSmall ? [] : null
+    for (const [name, decl] of names) {
       if (!name) continue
+      const isVal = decl.kind === 'function' || decl.kind === 'variable'
+      if (isVal) hasValue = true
+      if (decl.kind !== 'function') hasNonFn = true
+      if (sNames && sIsVal) {
+        sNames.push(name)
+        sIsVal.push(isVal)
+      }
       this.lengths[Math.min(name.length, 64)] = 1
       const first = name.charCodeAt(0)
       if (first < 128) this.asciiFirstUnits[first] = 1
@@ -5490,16 +5538,39 @@ class CandidateNames {
         this.nonAsciiFirstUnits.add(first)
       }
     }
+    this.smallNames = sNames
+    this.smallIsValue = sIsVal
     this.size = names.size
+    this.hasValueDecl = hasValue
+    this.hasNonFunction = hasNonFn
   }
 
   /**
    * Add every candidate name found in `text` to `words`. Returns whether a
    * found name is a private function/variable (a value candidate).
    */
-  scan(text: string, words: Set<string>): boolean {
+  scan(text: string, words: Set<string>, valueReferences: ReadonlySet<string>, hasColliding: boolean): boolean {
     if (this.size === 0) return false
+    if (!this.hasValueDecl && !hasColliding && words.size === this.size) return false
     let mentionsValue = false
+    if (this.smallNames && this.smallIsValue) {
+      for (let idx = 0; idx < this.smallNames.length; idx++) {
+        const name = this.smallNames[idx]
+        const isVal = this.smallIsValue[idx]
+        if (!isVal) {
+          if (words.has(name)) continue
+          if (isWordInText(name, text)) words.add(name)
+        }
+        else {
+          if (!hasColliding && valueReferences.has(name)) continue
+          if (isWordInText(name, text)) {
+            words.add(name)
+            mentionsValue = true
+          }
+        }
+      }
+      return mentionsValue
+    }
     let i = 0
     const len = text.length
     while (i < len) {
@@ -5519,6 +5590,7 @@ class CandidateNames {
           if (candidate !== undefined) {
             words.add(word)
             if (candidate.kind === 'function' || candidate.kind === 'variable') mentionsValue = true
+            else if (!this.hasValueDecl && !hasColliding && words.size === this.size) return false
           }
         }
       }
@@ -5606,36 +5678,47 @@ function resolveReferencedTypes(declarations: Declaration[], nonExportedTypes: M
     if (d.kind !== 'type' && d.kind !== 'interface') valueDeclNames.add(d.name)
   }
 
-  // Only non-exported names are ever looked up, so record just those words
-  // instead of every identifier occurrence. Value references are queried
-  // only for private functions/variables, and each collected reference is a
-  // word of the declaration text, so texts naming none of them are skipped.
-  const candidates = new CandidateNames(nonExportedTypes)
   const collidingTypes = new Map<string, Declaration>()
   for (const [name, group] of privateTypeGroups) {
     const value = nonExportedTypes.get(name)
     if (value?.kind === 'variable' || value?.kind === 'function') collidingTypes.set(name, group[0])
   }
+
+  // Filter out candidates already emitted in `declarations` before scanning any
+  // declaration text (unless merged via privateClasses or collidingTypes).
+  const activeCandidates = new Map<string, Declaration>()
+  for (const [name, decl] of nonExportedTypes) {
+    const valueOnly = decl.kind === 'function' || decl.kind === 'variable'
+    const alreadyEmitted = valueOnly ? valueDeclNames.has(name) : declNames.has(name)
+    if (!alreadyEmitted || privateClasses.has(name) || collidingTypes.has(name)) {
+      activeCandidates.set(name, decl)
+    }
+  }
+  if (activeCandidates.size === 0 && collidingTypes.size === 0) return
+
+  const candidates = new CandidateNames(activeCandidates)
+  const hasColliding = collidingTypes.size > 0
   const typeReferences = new Set<string>()
   const resolvedTypes = new Set<string>()
   const wordSet = new Set<string>()
   const valueReferences = new Set<string>()
   const addReferences = (declaration: Declaration): void => {
-    if (candidates.scan(declaration.text, wordSet)) collectDeclarationValueReferences(declaration, valueReferences, collidingTypes.size ? { candidates: collidingTypes, references: typeReferences } : undefined)
+    if (candidates.scan(declaration.text, wordSet, valueReferences, hasColliding)) collectDeclarationValueReferences(declaration, valueReferences, hasColliding ? { candidates: collidingTypes, references: typeReferences } : undefined)
   }
   const initializerReferences = new Set<string>()
   for (let i = 0; i < declarations.length; i++) {
+    if (!candidates.hasValueDecl && !hasColliding && wordSet.size === candidates.size) break
     const declaration = declarations[i]
     if (declaration.kind !== 'import') {
       addReferences(declaration)
-      if (typeof declaration.value === 'string') addInitializerReferences(declaration.value, initializerReferences)
+      if (candidates.hasNonFunction && typeof declaration.value === 'string') addInitializerReferences(declaration.value, initializerReferences)
     }
   }
 
   for (;; ) {
     // Collect referenced non-exported types not yet resolved — O(1) per type
     const toInsert: Declaration[] = []
-    for (const [name, decl] of nonExportedTypes) {
+    for (const [name, decl] of activeCandidates) {
       if (resolved.has(name))
         continue
       const references = decl.kind === 'function' || decl.kind === 'variable' ? valueReferences : wordSet
@@ -5690,7 +5773,7 @@ function resolveReferencedTypes(declarations: Declaration[], nonExportedTypes: M
     for (const decl of toInsert) {
       if (decl.kind !== 'import') {
         addReferences(decl)
-        if (typeof decl.value === 'string') addInitializerReferences(decl.value, initializerReferences)
+        if (candidates.hasNonFunction && typeof decl.value === 'string') addInitializerReferences(decl.value, initializerReferences)
       }
     }
   }
