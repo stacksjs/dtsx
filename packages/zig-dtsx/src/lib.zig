@@ -730,6 +730,35 @@ test "processSourceInternal preserves nested JSX declarations end to end" {
     try std.testing.expect(std.mem.indexOf(u8, output, "resultCount: 2;") != null);
 }
 
+test "processSourceInternal reads an identifier named as after an operator as an operand" {
+    const source =
+        \\export const as = ($props as any).as || 'ul'
+        \\export const statusTag = as === 'ul' || as === 'ol' ? 'li' : 'div'
+        \\export const b = as === 'ol' ? 'li' : 'div'
+        \\export const c = x > 1 ? 'a' : 'b'
+        \\export const afterOr = x || as === 'ol' ? 'li' : 'div'
+        \\export const afterAnd = x && as === 'ol' ? 1 : 2
+    ;
+    const expected =
+        \\export declare const as: unknown;
+        \\export declare const statusTag: 'li' | 'div';
+        \\export declare const b: 'li' | 'div';
+        \\export declare const c: 'a' | 'b';
+        \\export declare const afterOr: 'li' | 'div';
+        \\export declare const afterAnd: 1 | 2;
+    ;
+    const result = try processSourceInternal(source.ptr, source.len, true, false);
+    defer std.heap.c_allocator.free(@constCast(result.ptr)[0 .. result.len + 1]);
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, result.ptr[0..result.len], " \t\r\n"));
+}
+
+test "processSourceInternal infers parenthesized one-line JSX arrow bodies" {
+    const source = "export const Collection = <T,>({ items }: CollectionProps<T>) => (<ul>{items.map(item => <li>{String(item)}</li>)}</ul>)";
+    const result = try processSourceInternal(source.ptr, source.len, true, false);
+    defer std.heap.c_allocator.free(@constCast(result.ptr)[0 .. result.len + 1]);
+    try std.testing.expect(std.mem.indexOf(u8, result.ptr[0..result.len], "Collection: <T,>({ items }: CollectionProps<T>) => JSX.Element;") != null);
+}
+
 test "process_source_into_v2 writes directly into caller buffer and overflows safely" {
     const source = "export const answer = 42;\n";
     var buf: [256]u8 = undefined;
