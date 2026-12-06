@@ -23,8 +23,33 @@ export function lowerEnumBody(body: string, name: string, outer: KeyConstants = 
       const entry = tokens.slice(start, index)
       const key = entry[0]
       if (key) {
-        const memberName = key.kind === 'quoted' ? decodeStringLiteral(body.slice(key.start, key.end)) : body.slice(key.start, key.end)
-        const equals = entry.findIndex(item => item.kind === 'punctuation' && body[item.start] === '=')
+        let keyEndIdx = 0
+        let memberName: string | undefined
+        if (key.kind === 'punctuation' && body.slice(key.start, key.end) === '[') {
+          let bracketDepth = 1
+          for (let ki = 1; ki < entry.length && bracketDepth > 0; ki++) {
+            const kt = body.slice(entry[ki].start, entry[ki].end)
+            if (entry[ki].kind === 'punctuation') {
+              if (kt === '[') bracketDepth++
+              else if (kt === ']') {
+                bracketDepth--
+                if (bracketDepth === 0) { keyEndIdx = ki; break }
+              }
+            }
+          }
+          if (keyEndIdx > 1) {
+            const evalKey = evaluateKeyConstant(body.slice(key.end, entry[keyEndIdx].start), constants)
+            if (evalKey !== undefined) memberName = String(evalKey)
+          }
+        }
+        else {
+          memberName = key.kind === 'quoted' ? decodeStringLiteral(body.slice(key.start, key.end)) : body.slice(key.start, key.end)
+        }
+        const keyEndPos = entry[keyEndIdx].end
+        let equals = -1
+        for (let i = keyEndIdx + 1; i < entry.length; i++) {
+          if (entry[i].kind === 'punctuation' && body[entry[i].start] === '=') { equals = i; break }
+        }
         let value: KeyConstant | undefined = next
         if (equals >= 0) {
           const expression = entry.slice(equals + 1)
@@ -43,7 +68,7 @@ export function lowerEnumBody(body: string, name: string, outer: KeyConstants = 
           value = evaluateKeyConstant(rewritten, constants)
           edits.push({ start: entry[equals].start, end: entry.at(-1)!.end, text: value === undefined ? '' : `= ${literal(value)}` })
         }
-        else if (value !== undefined) edits.push({ start: key.end, end: key.end, text: ` = ${literal(value)}` })
+        else if (value !== undefined) edits.push({ start: keyEndPos, end: keyEndPos, text: ` = ${literal(value)}` })
         next = typeof value === 'number' ? value + 1 : undefined
         if (memberName !== undefined) {
           // An unknown member shadows an outer constant with the same name.

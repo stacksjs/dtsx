@@ -458,8 +458,9 @@ fn extractDefaultExpression(s: *Scanner, stmt_start: usize, expression_start: us
         }
     }
     // An asserted expression declares its contract: `hcl() as (t: number) => string`.
+    // Consult local semantic context and class expressions before falling back to narrow inference.
     // A dotted name is queried as written: `typeof namespace.value`.
-    const inferred = (if (ch.contains(expression, "satisfies")) type_inf.extractSatisfiesType(expression) else null) orelse ext.extractAssertion(expression) orelse if (isEntityName(expression)) "unknown" else try type_inf.inferNarrowType(s.allocator, expression, false, false, 0);
+    const inferred = (if (ch.contains(expression, "satisfies")) type_inf.extractSatisfiesType(expression) else null) orelse ext.extractAssertion(expression) orelse (try @import("semantic_context.zig").expressionType(s, expression)) orelse (try @import("class_expressions.zig").resolve(s, expression)) orelse if (isEntityName(expression)) "unknown" else try type_inf.inferNarrowType(s.allocator, expression, false, false, 0);
     const inferred_type = if (std.mem.eql(u8, inferred, "unknown") and isEntityName(expression))
         try std.fmt.allocPrint(s.allocator, "typeof {s}", .{expression})
     else

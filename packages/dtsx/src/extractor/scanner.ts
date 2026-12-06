@@ -8,7 +8,7 @@ import { projectBindingPattern } from '../binding-patterns'
 import { functionCount } from '../call-signatures'
 import { attachComputedKeyConstants } from '../computed-keys'
 import { collectDeclarationValueReferences, isExternalModuleSource } from '../declaration-references'
-import { attachEnumBodies } from '../enum-declarations'
+import { attachEnumBodies, lowerEnumBody } from '../enum-declarations'
 import { attachFunctionProperties } from '../function-properties'
 import { createInitializerTypeReader } from '../initializer-type-spans'
 import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexStart as isRegexStartAt, skipRegexLiteral } from '../lexical'
@@ -3112,7 +3112,12 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     pos += 5 // skip 'class'
     skipWhitespaceAndComments()
 
-    const name = ((matchWord('extends') || matchWord('implements')) ? '' : readIdent()) || 'AnonymousClass'
+    let name = (matchWord('extends') || matchWord('implements')) ? '' : readIdent()
+    if (!name) {
+      name = 'AnonymousClass'
+      let suffix = 1
+      while (source.includes(name)) name = `AnonymousClass_${suffix++}`
+    }
     skipWhitespaceAndComments()
 
     const generics = extractGenerics()
@@ -3303,7 +3308,28 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         if (matchWord('readonly')) { isReadonly = true; pos += 8; continue }
         if (matchWord('override')) { isOverride = true; pos += 8; continue }
         if (matchWord('accessor')) { isAccessor = true; pos += 8; continue }
-        if (matchWord('async')) { isAsync = true; pos += 5; continue }
+        if (matchWord('async')) {
+          const afterAsync = pos + 5
+          let lbPos = afterAsync
+          let hasLb = false
+          while (lbPos < len) {
+            const lc = source.charCodeAt(lbPos)
+            if (lc === CH_LF || lc === CH_CR) { hasLb = true; break }
+            if (lc === CH_SPACE || lc === CH_TAB) lbPos++
+            else if (lc === CH_SLASH && source.charCodeAt(lbPos + 1) === CH_SLASH) { hasLb = true; break }
+            else if (lc === CH_SLASH && source.charCodeAt(lbPos + 1) === CH_STAR) {
+              const closeC = source.indexOf('*/', lbPos + 2)
+              const slice = source.slice(lbPos, closeC === -1 ? len : closeC)
+              if (slice.includes('\n') || slice.includes('\r')) { hasLb = true; break }
+              lbPos = closeC === -1 ? len : closeC + 2
+            }
+            else break
+          }
+          if (hasLb) break
+          isAsync = true
+          pos += 5
+          continue
+        }
         if (matchWord('declare')) { pos += 7; continue }
         break
       }
@@ -3628,6 +3654,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
   function handleMethodOrPropertyAfterName(memberName: string, modPrefix: string, isStatic: boolean, isReadonly: boolean, isGenerator: boolean, isAbstract: boolean, isAsync: boolean, members: string[], methodOverloadSigs?: Set<string>): void {
     const leadingComments = memberLeadingComments
     memberLeadingComments = undefined
+    let afterNamePos = pos
     skipWhitespaceAndComments()
     if (pos >= len)
       return
@@ -3639,16 +3666,20 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     if (ch === CH_QUESTION) {
       isOptional = true
       pos++
+      afterNamePos = pos
       skipWhitespaceAndComments()
     }
 
     // Exclamation mark (definite assignment)
     if (pos < len && source.charCodeAt(pos) === 33) { // !
       pos++
+      afterNamePos = pos
       skipWhitespaceAndComments()
     }
 
     const nextCh = pos < len ? source.charCodeAt(pos) : 0
+    const triviaAfterName = source.slice(afterNamePos, pos)
+    const crossedNewline = triviaAfterName.includes('\n') || triviaAfterName.includes('\r')
 
     if (nextCh === CH_LPAREN || nextCh === CH_LANGLE) {
       // Method
@@ -3713,7 +3744,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         members[memberIndex] = `${modPrefix}${memberName}${optMark}${generics}${dtsParams}: ${indentNestedType(type)};`
       })
     }
-    else if (nextCh === CH_COLON || nextCh === CH_EQUAL || nextCh === CH_SEMI || nextCh === CH_RBRACE || nextCh === CH_LF || nextCh === CH_CR) {
+    else if (nextCh === CH_COLON || nextCh === CH_EQUAL || nextCh === CH_SEMI || nextCh === CH_RBRACE || nextCh === CH_LF || nextCh === CH_CR || crossedNewline) {
       // Property
       let type = ''
       if (nextCh === CH_COLON) {
@@ -4003,6 +4034,7 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     activeConstructorNamespaces.push(scope)
 
     const lines: string[] = []
+    const nsEnumConstants = new Map<string, string | number>()
 
     while (pos < len) {
       skipWhitespaceAndComments()
@@ -4087,7 +4119,15 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
           skipWhitespaceAndComments()
           const ceName = readIdent()
           skipWhitespaceAndComments()
-          const ceBody = (pos < len && source.charCodeAt(pos) === CH_LBRACE) ? extractBraceBlock() : '{}'
+          const rawCeBody = (pos < len && source.charCodeAt(pos) === CH_LBRACE) ? extractBraceBlock() : '{}'
+          let ceBody = rawCeBody
+          if (!scope.ambient && !hasDeclare && rawCeBody.length > 2) {
+            const lowered = lowerEnumBody(rawCeBody, ceName, nsEnumConstants)
+            ceBody = lowered.body
+            for (const [m, v] of lowered.members) {
+              if (typeof v === 'string' || typeof v === 'number') nsEnumConstants.set(`${ceName}.${m}`, v)
+            }
+          }
           lines.push(`${indent}${prefix}const enum ${ceName} ${ceBody}`)
           continue
         }
@@ -4311,7 +4351,15 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         skipWhitespaceAndComments()
         const ename = readIdent()
         skipWhitespaceAndComments()
-        const body = extractBraceBlock()
+        const rawBody = extractBraceBlock()
+        let body = rawBody
+        if (!scope.ambient && !hasDeclare && rawBody.length > 2) {
+          const lowered = lowerEnumBody(rawBody, ename, nsEnumConstants)
+          body = lowered.body
+          for (const [m, v] of lowered.members) {
+            if (typeof v === 'string' || typeof v === 'number') nsEnumConstants.set(`${ename}.${m}`, v)
+          }
+        }
         lines.push(`${indent}${prefix}enum ${ename} ${body}`)
       }
       else if (matchWord('namespace') || matchWord('module')) {

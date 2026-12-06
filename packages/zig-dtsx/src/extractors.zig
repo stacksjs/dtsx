@@ -2721,7 +2721,16 @@ pub fn extractClass(s: *Scanner, decl_start: usize, is_exported: bool, is_abstra
     s.skipWhitespaceAndComments();
 
     const name_raw = if (s.matchWord("extends") or s.matchWord("implements")) "" else s.readIdent();
-    const name = if (name_raw.len > 0) name_raw else "AnonymousClass";
+    const name = if (name_raw.len > 0) name_raw else blk: {
+        var anon: []const u8 = "AnonymousClass";
+        if (ch.indexOf(s.source, anon, 0) != null) {
+            var suffix: usize = 1;
+            while (ch.indexOf(s.source, anon, 0) != null) : (suffix += 1) {
+                anon = std.fmt.allocPrint(s.allocator, "AnonymousClass_{d}", .{suffix}) catch break;
+            }
+        }
+        break :blk anon;
+    };
     s.skipWhitespaceAndComments();
 
     const generics = extractGenerics(s);
@@ -2960,6 +2969,32 @@ fn buildClassBodyDtsChecked(s: *Scanner) ![]const u8 {
                 else => 0,
             };
             if (modifier_len == 0) break;
+            // `async` as a method modifier does not permit a line terminator before the member name.
+            if (mc == 'a' and modifier_len == 5) {
+                var lb_pos = s.pos + 5;
+                var has_lb = false;
+                while (lb_pos < s.len) {
+                    const lc = s.source[lb_pos];
+                    if (lc == '\n' or lc == '\r') {
+                        has_lb = true;
+                        break;
+                    }
+                    if (lc == ' ' or lc == '\t') {
+                        lb_pos += 1;
+                    } else if (lc == '/' and lb_pos + 1 < s.len and s.source[lb_pos + 1] == '/') {
+                        has_lb = true;
+                        break;
+                    } else if (lc == '/' and lb_pos + 1 < s.len and s.source[lb_pos + 1] == '*') {
+                        const close_c = ch.indexOf(s.source, "*/", lb_pos + 2) orelse s.len;
+                        if (ch.indexOfChar(s.source[lb_pos..close_c], '\n', 0) != null or ch.indexOfChar(s.source[lb_pos..close_c], '\r', 0) != null) {
+                            has_lb = true;
+                            break;
+                        }
+                        lb_pos = if (close_c < s.len) close_c + 2 else s.len;
+                    } else break;
+                }
+                if (has_lb) break;
+            }
             const next = s.peekAfterWord(s.source[s.pos .. s.pos + modifier_len]);
             if (next == '(' or next == '<' or next == '?' or next == '!' or next == ':' or next == '=' or next == ';' or next == '}') break;
             switch (mc) {
@@ -3315,6 +3350,7 @@ fn skipAccessorBody(s: *Scanner) void {
 fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_prefix: []const u8, is_static: bool, is_readonly: bool, is_generator: bool, is_abstract: bool, is_async: bool, members: *std.array_list.Managed([]const u8), method_overload_sigs: ?*?std.StringHashMap(void)) !void {
     const member_start_pos = s.member_start_pos;
     s.member_start_pos = null;
+    var after_name_pos = s.pos;
     s.skipWhitespaceAndComments();
     if (s.pos >= s.len) return;
 
@@ -3323,15 +3359,19 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
     if (c == ch.CH_QUESTION) {
         is_optional = true;
         s.pos += 1;
+        after_name_pos = s.pos;
         s.skipWhitespaceAndComments();
     }
     // Definite assignment !
     if (s.pos < s.len and s.source[s.pos] == ch.CH_EXCL) {
         s.pos += 1;
+        after_name_pos = s.pos;
         s.skipWhitespaceAndComments();
     }
 
     const next_ch: u8 = if (s.pos < s.len) s.source[s.pos] else 0;
+    const trivia_after_name = s.source[after_name_pos..s.pos];
+    const crossed_newline = ch.indexOfChar(trivia_after_name, '\n', 0) != null or ch.indexOfChar(trivia_after_name, '\r', 0) != null;
 
     if (next_ch == ch.CH_LPAREN or next_ch == ch.CH_LANGLE) {
         // Method
@@ -3415,7 +3455,7 @@ fn handleMethodOrPropertyAfterName(s: *Scanner, member_name: []const u8, mod_pre
         mp += ret_type.len;
         meth_buf[mp] = ';';
         try members.append(meth_buf);
-    } else if (next_ch == ch.CH_COLON or next_ch == ch.CH_EQUAL or next_ch == ch.CH_SEMI or next_ch == ch.CH_RBRACE or next_ch == ch.CH_LF or next_ch == ch.CH_CR) {
+    } else if (next_ch == ch.CH_COLON or next_ch == ch.CH_EQUAL or next_ch == ch.CH_SEMI or next_ch == ch.CH_RBRACE or next_ch == ch.CH_LF or next_ch == ch.CH_CR or crossed_newline) {
         // Property
         var prop_type: []const u8 = "";
         if (next_ch == ch.CH_COLON) {
@@ -3877,6 +3917,8 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
 
     var lines = std.array_list.Managed([]const u8).init(s.allocator);
     lines.ensureTotalCapacity(16) catch {};
+    var ns_enum_constants = types.KeyConstants.init(s.allocator);
+    defer ns_enum_constants.deinit();
 
     while (s.pos < s.len) {
         s.skipWhitespaceAndComments();
@@ -3894,12 +3936,14 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
         // First-byte gate for "export"/"declare" — avoids running matchWord on
         // every byte that can't possibly start either keyword.
         var has_export = false;
+        var has_declare = false;
         if (s.pos < s.len and s.source[s.pos] == 'e' and s.matchWord("export")) {
             has_export = true;
             s.pos += 6;
             s.skipWhitespaceAndComments();
         }
         if (s.pos < s.len and s.source[s.pos] == 'd' and s.matchWord("declare")) {
+            has_declare = true;
             s.pos += 7;
             s.skipWhitespaceAndComments();
         }
@@ -3999,7 +4043,11 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
                 s.skipWhitespaceAndComments();
                 const ce_name = s.readIdent();
                 s.skipWhitespaceAndComments();
-                const ce_body = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
+                const raw_ce_body = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
+                const ce_body = if (!ambient and !has_declare and raw_ce_body.len > 2)
+                    (@import("enum_declarations.zig").lowerEnumBody(s.allocator, raw_ce_body, ce_name, &ns_enum_constants) catch raw_ce_body)
+                else
+                    raw_ce_body;
                 const ce_kw = "const enum ";
                 const ce_total = indent.len + prefix.len + ce_kw.len + ce_name.len + 1 + ce_body.len;
                 const ce_buf = s.allocator.alloc(u8, ce_total) catch continue;
@@ -4260,7 +4308,11 @@ pub fn buildNamespaceBodyDts(s: *Scanner, indent: []const u8, name: []const u8, 
             s.skipWhitespaceAndComments();
             const ename = s.readIdent();
             s.skipWhitespaceAndComments();
-            const ebody = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
+            const raw_ebody = if (s.pos < s.len and s.source[s.pos] == ch.CH_LBRACE) s.extractBraceBlock() else "{}";
+            const ebody = if (!ambient and !has_declare and raw_ebody.len > 2)
+                (@import("enum_declarations.zig").lowerEnumBody(s.allocator, raw_ebody, ename, &ns_enum_constants) catch raw_ebody)
+            else
+                raw_ebody;
             // Direct alloc — fixed shape "<indent><prefix>enum <name> <body>".
             const en_kw = "enum ";
             const en_total = indent.len + prefix.len + en_kw.len + ename.len + 1 + ebody.len;

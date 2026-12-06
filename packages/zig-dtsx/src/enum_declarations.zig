@@ -37,9 +37,39 @@ pub fn lowerEnumBody(allocator: Allocator, body: []const u8, name: []const u8, o
             const entry = tokens[start..index];
             if (entry.len > 0) {
                 const key = entry[0];
-                const member_name = if (key.kind == .quoted) try syntax.decodeStringLiteral(allocator, body[key.start..key.end]) else body[key.start..key.end];
+                var key_end_idx: usize = 0;
+                var member_name: []const u8 = "";
+                if (key.kind == .punctuation and std.mem.eql(u8, body[key.start..key.end], "[")) {
+                    var bracket_depth: isize = 1;
+                    var ki: usize = 1;
+                    while (ki < entry.len and bracket_depth > 0) : (ki += 1) {
+                        const kt = body[entry[ki].start..entry[ki].end];
+                        if (entry[ki].kind == .punctuation) {
+                            if (std.mem.eql(u8, kt, "[")) bracket_depth += 1 else if (std.mem.eql(u8, kt, "]")) {
+                                bracket_depth -= 1;
+                                if (bracket_depth == 0) {
+                                    key_end_idx = ki;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (key_end_idx > 1) {
+                        const inner_expr = body[key.end..entry[key_end_idx].start];
+                        if (try expressions.evaluate(allocator, inner_expr, &constants, 0)) |eval_key| {
+                            switch (eval_key) {
+                                .text => |t| member_name = t,
+                                .number => |num| member_name = try expressions.numberText(allocator, num),
+                                .symbol => {},
+                            }
+                        }
+                    }
+                } else {
+                    member_name = if (key.kind == .quoted) try syntax.decodeStringLiteral(allocator, body[key.start..key.end]) else body[key.start..key.end];
+                }
+                const key_end_pos = entry[key_end_idx].end;
                 var equals: ?usize = null;
-                for (entry, 0..) |item, i| {
+                for (entry[key_end_idx + 1 ..], key_end_idx + 1..) |item, i| {
                     if (item.kind == .punctuation and body[item.start] == '=') {
                         equals = i;
                         break;
@@ -83,20 +113,22 @@ pub fn lowerEnumBody(allocator: Allocator, body: []const u8, name: []const u8, o
                     }
                     cursor = entry[entry.len - 1].end;
                 } else if (value) |known| {
-                    try output.appendSlice(body[cursor..key.end]);
+                    try output.appendSlice(body[cursor..key_end_pos]);
                     try output.appendSlice(" = ");
                     try output.appendSlice(try literal(allocator, known));
-                    cursor = key.end;
+                    cursor = key_end_pos;
                 }
                 next = if (value != null and value.? == .number) value.?.number + 1 else null;
-                const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ name, member_name });
-                _ = constants.remove(member_name);
-                _ = constants.remove(qualified);
-                if (value) |known| {
-                    try constants.put(member_name, known);
-                    try constants.put(qualified, known);
-                    try outer.put(qualified, known);
-                } else _ = outer.remove(qualified);
+                if (member_name.len > 0) {
+                    const qualified = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ name, member_name });
+                    _ = constants.remove(member_name);
+                    _ = constants.remove(qualified);
+                    if (value) |known| {
+                        try constants.put(member_name, known);
+                        try constants.put(qualified, known);
+                        try outer.put(qualified, known);
+                    } else _ = outer.remove(qualified);
+                }
             }
             start = index + 1;
         } else if (token.kind == .punctuation) {
@@ -180,6 +212,14 @@ fn vectorControl(backing: Allocator) !void {
 
 test "enum declaration lowering matches shared grammar vectors" {
     try vectorControl(std.testing.allocator);
+}
+
+test "enum declaration lowering handles computed bracket keys without initializers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var constants = Constants.init(arena.allocator());
+    const output = try lowerEnumBody(arena.allocator(), "{ [\"A\"], [\"B\"] }", "Computed", &constants);
+    try std.testing.expectEqualStrings("{ [\"A\"] = 0, [\"B\"] = 1 }", output);
 }
 
 test "enum lowering propagates every allocation failure" {
