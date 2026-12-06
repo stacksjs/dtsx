@@ -38,6 +38,35 @@ export declare const inObject: {
   tag: 'li' | 'div'
 };`,
   ],
+  [
+    'a line ending in an identifier named `as` ends the statement',
+    `export const e = x && as
+export const f = 1
+export const afterOr = x || as
+export const alone = as
+export const member = $props.as
+export const nonNull = x && as!
+export const commented = x && as // the \`as\` prop
+export const afterSatisfies = x || satisfies
+export const afterOf = x ?? of
+export const asserted = value as
+  Record<string, number>
+export const satisfied = value satisfies
+  Config
+export const last = 2`,
+    `export declare const e: unknown;
+export declare const f: 1;
+export declare const afterOr: unknown;
+export declare const alone: unknown;
+export declare const member: unknown;
+export declare const nonNull: unknown;
+export declare const commented: unknown;
+export declare const afterSatisfies: unknown;
+export declare const afterOf: unknown;
+export declare const asserted: Record<string, number>;
+export declare const satisfied: Config;
+export declare const last: 2;`,
+  ],
 ]
 
 describeIf('an identifier named `as` (native engine)', () => {

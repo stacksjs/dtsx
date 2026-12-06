@@ -752,6 +752,42 @@ test "processSourceInternal reads an identifier named as after an operator as an
     try std.testing.expectEqualStrings(expected, std.mem.trim(u8, result.ptr[0..result.len], " \t\r\n"));
 }
 
+test "processSourceInternal ends a statement at a line ending in an identifier named as" {
+    const source =
+        \\export const e = x && as
+        \\export const f = 1
+        \\export const afterOr = x || as
+        \\export const alone = as
+        \\export const member = $props.as
+        \\export const nonNull = x && as!
+        \\export const commented = x && as // the `as` prop
+        \\export const afterSatisfies = x || satisfies
+        \\export const afterOf = x ?? of
+        \\export const asserted = value as
+        \\  Record<string, number>
+        \\export const satisfied = value satisfies
+        \\  Config
+        \\export const last = 2
+    ;
+    const expected =
+        \\export declare const e: unknown;
+        \\export declare const f: 1;
+        \\export declare const afterOr: unknown;
+        \\export declare const alone: unknown;
+        \\export declare const member: unknown;
+        \\export declare const nonNull: unknown;
+        \\export declare const commented: unknown;
+        \\export declare const afterSatisfies: unknown;
+        \\export declare const afterOf: unknown;
+        \\export declare const asserted: Record<string, number>;
+        \\export declare const satisfied: Config;
+        \\export declare const last: 2;
+    ;
+    const result = try processSourceInternal(source.ptr, source.len, true, false);
+    defer std.heap.c_allocator.free(@constCast(result.ptr)[0 .. result.len + 1]);
+    try std.testing.expectEqualStrings(expected, std.mem.trim(u8, result.ptr[0..result.len], " \t\r\n"));
+}
+
 test "processSourceInternal infers parenthesized one-line JSX arrow bodies" {
     const source = "export const Collection = <T,>({ items }: CollectionProps<T>) => (<ul>{items.map(item => <li>{String(item)}</li>)}</ul>)";
     const result = try processSourceInternal(source.ptr, source.len, true, false);

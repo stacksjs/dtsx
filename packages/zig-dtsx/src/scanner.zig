@@ -598,37 +598,23 @@ pub const Scanner = struct {
                     var word_start = end - 1;
                     while (word_start > initializer_start and ch.isIdentChar(self.source[word_start - 1])) word_start -= 1;
                     const word = self.source[word_start..end];
-                    const is_op_word = switch (word[0]) {
-                        'a' => std.mem.eql(u8, word, "as") or std.mem.eql(u8, word, "await"),
-                        'i' => std.mem.eql(u8, word, "in") or std.mem.eql(u8, word, "instanceof"),
-                        'o' => std.mem.eql(u8, word, "of"),
-                        'n' => std.mem.eql(u8, word, "new"),
-                        't' => std.mem.eql(u8, word, "typeof"),
-                        'k' => std.mem.eql(u8, word, "keyof"),
-                        'e' => std.mem.eql(u8, word, "extends"),
-                        's' => std.mem.eql(u8, word, "satisfies"),
-                        'r' => std.mem.eql(u8, word, "return"),
-                        'y' => std.mem.eql(u8, word, "yield"),
-                        'v' => std.mem.eql(u8, word, "void"),
-                        else => false,
-                    };
-                    return !is_op_word;
-                }
-                if (last_ch == '!') {
+                    // Whether `as`/`satisfies`/`of` operate depends on the token
+                    // before them, which may sit on an earlier line; the
+                    // tokenized path decides.
+                    if (!isInfixOnlyWord(word)) return !isPrefixOperatorWord(word);
+                } else if (last_ch == '!') {
                     // Postfix non-null assertion (`expr!`) ends an operand; prefix `!` continues.
                     var p = end - 1;
                     while (p > initializer_start and (ch.isWhitespace(self.source[p - 1]) or self.source[p - 1] == '!')) p -= 1;
                     if (p == initializer_start) return false;
                     const prev = self.source[p - 1];
                     if (prev == ')' or prev == ']' or prev == '}' or prev == '\'' or prev == '"' or prev == '`' or (prev >= '0' and prev <= '9')) return true;
-                    if (ch.isIdentChar(prev)) {
-                        var ws = p - 1;
-                        while (ws > initializer_start and ch.isIdentChar(self.source[ws - 1])) ws -= 1;
-                        return !isPrefixOperatorWord(self.source[ws..p]);
-                    }
-                    return false;
-                }
-                return std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_ch) == null;
+                    if (!ch.isIdentChar(prev)) return false;
+                    var ws = p - 1;
+                    while (ws > initializer_start and ch.isIdentChar(self.source[ws - 1])) ws -= 1;
+                    const word = self.source[ws..p];
+                    if (!isInfixOnlyWord(word)) return !isPrefixOperatorWord(word);
+                } else return std.mem.indexOfScalar(u8, "+-*/%=<>&|^!~?:,.([{", last_ch) == null;
             }
             // Fallback: tokenize only the initializer slice rather than the entire source.
             const slice = self.source[initializer_start..self.pos];
@@ -639,10 +625,10 @@ pub const Scanner = struct {
             const last_text = slice[last.start..last.end];
             const complete_operand = completed_operand_end != null and (initializer_start + last.end) == completed_operand_end.?;
             if (!complete_operand and last.kind == .punctuation and last_text.len == 1) {
-                if (last_text[0] == '!') return isPostfixBangToken(slice, slice_items, slice_items.len - 1, 0);
+                if (last_text[0] == '!') return tokenEndsOperand(slice, slice_items, slice_items.len - 1, 0);
                 if (std.mem.indexOfScalar(u8, "+-*/%=<>&|^~?:,.([{", last_text[0]) != null) return false;
             }
-            if (last.kind == .word and isPrefixOperatorWord(last_text)) return false;
+            if (last.kind == .word and wordContinuesExpression(slice, slice_items, slice_items.len, 0)) return false;
             return true;
         }
 
@@ -658,10 +644,10 @@ pub const Scanner = struct {
         const last_text = self.source[last.start..last.end];
         const complete_operand = completed_operand_end != null and last.end == completed_operand_end.?;
         if (!complete_operand and last.kind == .punctuation and last_text.len == 1) {
-            if (last_text[0] == '!') return isPostfixBangToken(self.source, items, low - 1, initializer_start);
+            if (last_text[0] == '!') return tokenEndsOperand(self.source, items, low - 1, initializer_start);
             if (std.mem.indexOfScalar(u8, "+-*/%=<>&|^~?:,.([{", last_text[0]) != null) return false;
         }
-        if (last.kind == .word and isPrefixOperatorWord(last_text)) return false;
+        if (last.kind == .word and wordContinuesExpression(self.source, items, low, initializer_start)) return false;
         return true;
     }
 
@@ -683,19 +669,39 @@ pub const Scanner = struct {
         };
     }
 
-    fn isPostfixBangToken(source: []const u8, items: []const module_syntax.SyntaxToken, idx: usize, min_start: usize) bool {
-        var cur = idx;
-        while (cur > 0) {
-            cur -= 1;
-            const tok = items[cur];
-            if (tok.start < min_start) return false;
-            const text = source[tok.start..tok.end];
-            if (tok.kind == .punctuation and std.mem.eql(u8, text, "!")) continue;
-            if (tok.kind == .word) return !isPrefixOperatorWord(text);
-            if (tok.kind == .quoted or tok.kind == .template) return true;
-            return text.len == 1 and (text[0] == ')' or text[0] == ']' or text[0] == '}');
-        }
-        return false;
+    /// Contextual keywords that only operate BETWEEN two operands. Anywhere
+    /// else - after an operator, a `.`, or at the start of the initializer -
+    /// they are ordinary identifiers that end an operand: in `x && as` the `as`
+    /// is a variable, so a line ending there is a finished expression, not a
+    /// type assertion waiting for its type on the next line.
+    fn isInfixOnlyWord(word: []const u8) bool {
+        return std.mem.eql(u8, word, "as") or std.mem.eql(u8, word, "satisfies") or std.mem.eql(u8, word, "of");
+    }
+
+    /// Does `items[count - 1]` finish an operand?
+    fn tokenEndsOperand(source: []const u8, items: []const module_syntax.SyntaxToken, count: usize, min_start: usize) bool {
+        if (count == 0) return false;
+        const tok = items[count - 1];
+        if (tok.start < min_start) return false;
+        const text = source[tok.start..tok.end];
+        return switch (tok.kind) {
+            .quoted, .template => true,
+            .word => !wordContinuesExpression(source, items, count, min_start),
+            .punctuation => text.len == 1 and switch (text[0]) {
+                ')', ']', '}', '0'...'9' => true,
+                // A postfix non-null assertion follows an operand; a prefix `!` starts one.
+                '!' => tokenEndsOperand(source, items, count - 1, min_start),
+                else => false,
+            },
+        };
+    }
+
+    /// Is the word `items[count - 1]` an operator that needs an operand after it?
+    fn wordContinuesExpression(source: []const u8, items: []const module_syntax.SyntaxToken, count: usize, min_start: usize) bool {
+        const tok = items[count - 1];
+        const text = source[tok.start..tok.end];
+        if (!isPrefixOperatorWord(text)) return false;
+        return !isInfixOnlyWord(text) or tokenEndsOperand(source, items, count - 1, min_start);
     }
 
     /// Check for ASI boundary in class member context

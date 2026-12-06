@@ -4,6 +4,7 @@
  * Produces the same Declaration[] shape that the processor expects.
  */
 import type { Declaration } from '../types'
+import type { SyntaxToken } from '../module-references'
 import { projectBindingPattern } from '../binding-patterns'
 import { functionCount } from '../call-signatures'
 import { attachComputedKeyConstants } from '../computed-keys'
@@ -753,6 +754,32 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
    * Does NOT consume characters.
    */
   const ASI_OP_WORDS = new Set(['as', 'in', 'of', 'new', 'typeof', 'keyof', 'extends', 'instanceof', 'satisfies', 'await', 'return', 'yield', 'void'])
+  // Contextual keywords that only operate BETWEEN two operands. Anywhere else -
+  // after an operator, a `.`, or at the start of the initializer - they are
+  // ordinary identifiers that end an operand: in `x && as` the `as` is a
+  // variable, so a line ending there is a finished expression, not a type
+  // assertion waiting for its type on the next line.
+  const INFIX_ONLY_WORDS = new Set(['as', 'satisfies', 'of'])
+
+  /** Does the token at `index` finish an operand? */
+  function tokenEndsOperand(text: string, tokens: SyntaxToken[], index: number): boolean {
+    if (index < 0) return false
+    const token = tokens[index]
+    if (token.kind === 'quoted' || token.kind === 'literal') return true
+    if (token.kind === 'word') return !wordContinuesExpression(text, tokens, index)
+    const value = text.slice(token.start, token.end)
+    if (value === ')' || value === ']' || value === '}' || (value >= '0' && value <= '9')) return true
+    // A postfix non-null assertion follows an operand; a prefix `!` starts one.
+    if (value === '!') return tokenEndsOperand(text, tokens, index - 1)
+    return false
+  }
+
+  /** Is the word token at `index` an operator that needs an operand after it? */
+  function wordContinuesExpression(text: string, tokens: SyntaxToken[], index: number): boolean {
+    const word = text.slice(tokens[index].start, tokens[index].end)
+    if (!ASI_OP_WORDS.has(word)) return false
+    return !INFIX_ONLY_WORDS.has(word) || tokenEndsOperand(text, tokens, index - 1)
+  }
 
   function checkASIAfterInitializer(initializerStart: number, completeOperandEnd?: number): boolean {
     const ch = source.charCodeAt(pos)
@@ -804,7 +831,11 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
       if (isIdentChar(lastCh)) {
         let wordStart = end - 1
         while (wordStart > initializerStart && isIdentChar(source.charCodeAt(wordStart - 1))) wordStart--
-        return !ASI_OP_WORDS.has(source.slice(wordStart, end))
+        const word = source.slice(wordStart, end)
+        // Whether `as`/`satisfies`/`of` operate depends on the token before
+        // them, which may sit on an earlier line; the tokenized path decides.
+        if (!INFIX_ONLY_WORDS.has(word))
+          return !ASI_OP_WORDS.has(word)
       }
       if (lastCh === 33 /* ! */) {
         let p = end - 1
@@ -815,9 +846,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
         if (isIdentChar(prev)) {
           let ws = p - 1
           while (ws > initializerStart && isIdentChar(source.charCodeAt(ws - 1))) ws--
-          return !ASI_OP_WORDS.has(source.slice(ws, p))
+          const word = source.slice(ws, p)
+          if (!INFIX_ONLY_WORDS.has(word))
+            return !ASI_OP_WORDS.has(word)
         }
-        return false
+        else {
+          return false
+        }
       }
       if (lastCh === CH_RANGLE && end - 2 >= initializerStart && source.charCodeAt(end - 2) === CH_SLASH) return true
       if (lastCh !== CH_RANGLE && '+-*/%=<&|^~?:,.([{'.includes(source[end - 1])) return false
@@ -831,25 +866,13 @@ function scanDeclarationsInternal(_source: string, _filename: string | undefined
     const last = slice.slice(lastTok.start, lastTok.end)
     if (initializerStart + lastTok.end !== completeOperandEnd && lastTok.kind === 'punctuation') {
       if (last === '!') {
-        let cur = sliceTokens.length - 1
-        let isPostfix = false
-        while (cur > 0) {
-          cur--
-          const tok = sliceTokens[cur]
-          const tokText = slice.slice(tok.start, tok.end)
-          if (tok.kind === 'punctuation' && tokText === '!') continue
-          if (tok.kind === 'word') isPostfix = !ASI_OP_WORDS.has(tokText)
-          else if (tok.kind === 'quoted' || tok.kind === 'literal') isPostfix = true
-          else isPostfix = tokText === ')' || tokText === ']' || tokText === '}'
-          break
-        }
-        if (!isPostfix) return false
+        if (!tokenEndsOperand(slice, sliceTokens, sliceTokens.length - 2)) return false
       }
       else if ('+-*/%=<>&|^~?:,.([{'.includes(last)) {
         return false
       }
     }
-    if (lastTok.kind === 'word' && ASI_OP_WORDS.has(last)) return false
+    if (lastTok.kind === 'word' && wordContinuesExpression(slice, sliceTokens, sliceTokens.length - 1)) return false
     return true
   }
 

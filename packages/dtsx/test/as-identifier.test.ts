@@ -17,6 +17,23 @@ export const comparison = x === 1 && as === 'ol'
 export const orComparison = x || as === 'ol'
 export const inObject = { tag: as === 'ol' ? 'li' : 'div' }`
 
+// A line ending in an `as` that is a variable is a finished expression. Read
+// as a type assertion awaiting its type, it swallowed the next statement.
+const atLineEnd = `export const e = x && as
+export const f = 1
+export const afterOr = x || as
+export const alone = as
+export const member = $props.as
+export const nonNull = x && as!
+export const commented = x && as // the \`as\` prop
+export const afterSatisfies = x || satisfies
+export const afterOf = x ?? of
+export const asserted = value as
+  Record<string, number>
+export const satisfied = value satisfies
+  Config
+export const last = 2`
+
 function emit(source: string): string {
   return processSource(source, 'as-identifier.ts', true, ['bun'], false, 'typescript')
 }
@@ -51,6 +68,25 @@ describe('an identifier named `as` (TypeScript engine)', () => {
       '};',
     ].join('\n'))
     expect(output).not.toContain(': ===')
+    expectParses(output)
+  })
+
+  test('a line ending in an identifier named `as` ends the statement', () => {
+    const output = emit(atLineEnd)
+    expect(output).toBe([
+      'export declare const e: unknown;',
+      'export declare const f: 1;',
+      'export declare const afterOr: unknown;',
+      'export declare const alone: unknown;',
+      'export declare const member: unknown;',
+      'export declare const nonNull: unknown;',
+      'export declare const commented: unknown;',
+      'export declare const afterSatisfies: unknown;',
+      'export declare const afterOf: unknown;',
+      'export declare const asserted: Record<string, number>;',
+      'export declare const satisfied: Config;',
+      'export declare const last: 2;',
+    ].join('\n'))
     expectParses(output)
   })
 })
