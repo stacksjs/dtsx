@@ -17,6 +17,7 @@
  * It works on generated declaration text rather than on source, so every
  * inferred type is the one per-file generation produced.
  */
+import type { ModuleResolver } from './module-graph'
 import { dirname, extname, join, relative, resolve } from 'node:path'
 import { isExternalModuleSource } from './declaration-references'
 import { scanAmbientDeclarationMembers } from './extractor/scanner'
@@ -29,6 +30,8 @@ export interface LinkBundleOptions {
   cwd: string
   /** Keep leading comments (JSDoc) on inlined declarations */
   keepComments?: boolean
+  /** Optional shared project module resolver to avoid redundant disk probing */
+  resolver?: ModuleResolver
 }
 
 export interface LinkBundleResult {
@@ -245,8 +248,16 @@ function endsWithContinuation(text: string, nlPos: number): boolean {
   return false
 }
 
+function isWordOrDollar(s: string): boolean {
+  if (s.length === 0) return false
+  for (let i = 0; i < s.length; i++) {
+    if (!isIdentPartCode(s.charCodeAt(i))) return false
+  }
+  return true
+}
+
 function formatModuleExportName(name: string): string {
-  if (/^[\w$]+$/.test(name)) return name
+  if (isWordOrDollar(name)) return name
   if (name.length >= 2 && ((name.startsWith('"') && name.endsWith('"')) || (name.startsWith('\'') && name.endsWith('\'')))) return name
   return quoteModuleSpecifier(name, '"')
 }
@@ -308,7 +319,79 @@ function parseSpecifierList(list: string, outerTypeOnly = false): ExportSpecifie
   return result
 }
 
-const DECLARATION_HEAD = /^(?:export\s+)?(default\s+)?(?:declare\s+)?(abstract\s+)?(class|interface|type|function\s*\*?|enum|const\s+enum|namespace|module|const|let|var|async\s+function)\b\s*([\w$]+)?/
+/** Zero-regex declaration header parser replacing `DECLARATION_HEAD`. */
+function parseDeclarationHead(text: string): { isExported: boolean, isDefault: boolean, name: string | null } | null {
+  const n = text.length
+  let p = 0
+  const skipWs = (): void => { while (p < n && text.charCodeAt(p) <= 32) p++ }
+  const consumeWord = (word: string): boolean => {
+    const wl = word.length
+    if (p + wl > n || !text.startsWith(word, p)) return false
+    if (p + wl < n && isIdentPartCode(text.charCodeAt(p + wl))) return false
+    p += wl
+    return true
+  }
+
+  let isExported = false
+  if (consumeWord('export')) {
+    if (p >= n || text.charCodeAt(p) > 32) return null
+    isExported = true
+    skipWs()
+  }
+  let isDefault = false
+  if (consumeWord('default')) {
+    if (p >= n || text.charCodeAt(p) > 32) return null
+    isDefault = true
+    skipWs()
+  }
+  if (consumeWord('declare')) {
+    if (p >= n || text.charCodeAt(p) > 32) return null
+    skipWs()
+  }
+  if (consumeWord('abstract')) {
+    if (p >= n || text.charCodeAt(p) > 32) return null
+    skipWs()
+  }
+
+  let matchedKind = false
+  const c = p < n ? text.charCodeAt(p) : 0
+  if (c === 99 /* c */) {
+    if (consumeWord('const')) {
+      const afterConst = p
+      skipWs()
+      if (!consumeWord('enum')) p = afterConst
+      matchedKind = true
+    }
+    else if (consumeWord('class')) matchedKind = true
+  }
+  else if (c === 105 /* i */ && consumeWord('interface')) matchedKind = true
+  else if (c === 116 /* t */ && consumeWord('type')) matchedKind = true
+  else if (c === 102 /* f */ && consumeWord('function')) {
+    skipWs()
+    if (p < n && text.charCodeAt(p) === 42 /* * */) p++
+    matchedKind = true
+  }
+  else if (c === 97 /* a */ && consumeWord('async')) {
+    skipWs()
+    if (consumeWord('function')) {
+      skipWs()
+      if (p < n && text.charCodeAt(p) === 42 /* * */) p++
+      matchedKind = true
+    }
+  }
+  else if (c === 101 /* e */ && consumeWord('enum')) matchedKind = true
+  else if (c === 110 /* n */ && consumeWord('namespace')) matchedKind = true
+  else if (c === 109 /* m */ && consumeWord('module')) matchedKind = true
+  else if (c === 108 /* l */ && consumeWord('let')) matchedKind = true
+  else if (c === 118 /* v */ && consumeWord('var')) matchedKind = true
+
+  if (!matchedKind) return null
+  skipWs()
+  const nameStart = p
+  while (p < n && isIdentPartCode(text.charCodeAt(p))) p++
+  const rawName = p > nameStart ? text.slice(nameStart, p) : null
+  return { isExported, isDefault, name: rawName ?? (isDefault ? '_default' : null) }
+}
 
 /** Turn an `export`ed statement into its unexported, ambient form. */
 function toLocalDeclaration(text: string, name: string): string {
@@ -490,16 +573,13 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
       continue
     }
 
-    const head = text.match(DECLARATION_HEAD)
-    if (head) {
-      const isDefault = !!head[1]
-      const name = head[4] ?? (isDefault ? '_default' : null)
-      if (name) {
-        info.declared.add(name)
-        if (/^export\s/.test(text)) info.localExports.set(isDefault ? 'default' : name, name)
-        info.declarations.push({ statement, name, emit: toLocalDeclaration(statement.text, name) })
-        continue
-      }
+    const head = parseDeclarationHead(text)
+    if (head && head.name) {
+      const name = head.name
+      info.declared.add(name)
+      if (head.isExported) info.localExports.set(head.isDefault ? 'default' : name, name)
+      info.declarations.push({ statement, name, emit: toLocalDeclaration(statement.text, name) })
+      continue
     }
 
     // `export =` and anything unrecognised is kept as written.
@@ -867,7 +947,9 @@ export function linkBundle(
       fromDir = dirname(from)
       dirnameCache.set(from, fromDir)
     }
-    const candidate = resolve(fromDir, cleanSpecifier)
+    const candidate = (cleanSpecifier.startsWith('./') && cleanSpecifier.indexOf('/', 2) === -1 && cleanSpecifier !== './.' && cleanSpecifier !== './..')
+      ? `${fromDir}/${cleanSpecifier.slice(2)}`
+      : resolve(fromDir, cleanSpecifier)
     let hit: string | null = null
     if (modules.has(candidate)) {
       hit = candidate
@@ -896,7 +978,7 @@ export function linkBundle(
       }
     }
     if (!hit) {
-      const resolved = resolveRelativeSpecifier(specifier, from).resolved
+      const resolved = (options.resolver ? options.resolver(specifier, from) : resolveRelativeSpecifier(specifier, from)).resolved
       hit = resolved && modules.has(resolved) ? resolved : null
     }
     resolveCache.set(cacheKey, hit)
@@ -928,7 +1010,7 @@ export function linkBundle(
     const key = `${source}\0${imported}`
     let entry = externalNames.get(key)
     if (!entry) {
-      const safePreferred = /^[\w$]+$/.test(preferred) ? preferred : '_ext'
+      const safePreferred = isWordOrDollar(preferred) ? preferred : '_ext'
       entry = { local: allocate(safePreferred), isTypeOnly }
       externalNames.set(key, entry)
     }
@@ -1066,7 +1148,7 @@ export function linkBundle(
   function namespaceFor(file: string, preferred: string): string {
     const existing = namespaceNames.get(file)
     if (existing) return existing
-    const safePreferred = /^[\w$]+$/.test(preferred) ? preferred : '_ns'
+    const safePreferred = isWordOrDollar(preferred) ? preferred : '_ns'
     const name = allocate(safePreferred)
     namespaceNames.set(file, name)
     const members: string[] = []
@@ -1086,11 +1168,15 @@ export function linkBundle(
   const declarationBlocks: string[] = []
   const verbatim: string[] = []
   const directives = new Set<string>()
+  const emptyRenames = new Map<string, string>()
   for (const [file, info] of modules) {
     for (const directive of info.directives) directives.add(directive)
-    const renames = new Map<string, string>()
+    let renames: Map<string, string> | null = null
     for (const [name, bundleName] of bundleNames.get(file)!) {
-      if (name !== bundleName) renames.set(name, bundleName)
+      if (name !== bundleName) {
+        if (!renames) renames = new Map()
+        renames.set(name, bundleName)
+      }
     }
     const hasBodyContent = info.declarations.length > 0 || info.verbatim.length > 0 || info.augmentations.length > 0
     if (hasBodyContent) {
@@ -1099,14 +1185,17 @@ export function linkBundle(
         const binding = resolveImport(info, imported.specifier, imported.imported, imported.isTypeOnly)
         if (!binding) continue
         const target = bindingName(binding, local)
-        if (target !== local) renames.set(local, target)
+        if (target !== local) {
+          if (!renames) renames = new Map()
+          renames.set(local, target)
+        }
       }
     }
 
     const lines: string[] = []
     for (const declaration of info.declarations) {
       if (options.keepComments && declaration.statement.comments.length > 0) lines.push(...declaration.statement.comments)
-      let emit = renameIdentifiers(declaration.emit, renames)
+      let emit = renames ? renameIdentifiers(declaration.emit, renames) : declaration.emit
       const lastCh = emit.charCodeAt(emit.length - 1)
       if (lastCh !== 59 /* ; */ && lastCh !== 125 /* } */) emit += ';'
       lines.push(emit)
@@ -1115,20 +1204,22 @@ export function linkBundle(
       if (options.keepComments) verbatim.push(...statement.comments)
       const block = ambientBlock(statement.text)
       if (block) {
-        const scoped = new Map(renames)
-        for (const name of parseModule(file, block.body, true).declared) scoped.delete(name)
-        verbatim.push(statement.text.slice(0, block.start) + renameIdentifiers(block.body, scoped) + statement.text.slice(block.end))
+        const scoped = renames ? new Map(renames) : emptyRenames
+        if (renames) {
+          for (const name of parseModule(file, block.body, true).declared) scoped.delete(name)
+        }
+        verbatim.push(statement.text.slice(0, block.start) + (scoped.size > 0 ? renameIdentifiers(block.body, scoped) : block.body) + statement.text.slice(block.end))
       }
       else {
         const sideEffect = tokenizeDeclarationSyntax(statement.text)
         const module = sideEffect[1]?.kind === 'quoted' ? decodeStringLiteral(statement.text.slice(sideEffect[1].start, sideEffect[1].end)) : undefined
-        if (module === undefined || !resolveFile(module, file)) verbatim.push(renameIdentifiers(statement.text, renames))
+        if (module === undefined || !resolveFile(module, file)) verbatim.push(renames ? renameIdentifiers(statement.text, renames) : statement.text)
       }
     }
     for (const augmentation of info.augmentations) {
       const target = resolveFile(augmentation.specifier, file)
       const members = parsedAugmentations.get(augmentation) ?? parseModule(file, augmentation.body, true)
-      const scoped = new Map(renames)
+      const scoped = new Map(renames ?? emptyRenames)
       if (!target) {
         for (const name of members.declared) scoped.delete(name)
         const block = ambientBlock(augmentation.statement.text)!

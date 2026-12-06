@@ -10,6 +10,7 @@
  * Graph discovery and rewriting share grammatical module literals, including
  * template substitutions and decoded quoted values, without running an emitter.
  */
+import type { EffectiveTsconfig } from './tsconfig'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { builtinModules } from 'node:module'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -107,7 +108,7 @@ function isFileCached(path: string, dirCache?: DirEntriesCache): boolean {
  * specifiers (e.g. `react`, `@scope/foo`) return `{ resolved: null }`.
  */
 export function resolveRelativeSpecifier(specifier: string, fromFile: string, dirCache?: DirEntriesCache): ResolveResult {
-  const pathSpecifier = specifier.replace(/[?#].*$/, '')
+  const pathSpecifier = (specifier.includes('?') || specifier.includes('#')) ? specifier.replace(/[?#].*$/, '') : specifier
   const isRel = pathSpecifier.startsWith('./') || pathSpecifier.startsWith('../') || pathSpecifier === '.' || pathSpecifier === '..'
   if (!isRel && !isAbsolute(pathSpecifier)) {
     return { resolved: null, isRelative: false }
@@ -161,6 +162,8 @@ export interface ModuleResolutionOptions {
   root: string
   tsconfigPath?: string
   outputStructure?: 'mirror' | 'flat'
+  /** Optional pre-loaded effective tsconfig to avoid reading tsconfig.json twice. */
+  effectiveTsconfig?: EffectiveTsconfig | null
 }
 
 export interface ModuleResolver {
@@ -212,7 +215,9 @@ function containsPath(directory: string, file: string): boolean {
 
 /** Share local alias ownership between graph traversal and declaration output. */
 export async function createModuleResolver(options: ModuleResolutionOptions): Promise<ModuleResolver> {
-  const config = await readEffectiveTsconfig(resolve(options.cwd, options.tsconfigPath || 'tsconfig.json'))
+  const config = options.effectiveTsconfig !== undefined
+    ? (options.effectiveTsconfig ?? undefined)
+    : await readEffectiveTsconfig(resolve(options.cwd, options.tsconfigPath || 'tsconfig.json'))
   const mappings = Object.entries(config?.paths ?? {})
   const resolutionCache = new Map<string, ResolveResult>()
   const dirCache: DirEntriesCache = new Map()

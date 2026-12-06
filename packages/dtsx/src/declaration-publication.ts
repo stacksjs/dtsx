@@ -69,21 +69,31 @@ function sameIdentity(left: Stats, right: Stats): boolean {
   return left.dev === right.dev && left.ino === right.ino
 }
 
-/** Track only directories this operation actually creates. */
-async function ensureDirectory(path: string, created: string[]): Promise<void> {
+/** Track only directories this operation actually creates. Returns true if created fresh. */
+async function ensureDirectory(path: string, created: string[]): Promise<boolean> {
   try {
-    if (!(await stat(path)).isDirectory()) throw new Error(`Declaration output parent is not a directory: ${path}`)
-    return
+    await mkdir(path)
+    created.push(path)
+    return true
   }
   catch (error) {
+    if (hasCode(error, 'EEXIST')) {
+      if (!(await stat(path)).isDirectory()) throw new Error(`Declaration output parent is not a directory: ${path}`)
+      return false
+    }
     if (!hasCode(error, 'ENOENT')) throw error
   }
   const parent = dirname(path)
   if (parent === path) throw new Error(`Cannot create declaration output directory: ${path}`)
   await ensureDirectory(parent, created)
-  try { await mkdir(path); created.push(path) }
+  try {
+    await mkdir(path)
+    created.push(path)
+    return true
+  }
   catch (error) {
     if (!hasCode(error, 'EEXIST') || !(await stat(path)).isDirectory()) throw error
+    return false
   }
 }
 
@@ -163,35 +173,49 @@ export async function publishDeclarationOutputs(
   async function removeTransaction(): Promise<void> {
     if (!lockAcquired) return
     if (!lockIdentity) throw new Error(`Cannot verify declaration publication ownership: ${lock}`)
-    const current = await inspect(lock)
+    const [current, canonicalLock] = await Promise.all([
+      inspect(lock),
+      canonicalOutdir ? getCanonicalPath(lock) : Promise.resolve(undefined),
+    ])
     if (!current || !sameIdentity(current, lockIdentity)) throw new Error(`Declaration publication ownership changed: ${lock}`)
-    if (canonicalOutdir && await getCanonicalPath(lock) !== resolve(canonicalOutdir, '.dtsx-publication')) throw new Error(`Declaration publication location changed: ${lock}`)
+    if (canonicalOutdir && canonicalLock !== resolve(canonicalOutdir, '.dtsx-publication')) throw new Error(`Declaration publication location changed: ${lock}`)
     // Only this exclusively created transaction directory, never outdir.
     await rm(lock, { recursive: true })
   }
 
   try {
-    await ensureDirectory(outdir, created)
+    const outdirFresh = await ensureDirectory(outdir, created)
     try { await mkdir(lock) }
     catch (error) {
       if (hasCode(error, 'EEXIST')) throw new Error(`Declaration publication is active or requires recovery at ${lock}`, { cause: error })
       throw error
     }
     lockAcquired = true
-    lockIdentity = await lstat(lock)
-    canonicalOutdir = await getCanonicalPath(outdir)
     const existing = new Map<string, Stats>()
-    if (config.clean) await collectDeclarationOutputs(outdir, lock, existing)
+    const outputPaths = [...outputs.keys()]
+    const [lockRes, canonRes, stagedRes, cleanRes, inspectRes] = await Promise.allSettled([
+      lstat(lock),
+      getCanonicalPath(outdir),
+      mkdir(resolve(lock, 'staged')),
+      config.clean && !outdirFresh ? collectDeclarationOutputs(outdir, lock, existing) : Promise.resolve(),
+      outdirFresh ? Promise.resolve(new Array<Stats | undefined>(outputPaths.length)) : Promise.all(outputPaths.map(path => inspect(path))),
+    ])
+    if (lockRes.status === 'fulfilled') lockIdentity = lockRes.value
+    if (canonRes.status === 'fulfilled') canonicalOutdir = canonRes.value
+    if (lockRes.status === 'rejected') throw lockRes.reason
+    if (canonRes.status === 'rejected') throw canonRes.reason
+    if (stagedRes.status === 'rejected') throw stagedRes.reason
+    if (cleanRes.status === 'rejected') throw cleanRes.reason
+    if (inspectRes.status === 'rejected') throw inspectRes.reason
+    const inspected = inspectRes.value
     const verifiedParents = new Set<string>()
     for (const path of outputs.keys()) {
       const parentDir = dirname(path)
       if (!verifiedParents.has(parentDir)) {
-        await containedParent(path, canonicalOutdir)
+        await containedParent(path, canonicalOutdir!)
         verifiedParents.add(parentDir)
       }
     }
-    const outputPaths = [...outputs.keys()]
-    const inspected = await Promise.all(outputPaths.map(path => inspect(path)))
     for (let i = 0; i < outputPaths.length; i++) {
       const current = inspected[i]
       if (current && !current.isFile()) throw new Error(`Declaration publication target is not a regular file: ${outputPaths[i]}`)
@@ -200,12 +224,11 @@ export async function publishDeclarationOutputs(
     for (const path of existing.keys()) {
       const parentDir = dirname(path)
       if (!verifiedParents.has(parentDir)) {
-        await containedParent(path, canonicalOutdir)
+        await containedParent(path, canonicalOutdir!)
         verifiedParents.add(parentDir)
       }
     }
 
-    await mkdir(resolve(lock, 'staged'))
     if (existing.size > 0) await mkdir(resolve(lock, 'backups'))
     const targets = new Map<string, PublicationTarget>()
     for (const path of new Set([...existing.keys(), ...outputs.keys()])) {
@@ -214,17 +237,35 @@ export async function publishDeclarationOutputs(
     }
     // A recovery mapping exists before the first final rename. Its presence
     // does not imply a durable crash journal or automatic recovery support.
-    await writeFile(resolve(lock, 'manifest.json'), JSON.stringify({ version: 1, outdir, targets: [...targets.values()].map(target => ({ path: relative(outdir, target.path), backup: relative(lock, target.backup), hadPrevious: !!target.existing })) }))
+    const manifestWrite = writeFile(resolve(lock, 'manifest.json'), JSON.stringify({ version: 1, outdir, targets: [...targets.values()].map(target => ({ path: relative(outdir, target.path), backup: relative(lock, target.backup), hadPrevious: !!target.existing })) }))
     const outputEntries = [...outputs.entries()]
     const STAGE_BATCH = 64
-    for (let i = 0; i < outputEntries.length; i += STAGE_BATCH) {
-      await Promise.all(outputEntries.slice(i, i + STAGE_BATCH).map(async ([path, output]) => {
-        const target = targets.get(path)!
-        const staged = target.staged!
-        await writeToFile(staged, output.content, output.lineEnding)
-        if (!config.clean && target.existing) await chmod(staged, target.existing.mode & 0o777)
-        target.stagedIdentity = await lstat(staged)
-      }))
+    if (outputEntries.length <= STAGE_BATCH) {
+      const settled = await Promise.allSettled([
+        manifestWrite,
+        ...outputEntries.map(async ([path, output]) => {
+          const target = targets.get(path)!
+          const staged = target.staged!
+          await writeToFile(staged, output.content, output.lineEnding)
+          if (!config.clean && target.existing) await chmod(staged, target.existing.mode & 0o777)
+          target.stagedIdentity = await lstat(staged)
+        }),
+      ])
+      for (const item of settled) {
+        if (item.status === 'rejected') throw item.reason
+      }
+    }
+    else {
+      await manifestWrite
+      for (let i = 0; i < outputEntries.length; i += STAGE_BATCH) {
+        await Promise.all(outputEntries.slice(i, i + STAGE_BATCH).map(async ([path, output]) => {
+          const target = targets.get(path)!
+          const staged = target.staged!
+          await writeToFile(staged, output.content, output.lineEnding)
+          if (!config.clean && target.existing) await chmod(staged, target.existing.mode & 0o777)
+          target.stagedIdentity = await lstat(staged)
+        }))
+      }
     }
 
     const backupTargets: PublicationTarget[] = []

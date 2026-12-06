@@ -38,12 +38,14 @@ const checkedStatus = new Uint32Array(1)
 
 // Pre-allocated input/output buffers; grow only when needed.
 // Avoids per-call Uint8Array allocation and eliminates the second free_result FFI call.
-let inputBuf = new Uint8Array(4 * 1024 * 1024) // 4 MB initial
+let inputBuf = Buffer.allocUnsafe(4 * 1024 * 1024) // 4 MB initial
 let outputBuf = Buffer.allocUnsafe(256 * 1024) // 256 KB initial
 let inputPtr = ptr(inputBuf)
 let outputPtr = ptr(outputBuf)
 const checkedLenPtr = ptr(checkedLength)
 const checkedStatusPtr = ptr(checkedStatus)
+const hasUtf8Slice = typeof (outputBuf as any).utf8Slice === 'function'
+const hasUtf8Write = typeof (inputBuf as any).utf8Write === 'function'
 
 // Try the local build first so repository tests exercise the current Zig source.
 // Published packages do not contain zig-out, so they naturally fall through to
@@ -263,10 +265,10 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
   // Encode into pre-allocated buffer (grow if needed). Avoids a new Uint8Array per call.
   const maxBytes = sourceCode.length * 3 // UTF-8 worst case
   if (maxBytes > inputBuf.length) {
-    inputBuf = new Uint8Array(maxBytes)
+    inputBuf = Buffer.allocUnsafe(maxBytes)
     inputPtr = ptr(inputBuf)
   }
-  const { written } = encoder.encodeInto(sourceCode, inputBuf)
+  const written = hasUtf8Write ? (inputBuf as any).utf8Write(sourceCode, 0) : encoder.encodeInto(sourceCode, inputBuf).written
 
   if (intoV2Lib) {
     const overflow = intoV2Lib.symbols.process_source_into_v2(
@@ -286,7 +288,7 @@ export function processSource(sourceCode: string, keepComments: boolean = true, 
       }
       return text
     }
-    return length ? outputBuf.toString('utf8', 0, length) : ''
+    return length ? (hasUtf8Slice ? (outputBuf as any).utf8Slice(0, length) : outputBuf.toString('utf8', 0, length)) : ''
   }
 
   if (checkedLib) {
@@ -347,7 +349,7 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
     if (src && src.length > 0) totalMaxBytes += src.length * 3
   }
   if (totalMaxBytes > inputBuf.length) {
-    inputBuf = new Uint8Array(totalMaxBytes)
+    inputBuf = Buffer.allocUnsafe(totalMaxBytes)
     inputPtr = ptr(inputBuf)
   }
   const basePtr = BigInt(inputPtr)
@@ -361,7 +363,7 @@ export function processBatch(sources: string[], keepComments: boolean = true, th
       inputLensArray[i] = 0n
     }
     else {
-      const { written } = encoder.encodeInto(src, inputBuf.subarray(offset))
+      const written = hasUtf8Write ? (inputBuf as any).utf8Write(src, offset) : encoder.encodeInto(src, inputBuf.subarray(offset)).written
       inputLensArray[i] = BigInt(written)
       offset += written
     }

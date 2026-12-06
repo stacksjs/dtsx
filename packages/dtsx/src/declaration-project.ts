@@ -192,10 +192,13 @@ function assertEntrypointsResolve(config: DtsGenerationConfig, entryFiles: strin
   throw new Error(`No source files matched. Nothing was generated.\n${context}`)
 }
 
-const missing = config.entrypoints.filter((pattern) => {
-  if (GLOB_META_RE.test(pattern)) return false
-  return !existsSync(isAbsolute(pattern) ? pattern : resolve(rootPath, pattern))
-})
+  const foundSet = new Set(entryFiles)
+  const missing = config.entrypoints.filter((pattern) => {
+    if (GLOB_META_RE.test(pattern)) return false
+    const resolved = isAbsolute(pattern) ? pattern : resolve(rootPath, pattern)
+    if (foundSet.has(resolved)) return false
+    return !existsSync(resolved)
+  })
 
 if (missing.length > 0) {
   throw new Error(
@@ -318,11 +321,14 @@ export function getDeclarationOutputPath(inputPath: string, config: DtsGeneratio
 }
 
 export function getDeclarationSpecifier(fromOutputPath: string, toOutputPath: string, runtimeExtension = ''): string {
-  let specifier = relative(dirname(fromOutputPath), toOutputPath).replace(/\\/g, '/')
-  specifier = specifier
-    .replace(/\.d\.mts$/, '')
-    .replace(/\.d\.cts$/, '')
-    .replace(/\.d\.ts$/, '')
+  return getDeclarationSpecifierFromDir(dirname(fromOutputPath), toOutputPath, runtimeExtension)
+}
+
+function getDeclarationSpecifierFromDir(fromDir: string, toOutputPath: string, runtimeExtension = ''): string {
+  let specifier = relative(fromDir, toOutputPath)
+  if (specifier.includes('\\')) specifier = specifier.replace(/\\/g, '/')
+  if (specifier.endsWith('.d.ts')) specifier = specifier.slice(0, -5)
+  else if (specifier.endsWith('.d.mts') || specifier.endsWith('.d.cts')) specifier = specifier.slice(0, -6)
 
   if (runtimeExtension) specifier += runtimeExtension
 
@@ -343,8 +349,11 @@ export function createDeclarationReferenceResolver(
   config: DtsGenerationConfig,
   resolveSpecifier: ModuleResolver,
   delivered?: ReadonlySet<string>,
+  outputBySource?: ReadonlyMap<string, string>,
 ): (specifier: string) => DeclarationReference {
-  const outputPath = getDeclarationOutputPath(filePath, config)
+  const rootPath = resolve(config.cwd, config.root)
+  const outputPath = outputBySource?.get(filePath) ?? getDeclarationOutputPath(filePath, config)
+  const fromDir = dirname(outputPath)
 
   return (specifier: string): DeclarationReference => {
     const resolved = resolveSpecifier(specifier, filePath)
@@ -352,33 +361,36 @@ export function createDeclarationReferenceResolver(
       return { kind: 'unchanged', reason: resolved.isRelative ? 'unresolved' : 'external', specifier, emittedSpecifier: specifier }
     }
 
-    if (/\.d\.(?:ts|mts|cts)$/.test(resolved.resolved)) {
+    const targetPath = resolved.resolved
+    const isDtsTarget = targetPath.endsWith('.d.ts') || targetPath.endsWith('.d.mts') || targetPath.endsWith('.d.cts')
+    if (isDtsTarget) {
       if (config.moduleSpecifierMode !== 'node') return { kind: 'unchanged', reason: 'preserved-declaration', specifier, emittedSpecifier: specifier }
-      if (delivered && !delivered.has(resolved.resolved))
-        throw new Error(`Local declaration ${JSON.stringify(specifier)} from ${filePath} targets an authored declaration not emitted by this package build: ${resolved.resolved}. Declaration-only dependencies must be delivered with the package before this importer can be emitted.`)
+      if (delivered && !delivered.has(targetPath))
+        throw new Error(`Local declaration ${JSON.stringify(specifier)} from ${filePath} targets an authored declaration not emitted by this package build: ${targetPath}. Declaration-only dependencies must be delivered with the package before this importer can be emitted.`)
     }
-    if (resolved.isAlias && delivered && !delivered.has(resolved.resolved))
-      throw new Error(`Local alias ${JSON.stringify(specifier)} from ${filePath} targets a declaration excluded from this package build: ${resolved.resolved}`)
-    if (delivered && !delivered.has(resolved.resolved) && isExcluded(resolved.resolved, config.exclude ?? [], resolve(config.cwd, config.root)))
-      throw new Error(`Local reference ${JSON.stringify(specifier)} from ${filePath} targets a source excluded from this package build: ${resolved.resolved}`)
+    if (resolved.isAlias && delivered && !delivered.has(targetPath))
+      throw new Error(`Local alias ${JSON.stringify(specifier)} from ${filePath} targets a declaration excluded from this package build: ${targetPath}`)
+    if (delivered && !delivered.has(targetPath) && isExcluded(targetPath, config.exclude ?? [], rootPath))
+      throw new Error(`Local reference ${JSON.stringify(specifier)} from ${filePath} targets a source excluded from this package build: ${targetPath}`)
 
-    const suffix = resolved.isAlias ? resolved.suffix ?? '' : specifier.match(/[?#].*$/)?.[0] ?? ''
+    const hasQueryOrHash = !resolved.isAlias && (specifier.includes('?') || specifier.includes('#'))
+    const suffix = resolved.isAlias ? resolved.suffix ?? '' : (hasQueryOrHash ? specifier.match(/[?#].*$/)?.[0] ?? '' : '')
     const pathSpecifier = suffix ? specifier.slice(0, -suffix.length) : specifier
     const writtenExtension = extname(pathSpecifier)
-    let runtimeExtension = /^(?:\.js|\.jsx|\.mjs|\.cjs)$/.test(writtenExtension) ? writtenExtension : ''
+    let runtimeExtension = (writtenExtension === '.js' || writtenExtension === '.jsx' || writtenExtension === '.mjs' || writtenExtension === '.cjs') ? writtenExtension : ''
     if (!runtimeExtension && config.moduleSpecifierMode === 'node') {
-      const targetExtension = extname(resolved.resolved)
+      const targetExtension = extname(targetPath)
       runtimeExtension = targetExtension === '.mts' || targetExtension === '.mjs'
         ? '.mjs'
         : targetExtension === '.cts' || targetExtension === '.cjs' ? '.cjs' : '.js'
     }
-    const declarationOutput = getDeclarationOutputPath(resolved.resolved, config)
+    const declarationOutput = outputBySource?.get(targetPath) ?? getDeclarationOutputPath(targetPath, config)
     return {
       kind: 'local',
       specifier,
-      resolvedSource: resolved.resolved,
+      resolvedSource: targetPath,
       declarationOutput,
-      emittedSpecifier: getDeclarationSpecifier(outputPath, declarationOutput, runtimeExtension) + suffix,
+      emittedSpecifier: getDeclarationSpecifierFromDir(fromDir, declarationOutput, runtimeExtension) + suffix,
     }
   }
 }

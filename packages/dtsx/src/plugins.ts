@@ -120,6 +120,11 @@ export class PluginManager {
     return this.plugins.some(plugin => plugin.onBeforeFile !== undefined)
   }
 
+  /** Whether any registered plugin transforms emitted text after scanning. */
+  hasAfterFileHooks(): boolean {
+    return this.plugins.some(plugin => plugin.onAfterFile !== undefined)
+  }
+
   /**
    * Unregister a plugin by name
    */

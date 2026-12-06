@@ -216,7 +216,15 @@ function load(): NativeLibrary | null {
 }
 
 function library(): NativeLibrary | null {
-  if (loaded === undefined) loaded = load()
+  if (loaded === undefined) {
+    loaded = load()
+    if (loaded) {
+      inputPtr = loaded.ptrOf(input)
+      outputPtr = loaded.ptrOf(outputBuf)
+      outLengthPtr = loaded.ptrOf(outLength)
+      outStatusPtr = loaded.ptrOf(outStatus)
+    }
+  }
   return loaded
 }
 
@@ -229,7 +237,7 @@ export function nativeEngineAvailable(engine?: DeclarationEngine): boolean {
 }
 
 const encoder = new TextEncoder()
-let input = new Uint8Array(1024 * 1024)
+let input = Buffer.allocUnsafe(1024 * 1024)
 let outputBuf = Buffer.allocUnsafe(256 * 1024)
 const outLength = new BigUint64Array(1)
 const outStatus = new Uint32Array(1)
@@ -237,6 +245,12 @@ let inputPtr = 0
 let outputPtr = 0
 let outLengthPtr = 0
 let outStatusPtr = 0
+const hasUtf8Slice = typeof (outputBuf as any).utf8Slice === 'function'
+const hasUtf8Write = typeof (input as any).utf8Write === 'function'
+
+function decodeOutputBuf(buf: Buffer, length: number): string {
+  return hasUtf8Slice ? (buf as any).utf8Slice(0, length) : buf.toString('utf8', 0, length)
+}
 
 /**
  * Positional fast path for source-only native emission (no inference/augmentation
@@ -255,15 +269,11 @@ export function emitNativeSourceFast(
   if (source.length === 0) return ''
   const maxBytes = source.length * 3
   if (maxBytes > input.length) {
-    input = new Uint8Array(maxBytes)
-    inputPtr = 0
+    input = Buffer.allocUnsafe(maxBytes)
+    inputPtr = native.ptrOf(input)
   }
-  const { written } = encoder.encodeInto(source, input)
+  const written = hasUtf8Write ? (input as any).utf8Write(source, 0) : encoder.encodeInto(source, input).written
   if (native.intoV2) {
-    if (inputPtr === 0) inputPtr = native.ptrOf(input)
-    if (outputPtr === 0) outputPtr = native.ptrOf(outputBuf)
-    if (outLengthPtr === 0) outLengthPtr = native.ptrOf(outLength)
-    if (outStatusPtr === 0) outStatusPtr = native.ptrOf(outStatus)
     const jsxSyntax = sourceFile === undefined
       ? -1
       : (sourceFile.endsWith('.tsx') || sourceFile.endsWith('.jsx') ? 1 : 0)
@@ -280,11 +290,11 @@ export function emitNativeSourceFast(
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
         outputBuf = Buffer.allocUnsafe(length * 2)
-        outputPtr = 0
+        outputPtr = native.ptrOf(outputBuf)
       }
       return text
     }
-    return length ? outputBuf.toString('utf8', 0, length) : ''
+    return length ? decodeOutputBuf(outputBuf, length) : ''
   }
   return emitWithNativeEngine(source, { keepComments, isolatedDeclarations, sourceFile, engine })
 }
@@ -299,16 +309,12 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
   const native = library()
   if (!native) return null
   if (source.length * 3 > input.length) {
-    input = new Uint8Array(source.length * 3)
-    inputPtr = 0
+    input = Buffer.allocUnsafe(source.length * 3)
+    inputPtr = native.ptrOf(input)
   }
-  const { written } = encoder.encodeInto(source, input)
+  const written = hasUtf8Write ? (input as any).utf8Write(source, 0) : encoder.encodeInto(source, input).written
   const hasRichContext = (options.inferenceSources?.size ?? 0) > 0 || (options.augmentationImports?.size ?? 0) > 0
   if (!hasRichContext && native.intoV2) {
-    if (inputPtr === 0) inputPtr = native.ptrOf(input)
-    if (outputPtr === 0) outputPtr = native.ptrOf(outputBuf)
-    if (outLengthPtr === 0) outLengthPtr = native.ptrOf(outLength)
-    if (outStatusPtr === 0) outStatusPtr = native.ptrOf(outStatus)
     const jsxSyntax = options.sourceFile === undefined
       ? -1
       : (options.sourceFile.endsWith('.tsx') || options.sourceFile.endsWith('.jsx') ? 1 : 0)
@@ -325,11 +331,11 @@ export function emitWithNativeEngine(source: string, options: NativeEmitOptions)
       const text = native.read(overflow, length)
       if (length > outputBuf.length) {
         outputBuf = Buffer.allocUnsafe(length * 2)
-        outputPtr = 0
+        outputPtr = native.ptrOf(outputBuf)
       }
       return text
     }
-    return length ? outputBuf.toString('utf8', 0, length) : ''
+    return length ? decodeOutputBuf(outputBuf, length) : ''
   }
   let result: unknown
   if (hasRichContext || (options.sourceFile !== undefined && !native.checkedV2)) {
@@ -385,10 +391,9 @@ export function emitBatchWithNativeEngine(
     if (src.length > 0) totalMaxBytes += src.length * 3
   }
   if (totalMaxBytes > input.length) {
-    input = new Uint8Array(totalMaxBytes)
-    inputPtr = 0
+    input = Buffer.allocUnsafe(totalMaxBytes)
+    inputPtr = native.ptrOf(input)
   }
-  if (inputPtr === 0) inputPtr = native.ptrOf(input)
 
   const basePtr = BigInt(inputPtr)
   const inputPtrs = new BigUint64Array(count)
@@ -405,7 +410,7 @@ export function emitBatchWithNativeEngine(
       inputLens[i] = 0n
     }
     else {
-      const { written } = encoder.encodeInto(item.source, input.subarray(offset))
+      const written = hasUtf8Write ? (input as any).utf8Write(item.source, offset) : encoder.encodeInto(item.source, input.subarray(offset)).written
       inputLens[i] = BigInt(written)
       offset += written
     }

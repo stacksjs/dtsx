@@ -24,16 +24,22 @@ import { PluginManager } from './plugins'
 import { processDeclarations } from './processor'
 import { isStxFile, transformStxToTs } from './stx'
 import { applyTypeMappings, createTypeMapper } from './type-mappings'
+import type { EffectiveTsconfig } from './tsconfig'
+import { readEffectiveTsconfig } from './tsconfig'
 import { addSourceMapComment, checkIsolatedDeclarationsConfig, createDiff, generateDeclarationMap, sourceMapCommentPrefix, validateDtsContent, writeToFile } from './utils'
 import { isVueFile, transformVueSfcToTs } from './vue'
 
 const moduleResolvers = new WeakMap<DtsGenerationConfig, Promise<ModuleResolver>>()
+const preloadedTsconfigs = new WeakMap<DtsGenerationConfig, EffectiveTsconfig | null>()
 const emittedSources = new WeakMap<DtsGenerationConfig, Set<string>>()
 
 function getModuleResolver(config: DtsGenerationConfig): Promise<ModuleResolver> {
   let pending = moduleResolvers.get(config)
   if (!pending) {
-    pending = createModuleResolver(config)
+    const preloaded = preloadedTsconfigs.has(config) ? preloadedTsconfigs.get(config) : undefined
+    pending = preloaded !== undefined
+      ? createModuleResolver({ ...config, effectiveTsconfig: preloaded })
+      : createModuleResolver(config)
     moduleResolvers.set(config, pending)
     void pending.catch(() => moduleResolvers.delete(config))
   }
@@ -96,7 +102,14 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   await assertSafeOutputConfiguration(config)
 
   if (config.isolatedDeclarations === undefined) {
-    config.isolatedDeclarations = await checkIsolatedDeclarationsConfig(config)
+    try {
+      const effective = await readEffectiveTsconfig(resolve(config.cwd, config.tsconfigPath || 'tsconfig.json'))
+      preloadedTsconfigs.set(config, effective ?? null)
+      config.isolatedDeclarations = effective?.isolatedDeclarations ?? false
+    }
+    catch {
+      config.isolatedDeclarations = await checkIsolatedDeclarationsConfig(config)
+    }
   }
   const typeMapper = config.typeMappings ? createTypeMapper(config.typeMappings) : undefined
 
@@ -298,7 +311,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
       sourceCode = preReadSource ?? await readTextFile(file)
       const preEmitted = preEmittedNative.get(file)
       const { content: dtsContent, declarationCount, importCount, exportCount } = preEmitted !== undefined
-        ? await finishFileContent(preEmitted, file, sourceCode, config, pluginManager, typeMapper, countDeclarationStatements(preEmitted))
+        ? await finishFileContent(preEmitted, file, sourceCode, config, pluginManager, typeMapper, countDeclarationStatements(preEmitted), project.resolver, project.outputBySource)
         : await processFileWithStatsFromSource(
             file,
             sourceCode,
@@ -487,8 +500,43 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
     }
   }
 
+  // Synchronous fast path when all files were pre-emitted in a native batch and
+  // no async per-file post-processing hooks/options are active. Avoids hundreds
+  // of Promise/microtask allocations per build.
+  const canRunSyncPreEmitted = preEmittedNative.size === files.length
+    && !buildCache
+    && !config.diff
+    && !config.validate
+    && !config.dryRun
+    && !config.declarationMap
+    && !config.progress
+    && !typeMapper
+    && config.normalizeOutput !== true
+    && !config.declarationOrder
+    && !pluginManager.hasAfterFileHooks()
+
+  if (canRunSyncPreEmitted) {
+    const deliveredSet = emittedSources.get(config)
+    const lineEnding = config.lineEnding ?? 'lf'
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      const preEmitted = preEmittedNative.get(file)!
+      const dtsContent = rewriteRelativeDeclarationSpecifiersSync(preEmitted, file, config, project.resolver, deliveredSet, project.outputBySource)
+      if (config.bundle) generatedDts.set(file, dtsContent)
+      if (!config.bundle || entryFiles.length === 0 || entryFileSet.has(file)) {
+        const outputPath = project.outputBySource.get(file) ?? getDeclarationOutputPath(file, config)
+        pendingOutputs.set(outputPath, { content: dtsContent, lineEnding })
+      }
+      const counts = countDeclarationStatements(preEmitted)
+      stats.filesProcessed++
+      stats.filesGenerated++
+      stats.declarationsFound += counts.declarationCount
+      stats.importsProcessed += counts.importCount
+      stats.exportsProcessed += counts.exportCount
+    }
+  }
   // Process files either in parallel or sequentially
-  if (useParallel) {
+  else if (useParallel) {
     // Parallel processing with concurrency limit
     for (let i = 0; i < files.length; i += concurrency) {
       const batch = files.slice(i, i + concurrency)
@@ -608,7 +656,7 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
         const filesForEntry = files.filter(f => reachable.has(f))
         if (!filesForEntry.includes(entry)) filesForEntry.push(entry)
 
-        const bundleResult = linkBundle(entry, filesForEntry, generatedDts, { cwd: config.cwd, keepComments: config.keepComments })
+        const bundleResult = linkBundle(entry, filesForEntry, generatedDts, { cwd: config.cwd, keepComments: config.keepComments, resolver: project.resolver })
         for (const warning of new Set(bundleResult.warnings)) logger.warn(`[bundle] ${warning}`)
 
         const bundlePath = useLegacyOutput
@@ -705,12 +753,29 @@ export async function generate(options?: Partial<DtsGenerationConfig>): Promise<
   return stats
 }
 
-async function rewriteRelativeDeclarationSpecifiers(content: string, filePath: string, config: DtsGenerationConfig): Promise<string> {
+function rewriteRelativeDeclarationSpecifiersSync(
+  content: string,
+  filePath: string,
+  config: DtsGenerationConfig,
+  resolveSpecifier: ModuleResolver,
+  delivered?: ReadonlySet<string>,
+  outputBySource?: ReadonlyMap<string, string>,
+): string {
   if (!content.includes('from') && !content.includes('import') && !content.includes('module')) return content
-  const resolveSpecifier = await getModuleResolver(config)
-  const resolveReference = createDeclarationReferenceResolver(filePath, config, resolveSpecifier, emittedSources.get(config))
-
+  const resolveReference = createDeclarationReferenceResolver(filePath, config, resolveSpecifier, delivered, outputBySource)
   return rewriteModuleSpecifiers(content, specifier => resolveReference(specifier).emittedSpecifier)
+}
+
+async function rewriteRelativeDeclarationSpecifiers(
+  content: string,
+  filePath: string,
+  config: DtsGenerationConfig,
+  resolveSpecifier?: ModuleResolver,
+  outputBySource?: ReadonlyMap<string, string>,
+): Promise<string> {
+  if (!content.includes('from') && !content.includes('import') && !content.includes('module')) return content
+  const resolver = resolveSpecifier ?? await getModuleResolver(config)
+  return rewriteRelativeDeclarationSpecifiersSync(content, filePath, config, resolver, emittedSources.get(config), outputBySource)
 }
 
 /**
@@ -874,11 +939,21 @@ function countDeclarationStatements(content: string): { declarationCount: number
   let declarationCount = 0
   let importCount = 0
   let exportCount = 0
-  for (const line of content.split('\n')) {
-    if (!line || line.startsWith(' ') || line.startsWith('\t') || line.startsWith('}') || line.startsWith('*') || line.startsWith('/')) continue
-    declarationCount++
-    if (line.startsWith('import ')) importCount++
-    else if (line.startsWith('export ')) exportCount++
+  const n = content.length
+  let pos = 0
+  while (pos < n) {
+    const nl = content.indexOf('\n', pos)
+    const end = nl === -1 ? n : nl
+    if (end > pos) {
+      const c = content.charCodeAt(pos)
+      if (c !== 32 /* ' ' */ && c !== 9 /* '\t' */ && c !== 125 /* '}' */ && c !== 42 /* '*' */ && c !== 47 /* '/' */ && c !== 13 /* '\r' */) {
+        declarationCount++
+        if (c === 105 /* i */ && content.startsWith('import ', pos)) importCount++
+        else if (c === 101 /* e */ && content.startsWith('export ', pos)) exportCount++
+      }
+    }
+    if (nl === -1) break
+    pos = nl + 1
   }
   return { declarationCount, importCount, exportCount }
 }
@@ -906,8 +981,12 @@ async function finishFileContent(
   pluginManager: PluginManager | undefined,
   typeMapper: TypeMapper | undefined,
   counts: { declarationCount: number, importCount: number, exportCount: number },
+  resolveSpecifier?: ModuleResolver,
+  outputBySource?: ReadonlyMap<string, string>,
 ): Promise<{ content: string, declarationCount: number, importCount: number, exportCount: number }> {
-  let dtsContent = await rewriteRelativeDeclarationSpecifiers(emitted, filePath, config)
+  let dtsContent = resolveSpecifier
+    ? rewriteRelativeDeclarationSpecifiersSync(emitted, filePath, config, resolveSpecifier, emittedSources.get(config), outputBySource)
+    : await rewriteRelativeDeclarationSpecifiers(emitted, filePath, config)
 
   if (typeMapper) {
     dtsContent = applyTypeMappings(dtsContent, typeMapper, { filePath })
