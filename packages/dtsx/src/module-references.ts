@@ -1,5 +1,5 @@
 /** Shared grammatical module literals for graph discovery and declaration rewriting. */
-import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexPrefixCharacter, isRegexPrefixWord, skipRegexLiteral } from './lexical'
+import { canStartJsx, createJsxTagReader, isIdentChar, isIdentStart, isRegexPrefixCharacter, isRegexPrefixWord, isRegexStart, skipRegexLiteral } from './lexical'
 
 export interface SyntaxToken {
   start: number
@@ -272,10 +272,296 @@ export function parseImportEquals(source: string): { name: string, source: strin
   return { name: text(binding), source: specifier, isTypeOnly, end: items[items.length - 1].end }
 }
 
+/** Zero-tokenization depth-0 scanner for standard static import/export statements. */
+function scanStaticModuleReferencesFast(source: string): ModuleReference[] {
+  const references: ModuleReference[] = []
+  const n = source.length
+  let i = 0
+  let depth = 0
+  let prevNonWs = 0
+  const templateBraceDepths: number[] = []
+  let inTemplate = false
+
+  const skipTrivia = (pos: number): number => {
+    let p = pos
+    while (p < n) {
+      const c = source.charCodeAt(p)
+      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+        p++
+        continue
+      }
+      if (c === 47 /* / */ && p + 1 < n) {
+        const next = source.charCodeAt(p + 1)
+        if (next === 47 /* / */) {
+          const nl = source.indexOf('\n', p + 2)
+          p = nl === -1 ? n : nl + 1
+          continue
+        }
+        if (next === 42 /* * */) {
+          const close = source.indexOf('*/', p + 2)
+          p = close === -1 ? n : close + 2
+          continue
+        }
+      }
+      break
+    }
+    return p
+  }
+
+  const readWordEnd = (pos: number): number => {
+    let p = pos
+    if (p < n && isIdentStart(source.charCodeAt(p))) {
+      p++
+      while (p < n && isIdentChar(source.charCodeAt(p))) p++
+    }
+    return p
+  }
+
+  const readQuotedEnd = (pos: number): number => {
+    const q = source.charCodeAt(pos)
+    let p = pos + 1
+    while (p < n) {
+      const c = source.charCodeAt(p)
+      if (c === 92 /* \ */) { p += 2; continue }
+      if (c === q) return p + 1
+      if (c === 10 || c === 13) return -1
+      p++
+    }
+    return -1
+  }
+
+  const readBraceEnd = (pos: number): number => {
+    let p = pos + 1
+    let d = 1
+    while (p < n && d > 0) {
+      const c = source.charCodeAt(p)
+      if (c === 123 /* { */) { d++; p++ }
+      else if (c === 125 /* } */) { d--; p++ }
+      else if (c === 39 || c === 34) {
+        const qEnd = readQuotedEnd(p)
+        if (qEnd < 0) return -1
+        p = qEnd
+      }
+      else if (c === 47 && p + 1 < n && (source.charCodeAt(p + 1) === 47 || source.charCodeAt(p + 1) === 42)) {
+        p = skipTrivia(p)
+      }
+      else if (c === 59 /* ; */ || c === 96 /* ` */) {
+        return -1
+      }
+      else { p++ }
+    }
+    return d === 0 ? p : -1
+  }
+
+  const pushQuoted = (start: number, kind: ModuleReference['kind'], isTypeOnly: boolean, category: ModuleReference['category']): number => {
+    if (start >= n) return start
+    const q = source.charCodeAt(start)
+    if (q !== 39 && q !== 34) return start
+    const end = readQuotedEnd(start)
+    if (end < 0) return start
+    const raw = source.slice(start, end)
+    const specifier = raw.includes('\\') ? decodeStringLiteral(raw) : raw.slice(1, -1)
+    if (specifier !== undefined) {
+      references.push({ specifier, kind, isTypeOnly, category, start, end })
+    }
+    return end
+  }
+
+  while (i < n) {
+    if (inTemplate) {
+      const c = source.charCodeAt(i)
+      if (c === 92 /* \ */) { i += 2; continue }
+      if (c === 96 /* ` */) { inTemplate = false; prevNonWs = 96; i++; continue }
+      if (c === 36 /* $ */ && i + 1 < n && source.charCodeAt(i + 1) === 123 /* { */) {
+        templateBraceDepths.push(depth)
+        depth++
+        inTemplate = false
+        prevNonWs = 123
+        i += 2
+        continue
+      }
+      i++
+      continue
+    }
+
+    const c = source.charCodeAt(i)
+    if (c <= 32) { i++; continue }
+    if (c === 47 /* / */) {
+      const next = source.charCodeAt(i + 1)
+      if (next === 47) {
+        const nl = source.indexOf('\n', i + 2)
+        i = nl === -1 ? n : nl + 1
+        continue
+      }
+      if (next === 42) {
+        const close = source.indexOf('*/', i + 2)
+        i = close === -1 ? n : close + 2
+        continue
+      }
+      if (isRegexStart(source, i)) {
+        i = skipRegexLiteral(source, i)
+        prevNonWs = 47
+        continue
+      }
+      prevNonWs = 47
+      i++
+      continue
+    }
+    if (c === 39 || c === 34) {
+      const qEnd = readQuotedEnd(i)
+      i = qEnd < 0 ? n : qEnd
+      prevNonWs = c
+      continue
+    }
+    if (c === 96 /* ` */) { inTemplate = true; i++; continue }
+    if (c === 123 || c === 40 || c === 91) { depth++; prevNonWs = c; i++; continue }
+    if (c === 125 || c === 41 || c === 93) {
+      if (depth > 0) depth--
+      if (c === 125 && templateBraceDepths.length > 0 && depth === templateBraceDepths[templateBraceDepths.length - 1]) {
+        templateBraceDepths.pop()
+        inTemplate = true
+      }
+      prevNonWs = c
+      i++
+      continue
+    }
+
+    if (depth === 0 && prevNonWs !== 46 /* . */ && prevNonWs !== 35 /* # */ && (c === 101 /* e */ || c === 105 /* i */)) {
+      const wEnd = readWordEnd(i)
+      const wLen = wEnd - i
+      if (c === 101 && wLen === 6 && source.startsWith('export', i)) {
+        let p = skipTrivia(wEnd)
+        let isTypeOnly = false
+        if (source.startsWith('type', p) && (p + 4 >= n || !isIdentChar(source.charCodeAt(p + 4)))) {
+          const afterType = skipTrivia(p + 4)
+          const tc = source.charCodeAt(afterType)
+          if (tc === 42 /* * */ || tc === 123 /* { */) {
+            isTypeOnly = true
+            p = afterType
+          }
+        }
+        const pc = source.charCodeAt(p)
+        if (pc === 42 /* * */) {
+          let afterStar = skipTrivia(p + 1)
+          let kind: ModuleReference['kind'] = 'export-star'
+          if (source.startsWith('as', afterStar) && (afterStar + 2 >= n || !isIdentChar(source.charCodeAt(afterStar + 2)))) {
+            const afterAs = skipTrivia(afterStar + 2)
+            const ac = source.charCodeAt(afterAs)
+            const nameEnd = (ac === 39 || ac === 34) ? readQuotedEnd(afterAs) : readWordEnd(afterAs)
+            if (nameEnd > afterAs) {
+              kind = 'export-star-as'
+              afterStar = skipTrivia(nameEnd)
+            }
+          }
+          if (source.startsWith('from', afterStar) && (afterStar + 4 >= n || !isIdentChar(source.charCodeAt(afterStar + 4)))) {
+            const qStart = skipTrivia(afterStar + 4)
+            const qEnd = pushQuoted(qStart, kind, isTypeOnly, 'export')
+            if (qEnd > qStart) { i = qEnd; prevNonWs = 39; continue }
+          }
+        }
+        else if (pc === 123 /* { */) {
+          const bEnd = readBraceEnd(p)
+          if (bEnd > 0) {
+            const afterBrace = skipTrivia(bEnd)
+            if (source.startsWith('from', afterBrace) && (afterBrace + 4 >= n || !isIdentChar(source.charCodeAt(afterBrace + 4)))) {
+              const qStart = skipTrivia(afterBrace + 4)
+              const qEnd = pushQuoted(qStart, 'export-named', isTypeOnly, 'export')
+              if (qEnd > qStart) { i = qEnd; prevNonWs = 39; continue }
+            }
+            i = bEnd
+            prevNonWs = 125
+            continue
+          }
+        }
+        prevNonWs = 97
+        i = wEnd
+        continue
+      }
+      if (c === 105 && wLen === 6 && source.startsWith('import', i)) {
+        let p = skipTrivia(wEnd)
+        const pc0 = source.charCodeAt(p)
+        if (pc0 === 39 || pc0 === 34) {
+          const qEnd = pushQuoted(p, 'import', false, 'static-import')
+          if (qEnd > p) { i = qEnd; prevNonWs = 39; continue }
+        }
+        let isTypeOnly = false
+        if (source.startsWith('type', p) && (p + 4 >= n || !isIdentChar(source.charCodeAt(p + 4)))) {
+          const afterType = skipTrivia(p + 4)
+          const tc = source.charCodeAt(afterType)
+          const isFrom = source.startsWith('from', afterType) && (afterType + 4 >= n || !isIdentChar(source.charCodeAt(afterType + 4)))
+          if (!isFrom && tc !== 61 /* = */ && tc !== 44 /* , */) {
+            isTypeOnly = true
+            p = afterType
+          }
+        }
+        else if (source.startsWith('defer', p) && (p + 5 >= n || !isIdentChar(source.charCodeAt(p + 5)))) {
+          const afterDefer = skipTrivia(p + 5)
+          if (source.charCodeAt(afterDefer) === 42 /* * */) p = afterDefer
+        }
+        const pc = source.charCodeAt(p)
+        let afterClause = -1
+        if (isIdentStart(pc)) {
+          const afterIdent = skipTrivia(readWordEnd(p))
+          if (source.charCodeAt(afterIdent) === 44 /* , */) {
+            const afterComma = skipTrivia(afterIdent + 1)
+            const cc = source.charCodeAt(afterComma)
+            if (cc === 42 /* * */) {
+              const afterAs = skipTrivia(afterComma + 1)
+              if (source.startsWith('as', afterAs) && (afterAs + 2 >= n || !isIdentChar(source.charCodeAt(afterAs + 2)))) {
+                const nsEnd = readWordEnd(skipTrivia(afterAs + 2))
+                afterClause = skipTrivia(nsEnd)
+              }
+            }
+            else if (cc === 123 /* { */) {
+              const bEnd = readBraceEnd(afterComma)
+              if (bEnd > 0) afterClause = skipTrivia(bEnd)
+            }
+          }
+          else {
+            afterClause = afterIdent
+          }
+        }
+        else if (pc === 42 /* * */) {
+          const afterAs = skipTrivia(p + 1)
+          if (source.startsWith('as', afterAs) && (afterAs + 2 >= n || !isIdentChar(source.charCodeAt(afterAs + 2)))) {
+            const nsEnd = readWordEnd(skipTrivia(afterAs + 2))
+            afterClause = skipTrivia(nsEnd)
+          }
+        }
+        else if (pc === 123 /* { */) {
+          const bEnd = readBraceEnd(p)
+          if (bEnd > 0) afterClause = skipTrivia(bEnd)
+        }
+        if (afterClause >= 0 && source.startsWith('from', afterClause) && (afterClause + 4 >= n || !isIdentChar(source.charCodeAt(afterClause + 4)))) {
+          const qStart = skipTrivia(afterClause + 4)
+          const qEnd = pushQuoted(qStart, 'import', isTypeOnly, 'static-import')
+          if (qEnd > qStart) { i = qEnd; prevNonWs = 39; continue }
+        }
+        prevNonWs = 97
+        i = wEnd
+        continue
+      }
+    }
+
+    if (isIdentStart(c)) {
+      i = readWordEnd(i)
+      prevNonWs = 97
+    }
+    else {
+      prevNonWs = c
+      i++
+    }
+  }
+  return references
+}
+
 /** Source-order grammatical module literals, retaining spans for safe rewriting. */
 export function scanModuleReferences(source: string): ModuleReference[] {
   if (!source.includes('import') && !source.includes('from') && !source.includes('module')) {
     return []
+  }
+  if (!source.includes('import(') && !source.includes('require(') && !(source.includes('declare') && source.includes('module'))) {
+    return scanStaticModuleReferencesFast(source)
   }
   const tokens = tokenizeDeclarationSyntax(source)
   const references: ModuleReference[] = []

@@ -344,10 +344,33 @@ export function scanReExportSpecifiers(
   options: { includeImports?: boolean } = {},
 ): ReExportRef[] {
   const references = scanModuleReferences(source)
-  const categories = options.includeImports ? ['export', 'static-import', 'import-type', 'augmentation'] : ['export']
-  return categories.flatMap(category => references
-    .filter(reference => reference.category === category)
-    .map(({ specifier, kind, isTypeOnly }) => ({ specifier, kind, isTypeOnly })))
+  if (references.length === 0) return []
+  if (!options.includeImports) {
+    const exportsOnly: ReExportRef[] = []
+    for (let i = 0; i < references.length; i++) {
+      const ref = references[i]
+      if (ref.category === 'export') exportsOnly.push({ specifier: ref.specifier, kind: ref.kind, isTypeOnly: ref.isTypeOnly })
+    }
+    return exportsOnly
+  }
+  const exportsList: ReExportRef[] = []
+  let staticImports: ReExportRef[] | undefined
+  let importTypes: ReExportRef[] | undefined
+  let augmentations: ReExportRef[] | undefined
+  for (let i = 0; i < references.length; i++) {
+    const ref = references[i]
+    const item: ReExportRef = { specifier: ref.specifier, kind: ref.kind, isTypeOnly: ref.isTypeOnly }
+    if (ref.category === 'export') exportsList.push(item)
+    else if (ref.category === 'static-import') (staticImports ??= []).push(item)
+    else if (ref.category === 'import-type') (importTypes ??= []).push(item)
+    else if (ref.category === 'augmentation') (augmentations ??= []).push(item)
+  }
+  if (!staticImports && !importTypes && !augmentations) return exportsList
+  const out = exportsList
+  if (staticImports) for (let i = 0; i < staticImports.length; i++) out.push(staticImports[i])
+  if (importTypes) for (let i = 0; i < importTypes.length; i++) out.push(importTypes[i])
+  if (augmentations) for (let i = 0; i < augmentations.length; i++) out.push(augmentations[i])
+  return out
 }
 
 /** Rewrite only module literals, preserving raw spelling when their value is unchanged. */

@@ -274,6 +274,14 @@ function isCommentOnly(chunk: string): boolean {
 
 const EXPORT_SPEC_RE = /^([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")(?:\s+as\s+([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"))?$/
 
+function isSimpleIdent(s: string): boolean {
+  if (s.length === 0 || !isIdentStartCode(s.charCodeAt(0))) return false
+  for (let i = 1; i < s.length; i++) {
+    if (!isIdentPartCode(s.charCodeAt(i))) return false
+  }
+  return true
+}
+
 function parseSpecifierList(list: string, outerTypeOnly = false): ExportSpecifier[] {
   const result: ExportSpecifier[] = []
   const hasBlockComment = list.includes('/*')
@@ -289,6 +297,10 @@ function parseSpecifierList(list: string, outerTypeOnly = false): ExportSpecifie
         part = rest
       }
     }
+    if (isSimpleIdent(part)) {
+      result.push({ local: part, exported: part, isTypeOnly })
+      continue
+    }
     const match = EXPORT_SPEC_RE.exec(part)
     if (!match) continue
     result.push({ local: match[1], exported: match[2] ?? match[1], isTypeOnly })
@@ -300,14 +312,25 @@ const DECLARATION_HEAD = /^(?:export\s+)?(default\s+)?(?:declare\s+)?(abstract\s
 
 /** Turn an `export`ed statement into its unexported, ambient form. */
 function toLocalDeclaration(text: string, name: string): string {
-  let body = text.replace(/^export\s+/, '')
-  const isDefault = /^default\s+/.test(body)
-  body = body.replace(/^default\s+/, '')
+  let body = text
+  if (body.startsWith('export') && body.length > 6 && body.charCodeAt(6) <= 32) {
+    let p = 7
+    while (p < body.length && body.charCodeAt(p) <= 32) p++
+    body = body.slice(p)
+  }
+  const isDefault = body.startsWith('default') && body.length > 7 && body.charCodeAt(7) <= 32
   if (isDefault) {
+    let p = 8
+    while (p < body.length && body.charCodeAt(p) <= 32) p++
+    body = body.slice(p)
     // An anonymous default declaration takes the synthesized name.
     body = body.replace(/^((?:declare\s+)?(?:abstract\s+)?(?:class|function\s*\*?|async\s+function\s*\*?))\s*(?=[(<{])/, (_, head: string) => `${head.trimEnd()} ${name}`)
   }
-  if (/^(?:interface|type)\b/.test(body) || /^declare\b/.test(body)) return body
+  if ((body.startsWith('declare') && (body.length === 7 || !isIdentPartCode(body.charCodeAt(7))))
+    || (body.startsWith('interface') && (body.length === 9 || !isIdentPartCode(body.charCodeAt(9))))
+    || (body.startsWith('type') && (body.length === 4 || !isIdentPartCode(body.charCodeAt(4))))) {
+    return body
+  }
   return `declare ${body}`
 }
 
@@ -333,13 +356,15 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
   let externalModule: boolean | undefined
   for (const statement of statements) {
     // Triple-slash directives arrive as leading comments; keep them apart.
-    statement.comments = statement.comments.filter((comment) => {
-      if (/^\/\/\/\s*</.test(comment)) {
-        info.directives.push(...comment.split('\n').map(line => line.trim()).filter(line => line.startsWith('///')))
-        return false
-      }
-      return true
-    })
+    if (statement.comments.length > 0) {
+      statement.comments = statement.comments.filter((comment) => {
+        if (comment.startsWith('///') && /^\/\/\/\s*</.test(comment)) {
+          info.directives.push(...comment.split('\n').map(line => line.trim()).filter(line => line.startsWith('///')))
+          return false
+        }
+        return true
+      })
+    }
 
     let text = statement.text.trim()
     if (text.endsWith(';')) text = text.slice(0, -1).trimEnd()
@@ -390,36 +415,68 @@ function parseModule(file: string, dts: string, nested = false): ModuleInfo {
             continue
           }
         }
-        let match = text.match(/^export\s+(type\s+)?\*\s+as\s+([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s+from\s+(['"])([^'"]+)\3/)
-        if (match) {
-          info.namespaceReExports.push({ specifier: match[4], exported: match[2], isTypeOnly: Boolean(match[1]) })
-          continue
-        }
-        match = text.match(/^export\s+(type\s+)?\*\s+from\s+(['"])([^'"]+)\2/)
-        if (match) {
-          info.starReExports.push({ specifier: match[3], isTypeOnly: Boolean(match[1]) })
-          continue
-        }
-        match = text.match(/^export\s+(type\s+)?\{([\s\S]*)\}\s+from\s+(['"])([^'"]+)\3/)
-        if (match) {
-          const outerTypeOnly = Boolean(match[1])
-          for (const spec of parseSpecifierList(match[2], outerTypeOnly)) {
-            info.namedReExports.push({ specifier: match[4], imported: spec.local, exported: spec.exported, isTypeOnly: spec.isTypeOnly })
+        else if (nextCh === 100 /* d */) {
+          const match = text.match(/^export\s+default\s+([\w$]+)$/)
+          if (match && isIdentStartCode(match[1].charCodeAt(0))) {
+            info.localExports.set('default', match[1])
+            continue
           }
-          continue
         }
-        match = text.match(/^export\s+(type\s+)?\{([\s\S]*)\}$/)
-        if (match) {
-          for (const spec of parseSpecifierList(match[2], Boolean(match[1]))) {
-            info.localExports.set(spec.exported, spec.local)
-            if (spec.isTypeOnly) info.localExportTypeOnly.add(spec.exported)
+        else {
+          let clausePos = afterExport
+          let outerTypeOnly = false
+          if (nextCh === 116 /* t */ && text.startsWith('type', clausePos) && clausePos + 4 < text.length && text.charCodeAt(clausePos + 4) <= 32) {
+            let p = clausePos + 5
+            while (p < text.length && text.charCodeAt(p) <= 32) p++
+            const tc = text.charCodeAt(p)
+            if (tc === 42 /* * */ || tc === 123 /* { */) {
+              outerTypeOnly = true
+              clausePos = p
+            }
           }
-          continue
-        }
-        match = text.match(/^export\s+default\s+([\w$]+)$/)
-        if (match && isIdentStartCode(match[1].charCodeAt(0))) {
-          info.localExports.set('default', match[1])
-          continue
+          const clauseCh = text.charCodeAt(clausePos)
+          if (clauseCh === 123 /* { */) {
+            const closeBrace = text.indexOf('}', clausePos + 1)
+            if (closeBrace !== -1) {
+              const list = text.slice(clausePos + 1, closeBrace)
+              let tailPos = closeBrace + 1
+              while (tailPos < text.length && text.charCodeAt(tailPos) <= 32) tailPos++
+              if (tailPos === text.length) {
+                for (const spec of parseSpecifierList(list, outerTypeOnly)) {
+                  info.localExports.set(spec.exported, spec.local)
+                  if (spec.isTypeOnly) info.localExportTypeOnly.add(spec.exported)
+                }
+                continue
+              }
+              if (text.startsWith('from', tailPos) && tailPos + 4 < text.length && text.charCodeAt(tailPos + 4) <= 32) {
+                let qPos = tailPos + 5
+                while (qPos < text.length && text.charCodeAt(qPos) <= 32) qPos++
+                const q = text.charCodeAt(qPos)
+                if (q === 39 || q === 34) {
+                  const qEnd = text.indexOf(q === 39 ? '\'' : '"', qPos + 1)
+                  if (qEnd !== -1) {
+                    const specSource = text.slice(qPos + 1, qEnd)
+                    for (const spec of parseSpecifierList(list, outerTypeOnly)) {
+                      info.namedReExports.push({ specifier: specSource, imported: spec.local, exported: spec.exported, isTypeOnly: spec.isTypeOnly })
+                    }
+                    continue
+                  }
+                }
+              }
+            }
+          }
+          else if (clauseCh === 42 /* * */) {
+            let match = text.match(/^export\s+(type\s+)?\*\s+as\s+([\w$]+|'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\s+from\s+(['"])([^'"]+)\3/)
+            if (match) {
+              info.namespaceReExports.push({ specifier: match[4], exported: match[2], isTypeOnly: Boolean(match[1]) })
+              continue
+            }
+            match = text.match(/^export\s+(type\s+)?\*\s+from\s+(['"])([^'"]+)\2/)
+            if (match) {
+              info.starReExports.push({ specifier: match[3], isTypeOnly: Boolean(match[1]) })
+              continue
+            }
+          }
         }
       }
     }
@@ -788,6 +845,9 @@ export function linkBundle(
   }
 
   const resolveCache = new Map<string, string | null>()
+  const dirnameCache = new Map<string, string>()
+  const cwdPrefix = options.cwd.endsWith('/') || options.cwd.endsWith('\\') ? options.cwd : `${options.cwd}/`
+  const relativeFromCwd = (file: string): string => (file.startsWith(cwdPrefix) ? file.slice(cwdPrefix.length) : relative(options.cwd, file))
   const bundleExtensions = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.d.mts', '.d.cts']
   const runtimeMappings: Record<string, readonly string[]> = {
     '.js': ['.ts', '.tsx', '.d.ts'],
@@ -802,7 +862,12 @@ export function linkBundle(
     if (cached !== undefined) return cached
     // Fast in-memory lookup against already-bundled module paths before hitting disk.
     const cleanSpecifier = specifier.includes('?') || specifier.includes('#') ? specifier.replace(/[?#].*$/, '') : specifier
-    const candidate = resolve(dirname(from), cleanSpecifier)
+    let fromDir = dirnameCache.get(from)
+    if (fromDir === undefined) {
+      fromDir = dirname(from)
+      dirnameCache.set(from, fromDir)
+    }
+    const candidate = resolve(fromDir, cleanSpecifier)
     let hit: string | null = null
     if (modules.has(candidate)) {
       hit = candidate
@@ -1040,9 +1105,10 @@ export function linkBundle(
 
     const lines: string[] = []
     for (const declaration of info.declarations) {
-      if (options.keepComments) lines.push(...declaration.statement.comments)
+      if (options.keepComments && declaration.statement.comments.length > 0) lines.push(...declaration.statement.comments)
       let emit = renameIdentifiers(declaration.emit, renames)
-      if (!/[;}]$/.test(emit)) emit += ';'
+      const lastCh = emit.charCodeAt(emit.length - 1)
+      if (lastCh !== 59 /* ; */ && lastCh !== 125 /* } */) emit += ';'
       lines.push(emit)
     }
     for (const statement of info.verbatim) {
@@ -1078,7 +1144,7 @@ export function linkBundle(
         lines.push(renameIdentifiers(member.emit, scoped))
       }
     }
-    if (lines.length > 0) declarationBlocks.push(`// From: ${relative(options.cwd, file)}\n${lines.join('\n')}`)
+    if (lines.length > 0) declarationBlocks.push(`// From: ${relativeFromCwd(file)}\n${lines.join('\n')}`)
   }
 
   // 5. The entry's export surface.
