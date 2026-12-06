@@ -820,14 +820,75 @@ export function filterLocalValueStatements(content: string, componentType: strin
   return result
 }
 
-/** Remove every non-exported top-level `const/let/var` and `function` statement. */
-export function removeLocalValueStatements(content: string): string {
+/**
+ * Remove non-exported top-level `const/let/var` and `function` statements,
+ * except the ones `keep` names.
+ */
+export function removeLocalValueStatements(content: string, keep?: (name: string) => boolean): string {
   const spans = findLocalValueStatements(content)
   let result = content
   for (let i = spans.length - 1; i >= 0; i--) {
+    if (keep?.(spans[i].name)) continue
     result = result.slice(0, spans[i].start) + result.slice(spans[i].end)
   }
   return result
+}
+
+/** Names of the top-level `const/let/var` and `function` statements, exported or not. */
+export function findTopLevelValueNames(content: string): string[] {
+  const names = findLocalValueStatements(content).map(span => span.name)
+  const exported = /^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const|let|var|(?:async[ \t]+)?function\*?)[ \t]+([A-Za-z_$][\w$]*)/gm
+  let match: RegExpExecArray | null
+  // eslint-disable-next-line no-cond-assign
+  while ((match = exported.exec(content)) !== null) names.push(match[1])
+  return names
+}
+
+const importStatement = /^([ \t]*)import[ \t]+(type[ \t]+)?(?!['"])([^;'"]*?)[ \t\n]+from[ \t]*(['"][^'"\n]+['"])[ \t]*;?[ \t]*$/gm
+
+/**
+ * Drop import bindings that `seen` already holds, and add the ones that stay.
+ *
+ * The script blocks of a component are joined into one module. A `<script
+ * server>` and a `<script client>` block both importing `{ view }` from the
+ * same file is two scopes in the source and one in that module, where the
+ * second import is a redeclaration.
+ */
+export function removeSeenImportBindings(content: string, seen: Set<string>): string {
+  const masked = maskNonCode(content)
+  let result = ''
+  let last = 0
+  let match: RegExpExecArray | null
+  importStatement.lastIndex = 0
+  // eslint-disable-next-line no-cond-assign
+  while ((match = importStatement.exec(content)) !== null) {
+    const [statement, indent, typeOnly = '', clause, specifier] = match
+    // An `import` inside a string, template or comment is text.
+    if (masked[match.index + indent.length] !== 'i') continue
+    const braceOpen = clause.indexOf('{')
+    const braceClose = clause.lastIndexOf('}')
+    const head = (braceOpen === -1 ? clause : clause.slice(0, braceOpen)).split(',').map(part => part.trim()).filter(Boolean)
+    const named = braceOpen === -1 || braceClose === -1
+      ? []
+      : clause.slice(braceOpen + 1, braceClose).split(',').map(part => part.trim()).filter(Boolean)
+    const localName = (part: string): string => /([A-Za-z_$][\w$]*)$/.exec(part)?.[1] ?? part
+
+    const keptHead = head.filter(part => !seen.has(localName(part)))
+    const keptNamed = named.filter(part => !seen.has(localName(part)))
+    for (const part of [...keptHead, ...keptNamed]) seen.add(localName(part))
+    if (keptHead.length === head.length && keptNamed.length === named.length) continue
+
+    result += content.slice(last, match.index)
+    last = match.index + statement.length
+    if (keptHead.length === 0 && keptNamed.length === 0) {
+      if (content[last] === '\n') last++
+      continue
+    }
+    const parts = [...keptHead]
+    if (keptNamed.length > 0) parts.push(`{ ${keptNamed.join(', ')} }`)
+    result += `${indent}import ${typeOnly}${parts.join(', ')} from ${specifier}`
+  }
+  return result + content.slice(last)
 }
 
 /** Check for an identifier outside strings and comments. */

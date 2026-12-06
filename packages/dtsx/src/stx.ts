@@ -6,7 +6,7 @@
  * the normal semantic or isolated declaration scanner runs.
  */
 import type { PropsResolution } from './vue'
-import { collapseTypeText, extractDefaultExportOptions, filterLocalValueStatements, findMacroCall, findMatching, getOptionValue, mapRuntimeProps, maskNonCode, removeInlinedDeclaration, removeLocalValueStatements, resolveEmitsType, resolveExposedType, resolvePropsType, skipNonCode, stripMacroStatements } from './vue'
+import { collapseTypeText, extractDefaultExportOptions, filterLocalValueStatements, findMacroCall, findTopLevelValueNames, findMatching, getOptionValue, mapRuntimeProps, maskNonCode, removeInlinedDeclaration, removeLocalValueStatements, removeSeenImportBindings, resolveEmitsType, resolveExposedType, resolvePropsType, skipNonCode, stripMacroStatements } from './vue'
 
 export interface StxScriptBlock {
   /** TypeScript or JavaScript source contained by the block. */
@@ -245,25 +245,11 @@ export function transformStxToTs(source: string): string {
 
   // Every block still describes the component's props, emits and slots.
   const rawScript = extraction.script
-  // A `<script client>` block runs in the browser, in its own scope, and is
-  // interpolated (`const max = {{ maxValue }}`) before it runs. Its local
-  // values are never the server bindings an export refers to, so keep only its
-  // type-level and exported declarations. Otherwise a client local that reuses
-  // a server local's name would make the export's source value ambiguous.
-  const declarationContent = blocks
-    .map(block => block.context === 'client' ? removeLocalValueStatements(block.content) : block.content)
-    .join('\n')
-  let filteredScript = stripStxCompilerStatements(extractDefaultExportOptions(declarationContent).script)
   const propsResolution = resolveStxProps(rawScript)
   const props = propsResolution?.type ?? optionsProps ?? '{}'
   const emits = resolveEmitsType(rawScript, null)
   const exposed = resolveExposedType(rawScript, null)
   const slots = findMacroCall(rawScript, 'defineSlots')?.generic ?? null
-
-  const inlined = propsResolution?.inlinedLocal
-  if (inlined) {
-    filteredScript = removeInlinedDeclaration(filteredScript, inlined.name, inlined.declText)
-  }
 
   let componentType = `DefineComponent<${props}>`
   const metadata: string[] = []
@@ -272,6 +258,32 @@ export function transformStxToTs(source: string): string {
   if (exposed) metadata.push(`readonly __stxExposed?: ${exposed}`)
   if (metadata.length > 0) componentType += ` & { ${metadata.join(', ')} }`
   componentType = collapseTypeText(componentType)
+
+  // A `<script client>` block runs in the browser, in its own scope, and is
+  // interpolated (`const max = {{ maxValue }}`) before it runs. Its local
+  // values are never the server bindings an export refers to, so keep only its
+  // type-level and exported declarations. Otherwise a client local that reuses
+  // a server local's name would make the export's source value ambiguous.
+  // The one client local the declaration still needs is one the component
+  // type names (`defineExpose({ view })` is `typeof view`), unless a server
+  // block declares that name too.
+  const serverNames = new Set(blocks
+    .filter(block => block.context !== 'client')
+    .flatMap(block => findTopLevelValueNames(block.content)))
+  const namedByComponentType = (name: string): boolean =>
+    !serverNames.has(name) && new RegExp(`\\btypeof\\s+${name.replace(/\$/g, '\\$')}\\b`).test(componentType)
+  // The blocks become one module, so a binding two blocks import is imported once.
+  const imported = new Set<string>()
+  const declarationContent = blocks
+    .map(block => block.context === 'client' ? removeLocalValueStatements(block.content, namedByComponentType) : block.content)
+    .map(content => removeSeenImportBindings(content, imported))
+    .join('\n')
+  let filteredScript = stripStxCompilerStatements(extractDefaultExportOptions(declarationContent).script)
+
+  const inlined = propsResolution?.inlinedLocal
+  if (inlined) {
+    filteredScript = removeInlinedDeclaration(filteredScript, inlined.name, inlined.declText)
+  }
 
   filteredScript = filterTopLevelRuntimeStatements(filterLocalValueStatements(filteredScript, componentType))
   // Put the synthesized public surface first. Some legal STX client scripts

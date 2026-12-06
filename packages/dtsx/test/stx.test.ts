@@ -270,6 +270,48 @@ describe('stx project generation', () => {
   }
 
   for (const isolatedDeclarations of [false, true]) {
+    it(`imports once what a server and a client block both import in ${isolatedDeclarations ? 'isolated' : 'semantic'} mode`, async () => {
+      const tempDir = await createTempDir()
+      await mkdir(join(tempDir, 'src'))
+      await writeFile(join(tempDir, 'src', 'update.ts'), `export function updateView(status: string, extra = ''): { label: string } { return { label: status + extra } }
+export function other(): number { return 1 }
+export default function fallback(): string { return '' }
+`)
+      // SettingsUpdateRow.stx shape: both blocks import the same function, the
+      // client block exposes a local of its own, and a string names an import.
+      await writeFile(join(tempDir, 'src', 'UpdateRow.stx'), `<script server>
+import fallback, { updateView } from './update'
+export const served = updateView($props.status || 'idle')
+export const empty = fallback()
+</script>
+
+<script client>
+import { updateView } from './update'
+import fallback, { other, updateView as again } from './update'
+const hint = "import { updateView } from './update'"
+const served = {{ served }}
+const view = derived(() => updateView(hint))
+defineExpose({ view })
+</script>
+
+<div>{{ served.label }}</div>
+`)
+      await generate({ cwd: tempDir, root: './src', outdir: './dist', entrypoints: ['UpdateRow.stx'], isolatedDeclarations, clean: true })
+
+      const row = await readFile(join(tempDir, 'dist', 'UpdateRow.d.ts'), 'utf8')
+      // Isolated mode infers nothing from the calls, so it needs no import.
+      const importCount = isolatedDeclarations ? 0 : 1
+      expect(row.match(/\bupdateView\b[^\n]*from '\.\/update'/g) ?? []).toHaveLength(importCount)
+      expect(row.match(/import [^\n]*\bfallback\b/g) ?? []).toHaveLength(importCount)
+      expect(row).toContain('export declare const served:')
+      // The exposed client local is still declared for `typeof view`.
+      expect(row).toContain('__stxExposed?: { view: typeof view }')
+      expect(row.match(/declare const view\b/g)).toHaveLength(1)
+      expect(row).not.toMatch(/declare const hint\b/)
+      expect(() => new Bun.Transpiler({ loader: 'ts' }).transformSync(row)).not.toThrow()
+      await rm(tempDir, { recursive: true, force: true })
+    })
+
     it(`infers server exports whose locals a client block redeclares in ${isolatedDeclarations ? 'isolated' : 'semantic'} mode`, async () => {
       const tempDir = await createTempDir()
       await mkdir(join(tempDir, 'src'))
